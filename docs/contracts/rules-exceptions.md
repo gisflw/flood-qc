@@ -48,7 +48,11 @@ contract.
 Application-owned SQLite data uses typed relational columns, indexed keys,
 foreign keys and domain constraints. Do not store JSON documents, serialized
 metadata payloads, or opaque serialized domain objects in database columns.
-Keep exact scientific values, recorded missingness and instruction order.
+Keep scientific numeric precision, recorded missingness and instruction order.
+Use ordinary SQL numbers and NULL; positive and negative zero are equivalent.
+Use readable domain tables and natural keys. Do not add database row checksums,
+metadata checksums, revision membership hashes or a self-authentication layer.
+Checksums identify acquired source files and registered file inputs.
 Immutable data revisions identify scientific data; they are not schema versions.
 
 Write application TOML directly from domain types. Use ordinary root fields and

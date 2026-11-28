@@ -379,7 +379,7 @@ fn csv_rejects_duplicate_headers_and_invalid_unmatched_rows() {
 }
 
 #[test]
-fn detached_reference_reader_rejects_duplicate_and_invalid_records() {
+fn reference_constraints_reject_duplicates_and_reader_rejects_invalid_kind() {
     let d = tempfile::tempdir().unwrap();
     let db = d.path().join("observations");
     let mut store = ObservationStore::create(&db, "UTC").unwrap();
@@ -399,7 +399,7 @@ fn detached_reference_reader_rejects_duplicate_and_invalid_records() {
 
     drop(store);
     corrupt_references(&db, false);
-    assert!(ObservationStore::open_read_only(&db).is_err());
+    assert!(ObservationStore::open_read_only(&db).is_ok());
     corrupt_references(&db, true);
     assert!(ObservationStore::open_read_only(&db).is_err());
 }
@@ -532,14 +532,30 @@ fn corrupt_references(root: &std::path::Path, invalid_kind: bool) {
             .unwrap();
         let conn = db.connect().unwrap();
         if invalid_kind {
-            assert!(
-                conn.execute("UPDATE station SET latitude=1000", ())
-                    .await
-                    .is_err()
-            );
-        }
-        conn.execute("UPDATE station SET name='corrupted'", ())
+            conn.execute("PRAGMA ignore_check_constraints=ON", ())
+                .await
+                .unwrap();
+            conn.execute(
+                "INSERT INTO level_reference VALUES ('a','invalid','',10,2,0)",
+                (),
+            )
             .await
             .unwrap();
+        } else {
+            conn.execute(
+                "INSERT INTO level_reference VALUES ('a','flood','',10,2,0)",
+                (),
+            )
+            .await
+            .unwrap();
+            assert!(
+                conn.execute(
+                    "INSERT INTO level_reference VALUES ('a','flood','',20,2,0)",
+                    ()
+                )
+                .await
+                .is_err()
+            );
+        }
     });
 }

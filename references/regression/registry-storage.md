@@ -171,3 +171,47 @@ These checks establish Linux storage/pipeline behavior and same-host repeatabili
 They do not qualify Windows, operator graphics hardware, physical power loss,
 unrestricted concurrent external database writes, hydrological validity or the
 historical frozen-environment discrepancy.
+
+## Storage simplification follow-up
+
+The preceding workspace and measurements remain preserved. The follow-up uses
+the legacy Python station/series/value organization and the earlier Rust SQL
+schema as its starting point. Fourteen plain domain/history tables replace the
+nineteen-table design. Natural keys replace hashed row keys; database row,
+metadata and revision membership digests and their verification cache are gone.
+Ordinary SQL numbers and NULL retain numeric precision and missingness; positive
+and negative zero are equivalent. Source-file checksums remain provenance.
+The [schema](../../src/store/sql/observations.sql) owns the physical layout.
+
+A new disposable database was populated through supported intake from the 389
+retained ANA CSVs, registering 109,094 distinct measurements. No old database or
+run history was copied. Reviewed static regional files and independently
+normalized ECMWF/NOAA streams supplied the remaining inputs. Three executions
+matched the preserved fresh-workspace results exactly in all twelve engine
+streams and 84 decoded variables.
+
+A copied CSV then changed one rainfall value at station 79400000, November 28
+15:00 local time, by 0.25 mm. Supported intake reported one changed sample,
+advancing revision 273 to 274 and retaining the earlier value. Explicit pruning
+removed one unkept run and its unused selection, reclaiming 311,430 bytes while
+protecting the kept and active runs. The retained revision-273 selection replayed
+exactly after that change and pruning. Its portable export also replayed exactly
+in a separate workspace without configuration. Releasing the kept result
+immediately reclaimed it.
+
+The final registry held 109,095 sample versions in 19,779,584 bytes, with a
+zero-byte WAL. The intake experiment exposed an accumulating 400 MB WAL that
+fresh handles repeatedly scanned. Ordinary checkpointing after successful writes
+keeps that log bounded; checkpoint maintenance cannot turn a committed revision
+into an acquisition failure. A regional selection read returned 99,556 values in
+0.387 seconds after compaction. A repeated-acquisition regression checks bounded
+log growth and retained earlier values.
+
+The same-host frozen-case comparison was repeated after the simplification:
+all twelve complete engine streams and 142 variables across eighteen NetCDF
+files remained exact. The historical frozen-engine discrepancy described above
+remains unchanged. No frozen files or expectations were modified.
+
+After debug cleanup, the final desktop-enabled release CLI replayed the retained
+selection again with the same exact scientific results and passed workspace
+inspection. No debug build followed cleanup.

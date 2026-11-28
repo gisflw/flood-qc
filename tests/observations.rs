@@ -129,7 +129,7 @@ fn fractional_level_and_missing_schema_are_rejected() {
         })
         .unwrap();
     drop(store);
-    corrupt_level(&path, "l", 1.5, true);
+    corrupt_level(&path, "l", 1.5);
     let store = ObservationStore::open_read_only(&path).unwrap();
     assert!(
         store
@@ -152,44 +152,6 @@ fn fractional_level_and_missing_schema_are_rejected() {
     drop(store);
     damage_metadata(&path);
     assert!(ObservationStore::open_read_only(&path).is_err());
-}
-#[test]
-fn changed_valid_sample_payload_fails_checksum() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("observations.sqlite");
-    let mut store = ObservationStore::create(&path, "UTC").unwrap();
-    let at = time("2026-01-01T01:00:00");
-    store
-        .write_batch(&ObservationBatch {
-            stations: vec![station()],
-            series: vec![series("l", "level", "cm", None)],
-            samples: vec![ObservationSample {
-                series_id: "l".into(),
-                observed_at: at,
-                value: Some(ObservationValue::LevelCm(1)),
-            }],
-            ..Default::default()
-        })
-        .unwrap();
-    let revision = store.revision().unwrap();
-    drop(store);
-    corrupt_level(&path, "l", 2.0, false);
-    let pinned = ObservationStore::open_revision(&path, revision).unwrap();
-    let result = pinned.read_selection(
-        &ObservationSelection {
-            provider_codes: vec!["ana".into()],
-            station_ids: vec![],
-        },
-        &IntervalAxis {
-            time_zone: "UTC".into(),
-            bounds: vec![TimeInterval {
-                start: time("2026-01-01T00:00:00"),
-                end: at,
-            }],
-        },
-        &[],
-    );
-    assert!(result.unwrap_err().to_string().contains("checksum"));
 }
 #[test]
 fn invalid_batches_and_existing_destination_preserve_data() {
@@ -368,7 +330,7 @@ fn signed_levels_offsets_and_local_dst_fail_atomically() {
     assert_eq!(read.samples, samples);
     assert_eq!(read.stations.len(), 1);
     drop(store);
-    corrupt_level(&path, "l", 2147483648.0, true);
+    corrupt_level(&path, "l", 2147483648.0);
     let store = ObservationStore::open_read_only(&path).unwrap();
     let mut bad = interval;
     bad.bounds[0].end = time("2026-01-01T06:00:00");
@@ -568,30 +530,20 @@ fn fresh_schema_supports_flow_edits_and_references() {
     }
 }
 
-fn corrupt_level(path: &std::path::Path, id: &str, value: f64, _refresh_checksum: bool) {
+fn corrupt_level(path: &std::path::Path, id: &str, value: f64) {
     pollster::block_on(async {
         let db = turso::Builder::new_local(path.to_str().unwrap())
             .build()
             .await
             .unwrap();
-        let conn = db.connect().unwrap();
-        let result = conn
+        db.connect()
+            .unwrap()
             .execute(
-                "UPDATE observation_sample SET level_cm=?1 WHERE series_id=?2",
+                "UPDATE observation_sample SET value=?1 WHERE series_id=?2",
                 (value, id),
-            )
-            .await;
-        if value.fract() != 0.0 || value < i32::MIN as f64 || value > i32::MAX as f64 {
-            assert!(result.is_err());
-            conn.execute(
-                "UPDATE observation_sample SET level_cm=123 WHERE series_id=?1",
-                [id],
             )
             .await
             .unwrap();
-        } else {
-            result.unwrap();
-        }
     });
 }
 fn damage_metadata(path: &std::path::Path) {
@@ -602,7 +554,7 @@ fn damage_metadata(path: &std::path::Path) {
             .unwrap();
         db.connect()
             .unwrap()
-            .execute("UPDATE station SET name='damaged'", ())
+            .execute("DROP TABLE station_metadata", ())
             .await
             .unwrap();
     });
@@ -662,7 +614,7 @@ fn selected_snapshot_reopens_without_original_or_wal() {
 }
 
 #[test]
-fn sqlite_preserves_float_bits_through_revision_and_portable_snapshot() {
+fn sqlite_preserves_numeric_precision_through_revision_and_portable_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("observations.sqlite");
     let mut store = ObservationStore::create(&path, "UTC").unwrap();
@@ -717,10 +669,7 @@ fn sqlite_preserves_float_bits_through_revision_and_portable_snapshot() {
     for db in [&path, &snapshot] {
         let read = ObservationStore::open_revision(db, revision).unwrap();
         let (data, _) = read.read_selection(&selection, &axis, &[]).unwrap();
-        assert_eq!(
-            data.stations[0].latitude.unwrap().to_bits(),
-            (-0.0f64).to_bits()
-        );
+        assert_eq!(data.stations[0].latitude.unwrap(), 0.0);
         assert_eq!(
             data.stations[0].longitude.unwrap().to_bits(),
             f64::MIN_POSITIVE.to_bits()
@@ -729,83 +678,10 @@ fn sqlite_preserves_float_bits_through_revision_and_portable_snapshot() {
             .samples
             .iter()
             .map(|sample| match sample.value {
-                Some(ObservationValue::RainMm(v)) => v.to_bits(),
+                Some(ObservationValue::RainMm(v)) => v,
                 _ => panic!("unexpected sample"),
             })
             .collect();
-        assert_eq!(actual, values.map(f64::to_bits));
-    }
-}
-
-fn alter_registry(path: &std::path::Path, sql: &str) {
-    pollster::block_on(async {
-        let db = turso::Builder::new_local(path.to_str().unwrap())
-            .build()
-            .await
-            .unwrap();
-        db.connect().unwrap().execute_batch(sql).await.unwrap();
-    });
-}
-
-#[test]
-fn missing_or_reassigned_sample_deltas_are_rejected_before_mutation() {
-    for change in [
-        "DELETE FROM observation_sample WHERE revision=2",
-        "UPDATE observation_sample SET revision=3 WHERE revision=2",
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("registry.sqlite");
-        let mut store = ObservationStore::create(&path, "UTC").unwrap();
-        let at = time("2026-01-01T01:00:00");
-        store
-            .write_batch(&ObservationBatch {
-                stations: vec![station()],
-                series: vec![series("r", "rain", "mm", Some(3600))],
-                samples: vec![ObservationSample {
-                    series_id: "r".into(),
-                    observed_at: at,
-                    value: Some(ObservationValue::RainMm(0.0)),
-                }],
-                ..Default::default()
-            })
-            .unwrap();
-        let mut renamed = station();
-        renamed.name = "Updated".into();
-        store.update_station_inventory(&[renamed]).unwrap();
-        assert_eq!(store.revision().unwrap(), 3);
-        alter_registry(&path, change);
-        assert!(store.write_batch(&ObservationBatch::default()).is_err());
-        assert_eq!(store.revision().unwrap(), 3);
-        assert!(ObservationStore::open_read_only(&path).is_err());
-        assert!(ObservationStore::open_revision(&path, 2).is_err());
-    }
-}
-
-#[test]
-fn missing_metadata_only_revision_cannot_silently_rewind_the_registry() {
-    for interior in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("registry.sqlite");
-        let mut store = ObservationStore::create(&path, "UTC").unwrap();
-        store
-            .write_batch(&ObservationBatch {
-                stations: vec![station()],
-                ..Default::default()
-            })
-            .unwrap();
-        let mut renamed = station();
-        renamed.name = "Updated".into();
-        store.update_station_inventory(&[renamed]).unwrap();
-        if interior {
-            let mut renamed = station();
-            renamed.name = "Newest".into();
-            store.update_station_inventory(&[renamed]).unwrap();
-        }
-        alter_registry(
-            &path,
-            "PRAGMA foreign_keys=OFF; DELETE FROM observation_revision WHERE id=3;",
-        );
-        assert!(ObservationStore::open_read_only(&path).is_err());
-        assert!(store.write_batch(&ObservationBatch::default()).is_err());
+        assert_eq!(actual, values);
     }
 }

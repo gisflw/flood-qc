@@ -197,9 +197,12 @@ and unrestricted multiprocess WAL remain unqualified.
 
 ## Registered inputs and runs
 
-The registry now uses typed relational sample and metadata tables with immutable
-data revisions, queryable numeric fields, exact signed-zero reconstruction and
-transactional acquisition coverage/provenance. TOML records use domain fields
+The registry follows the earlier station/series/value organization, with plain
+SQL tables, natural keys, immutable data revisions and transactional acquisition
+coverage/provenance. Values use ordinary SQL numbers and NULL; positive and
+negative zero are equivalent. Database row, metadata and revision membership
+checksums and their verification cache have been removed. File checksums still
+identify source evidence and registered inputs. TOML records use domain fields
 and explicit correction actions. Each run has one authoritative record; results
 reference its ID and publication bookkeeping is temporary. Readers lease their
 result generation while publication and later retirement proceed independently.
@@ -223,16 +226,24 @@ matched. Disk use stabilized with one kept result and the latest successful
 result; each further repeat added 309,758 bytes of history/selection metadata.
 Explicit pruning reclaimed 929,274 bytes while retaining reproducibility.
 
-Linux formatting, default/desktop Clippy with warnings denied, 198 default tests,
-273 desktop tests, the eleven-check architecture gate and the explicit five-test
-SQLite qualification pass. Registry tests exercise real process crashes,
-atomic samples/coverage/provenance, exact float bits, metadata deltas, missing or
-reassigned history, snapshots, publication and reader retirement. Pruning tests
+Linux formatting, default/desktop Clippy with warnings denied, 196 default tests,
+271 desktop tests and the eleven-check architecture gate pass. The earlier
+five-test SQLite dependency qualification remains recorded separately. Registry
+tests exercise real process crashes,
+atomic samples/coverage/provenance, numeric precision, metadata history,
+snapshots, publication and reader retirement. Pruning tests
 cover protected recipe bindings, forecast-bearing selections, older forecast
 cycles, unique unused inputs, symlink rejection, interruption and replay.
-After validation, debug-profile cleanup removed 68.3 GiB of build artifacts.
-Both release binaries built successfully. Release CLI help/version and fresh
-workspace inspection passed; no debug build followed cleanup. Desktop startup
+The storage simplification was also checked with a new database populated through
+supported intake from the retained 389 ANA CSVs. Three regional executions,
+retained replay after changing one rainfall sample and pruning, and portable
+replay all matched twelve engine streams and 84 decoded variables exactly.
+Repeated acquisitions keep the WAL bounded while preserving pinned values.
+The qualification record preserves the earlier nineteen-table workspace and the
+new fourteen-table evidence separately.
+After validation, debug-profile cleanup removed only build artifacts.
+Both release binaries built successfully. Release CLI help/version and
+disposable-workspace inspection passed; no debug build followed cleanup. Desktop startup
 returned Winit's missing-display error because X11/Wayland were not configured;
 native rendering remains unverified.
 Windows, physical power-loss durability, operator graphics hardware and

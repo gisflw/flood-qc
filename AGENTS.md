@@ -38,7 +38,8 @@ Legacy worktrees are `../legacy_python/` (`legacy/python`) and `../legacy_vbnet/
 `/workspace/mgb-ops/target/rs_hydro_forecast/`; frozen regression artifacts are outside Git at
 `/workspace/mgb-ops/target/regression-rs-hourly/` (see [the case record](references/regression/rs-hourly/README.md)).
 The preserved regional workspace is `/workspace/mgb-ops/target/workspace/`.
-The fresh working workspace is `/workspace/mgb-ops/target/workspace-fresh/`.
+The preserved fresh-acquisition workspace is `/workspace/mgb-ops/target/workspace-fresh/`.
+Qualify incompatible storage changes in a new disposable workspace under `runs/`.
 Follow the [preservation and experiment rules](docs/contracts/rules-exceptions.md#sources-experiments-and-handoff).
 The `target/` directory contains external data as well as build output: never
 run an unrestricted `cargo clean` or remove the whole directory.

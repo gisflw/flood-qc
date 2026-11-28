@@ -146,16 +146,14 @@ fn register_files(
                 && let Some(parent) = member.parent()
             {
                 let candidate = parent.join("native.nc");
-                if base.join(&object).join(&candidate).is_file()
-                    && super::digest_file(&base.join(&object).join(&candidate))?
-                        == (file.sha256.clone(), file.size)
-                {
+                if base.join(&object).join(&candidate).is_file() {
                     member = candidate;
                 }
             }
             let existing = base.join(&object).join(&member);
             if existing.is_file()
-                && super::digest_file(&existing)? == (file.sha256.clone(), file.size)
+                && (existing == src
+                    || super::digest_file(&existing)? == (file.sha256.clone(), file.size))
             {
                 objects.push(RegisteredFile {
                     path: file.path.clone(),
@@ -182,7 +180,7 @@ fn register_files(
             .collect();
         let id = format!("input-{label}-{}", &file.sha256[..24]);
         let destination = base.join(&id);
-        if !destination.exists() {
+        let recorded = if !destination.exists() {
             super::publish_directory(&destination, |stage| {
                 super::copy_staged_tree(&src, &stage.join(object_filename(file)))?;
                 if super::digest_file(&stage.join(object_filename(file)))?
@@ -192,15 +190,18 @@ fn register_files(
                 }
                 write_draft(&stage.join("object.toml"), file)
             })?;
-        }
-        let recorded: InputReference = read_draft(&destination.join("object.toml"))?;
-        if recorded.sha256 != file.sha256
-            || recorded.size != file.size
-            || super::digest_file(&destination.join(object_filename(&recorded)))?
-                != (file.sha256.clone(), file.size)
-        {
-            return Err("registered object failed integrity verification".into());
-        }
+            file.clone()
+        } else {
+            let recorded: InputReference = read_draft(&destination.join("object.toml"))?;
+            if recorded.sha256 != file.sha256
+                || recorded.size != file.size
+                || super::digest_file(&destination.join(object_filename(&recorded)))?
+                    != (file.sha256.clone(), file.size)
+            {
+                return Err("registered object failed integrity verification".into());
+            }
+            recorded
+        };
         objects.push(RegisteredFile {
             path: file.path.clone(),
             object: id,
@@ -314,15 +315,9 @@ pub(super) fn read_input_set_unlocked(root: &Path) -> Result<InputSetManifest, S
         {
             return Err("invalid or duplicate input member".into());
         }
-        let path = input_member(root, &manifest, member)?;
-        if super::digest_file(&path)? != (member.sha256.clone(), member.size) {
-            return Err("input-set payload does not match its complete index".into());
-        }
     }
     if let Some(snapshot) = &manifest.observation_snapshot
-        && (snapshot.path != Path::new("sources/observations.sqlite")
-            || super::digest_file(&root.join(&snapshot.path))?
-                != (snapshot.sha256.clone(), snapshot.size))
+        && snapshot.path != Path::new("sources/observations.sqlite")
     {
         return Err("invalid portable observation snapshot".into());
     }
@@ -332,13 +327,25 @@ pub(super) fn read_input_set_unlocked(root: &Path) -> Result<InputSetManifest, S
             &[Path::new("baseline/Input"), Path::new("sources")],
         )?;
         if let Some(snapshot) = &manifest.observation_snapshot {
+            if !actual.contains(snapshot) {
+                return Err("invalid portable observation snapshot".into());
+            }
             actual.retain(|m| m.path != snapshot.path);
         }
         if actual != manifest.files {
             return Err("input-set payload has unexpected or missing members".into());
         }
-    } else if manifest.objects.len() != manifest.files.len() {
-        return Err("registration member index is incomplete".into());
+    } else {
+        if manifest.objects.len() != manifest.files.len() || manifest.observation_snapshot.is_some()
+        {
+            return Err("registration member index is incomplete".into());
+        }
+        for member in &manifest.files {
+            let path = input_member(root, &manifest, member)?;
+            if super::digest_file(&path)? != (member.sha256.clone(), member.size) {
+                return Err("input-set payload does not match its complete index".into());
+            }
+        }
     }
     if !manifest
         .files
@@ -451,9 +458,6 @@ pub(crate) fn stage_preparation(
             return Err("prepared manifest changed while freezing".into());
         }
         super::read_operation_manifest(&staged)?;
-        if super::digest_file(&staged.join("manifest.toml"))? != *manifest_identity {
-            return Err("prepared manifest changed while freezing".into());
-        }
         Ok(())
     })();
     if let Err(error) = stage_result {

@@ -36,12 +36,14 @@ erDiagram
     STATION ||--o{ COVERAGE : tracks_requests
 ```
 
-These records occupy separate typed relational tables. Data revisions select the
-latest row for each logical key; deletion rows preserve previous selections.
-Metadata changes append only changed entities, and samples retain their original
-versions. Normalized child tables hold variable sets and source variables.
-Database keys and constraints enforce ownership, domain values and units.
-Integrity digests encode typed fields independently of document serialization.
+The [SQL schema](../../src/store/sql/observations.sql) defines the domain tables.
+Data revisions select the
+latest row for each natural key; deletion rows preserve previous selections.
+Stable station and series records own their relationships. Station metadata and
+other changing values retain only their changed versions. Acquisition coverage
+and source evidence have explicit rain, flow and level request columns.
+Database keys, constraints and transactions enforce ownership and atomic updates.
+Source-file checksums identify acquired evidence; database rows have no checksums.
 IDs and timestamp labels are text unless
 otherwise specified.
 
@@ -49,12 +51,12 @@ otherwise specified.
 | --- | --- |
 | Station | `station_id`, `provider_code`, `station_code`, `name`, `latitude` and `longitude` (f64, both present or both absent) |
 | Series | `series_id`, `station_id`, `variable`, `state`, `unit`, `interval_seconds` (optional i64), `created_at` |
-| Sample | `series_id`, `observed_at`, `variable`, `value_present`, nullable floating `value` and integer `level_cm`; the series constrains the applicable value type |
+| Sample | `series_id`, `observed_at`, `revision`, nullable numeric `value`; the series specifies the variable and unit |
 | Replacement | `replacement_id`, `station_id`, `variable`, `kind`, `start_at`, optional `end_at`, `action` (`exclude` or `replace`), optional numeric `value`, optional `reason` |
 | Station offset | `station_id`, `mini_id` (positive i64), `offset_m` (finite f64) |
 | Level reference | `station_id`, `kind`, optional `date`, `level_cm` (finite f64 retaining source precision) |
 | Inventory variable | `station_id`, `variable` |
-| ANA coverage | `station_id`, normalized `variable_set`, `day`; see [request selection](acquisition.md#inventory-and-request-selection) |
+| ANA coverage | `station_id`, requested `rain`, `flow`, `level`, `day`; partial coverage also records `through_utc`; see [request selection](acquisition.md#inventory-and-request-selection) |
 | Precipitation flag | `series_id`, `observed_at`, `reason` |
 
 | Variable | Canonical value | Interval |
@@ -63,9 +65,9 @@ otherwise specified.
 | Level | Signed `LevelCm(i32)`, cm | Instantaneous |
 | Flow | Finite `FlowM3s(f64)`, m3/s | Instantaneous |
 
-Floating fields use SQLite `REAL` with explicit constrained negative-zero markers.
-Reads reconstruct the original binary64 value, including signed zero; updates
-compare floating-point bits. No sample or metadata field is serialized JSON.
+Floating fields use SQLite numbers without rounding. Positive and negative zero
+are equivalent; no sign markers or bit encodings are stored. Updates compare
+numeric values directly. No sample or metadata field is serialized JSON.
 
 Missing samples use `None`; a recorded missing row remains distinct from an
 absent row and from a valid zero. Levels use signed i32 values, including zero,

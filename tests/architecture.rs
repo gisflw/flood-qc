@@ -335,9 +335,13 @@ impl<'ast> Visit<'ast> for Gate {
             let asset = syn::parse2::<syn::LitStr>(mac.tokens.clone());
             let valid = mac.path.is_ident("include_str")
                 && asset.is_ok_and(|literal| {
-                    self.owner == "interface"
+                    (self.owner == "interface"
                         && self.source.as_deref() == Some(Path::new("bin/desktop/icons.rs"))
-                        && literal.value() == "../../../assets/desktop/br.ufrgs.hge.MgbOps.desktop"
+                        && literal.value() == "../../../assets/desktop/br.ufrgs.hge.MgbOps.desktop")
+                        || (self.owner == "store"
+                            && self.source.as_deref()
+                                == Some(Path::new("store/observations/relational.rs"))
+                            && literal.value() == "../sql/observations.sql")
                 });
             if !valid {
                 self.error("include_str permits only approved static text at its designated use");
@@ -420,6 +424,7 @@ impl<'ast> Visit<'ast> for Gate {
                         "Copy",
                         "Default",
                         "PartialEq",
+                        "Hash",
                         "Eq",
                         "PartialOrd",
                         "Ord",
@@ -758,13 +763,19 @@ fn graph_fixtures() {
 }
 
 #[test]
-fn removed_sql_storage_macros_are_rejected() {
-    for source in [
-        r#"const DDL: &str = include_str!("sql/observations.sql");"#,
-        "fn x() { rusqlite::params![row.id, None::<f64>]; }",
-    ] {
-        assert!(!check("store", source).is_empty());
-    }
+fn observation_schema_is_limited_to_its_store_module() {
+    let schema = r#"const DDL: &str = include_str!("../sql/observations.sql");"#;
+    let source = Path::new("store/observations/relational.rs");
+    assert!(check_source("store", schema, 3, Some(source)).is_empty());
+    assert!(!check_source("app", schema, 3, Some(source)).is_empty());
+    assert!(!check_source("store", schema, 3, Some(Path::new("store/forecast.rs"))).is_empty());
+    assert!(
+        !check(
+            "store",
+            "fn x() { rusqlite::params![row.id, None::<f64>]; }"
+        )
+        .is_empty()
+    );
 }
 
 #[test]

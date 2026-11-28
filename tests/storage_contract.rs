@@ -1,4 +1,7 @@
-use mgb_ops::store::{ObservationBatch, ObservationSeries, ObservationStore, Station};
+use mgb_ops::store::{
+    ObservationBatch, ObservationSample, ObservationSeries, ObservationStore, ObservationValue,
+    Station,
+};
 
 #[test]
 fn sqlite_has_typed_constraints_and_metadata_updates_only_append_changed_entities() {
@@ -25,6 +28,18 @@ fn sqlite_has_typed_constraints_and_metadata_updates_only_append_changed_entitie
                 interval_seconds: Some(3600),
                 created_at: "2026-01-01T00:00:00".parse().unwrap(),
             }],
+            samples: vec![
+                ObservationSample {
+                    series_id: "rain".into(),
+                    observed_at: "2026-01-01T01:00:00".parse().unwrap(),
+                    value: Some(ObservationValue::RainMm(0.0)),
+                },
+                ObservationSample {
+                    series_id: "rain".into(),
+                    observed_at: "2026-01-01T02:00:00".parse().unwrap(),
+                    value: None,
+                },
+            ],
             ..Default::default()
         })
         .unwrap();
@@ -61,6 +76,16 @@ fn sqlite_has_typed_constraints_and_metadata_updates_only_append_changed_entitie
             };
             assert!(!sql.to_ascii_lowercase().contains("payload"));
             assert!(!sql.to_ascii_lowercase().contains("json"));
+            for removed in [
+                "row_sha256",
+                "metadata_sha256",
+                "samples_sha256",
+                "row_key",
+                "negative_zero",
+                "value_present",
+            ] {
+                assert!(!sql.contains(removed), "unexpected {removed} in {name}");
+            }
             names.push(name);
         }
         for expected in [
@@ -70,17 +95,22 @@ fn sqlite_has_typed_constraints_and_metadata_updates_only_append_changed_entitie
             "observation_replacement",
             "station_offset",
             "level_reference",
-            "inventory_variable",
+            "station_observed_variable",
+            "station_metadata",
+            "registry",
+            "observation_revision",
             "precipitation_flag",
             "acquisition_coverage",
             "partial_coverage",
             "acquisition_source",
-            "acquisition_source_variable",
-            "variable_set_member",
         ] {
             assert!(names.iter().any(|s| s == expected), "missing {expected}");
         }
-        for (table, count) in [("station", 2), ("observation_series", 1)] {
+        for (table, count) in [
+            ("station", 1),
+            ("station_metadata", 2),
+            ("observation_series", 1),
+        ] {
             let mut rows = conn
                 .query(&format!("SELECT COUNT(*) FROM {table}"), ())
                 .await
@@ -90,8 +120,20 @@ fn sqlite_has_typed_constraints_and_metadata_updates_only_append_changed_entitie
                 turso::Value::Integer(count)
             );
         }
+        let mut samples = conn
+            .query(
+                "SELECT typeof(value),value FROM observation_sample ORDER BY observed_at",
+                (),
+            )
+            .await
+            .unwrap();
+        let zero = samples.next().await.unwrap().unwrap();
+        assert_eq!(zero.get_value(1).unwrap(), turso::Value::Integer(0));
+        let missing = samples.next().await.unwrap().unwrap();
+        assert_eq!(missing.get_value(1).unwrap(), turso::Value::Null);
+        assert!(samples.next().await.unwrap().is_none());
         assert!(
-            conn.execute("UPDATE station SET latitude_negative_zero=2", ())
+            conn.execute("UPDATE station_metadata SET latitude=1000", ())
                 .await
                 .is_err()
         );
@@ -102,7 +144,7 @@ fn sqlite_has_typed_constraints_and_metadata_updates_only_append_changed_entitie
         );
         assert!(
             conn.execute(
-                "INSERT INTO series_identity VALUES ('unknown','missing','rain')",
+                "INSERT INTO observation_series VALUES ('unknown','missing',2,'rain','raw','mm',3600,'2026-01-01T00:00:00')",
                 ()
             )
             .await
@@ -113,9 +155,8 @@ fn sqlite_has_typed_constraints_and_metadata_updates_only_append_changed_entitie
         store.station_locations().unwrap()[0]
             .station
             .latitude
-            .unwrap()
-            .to_bits(),
-        (-0.0_f64).to_bits()
+            .unwrap(),
+        0.0
     );
 }
 

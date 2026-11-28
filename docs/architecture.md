@@ -135,7 +135,7 @@ Canonical observations and their metadata occupy typed relational tables in SQLi
 Immutable per-entity and sample revisions preserve scientific history; metadata
 updates do not retain complete serialized documents. Shared
 file objects retain canonical NetCDF grids and other input files. Store owns
-registration, immutable identities, integrity and atomic publication. Acquisition
+registration, immutable input identities and atomic publication. Acquisition
 and review publish new revisions; retained runs select the original values.
 The pure Rust GeoPackage reader remains a spatial capability. Independent exports
 include selected data and require a matching installed engine for replay.
