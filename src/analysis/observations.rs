@@ -38,24 +38,7 @@ pub struct EffectiveObservation {
     pub replacement: AppliedReplacement,
     pub applied_instruction_ids: Vec<String>,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct PrecipitationQcPolicy {
-    pub high_threshold_mm: f64,
-    pub sequence_lower_mm: f64,
-    pub sequence_upper_mm: f64,
-    pub sequence_min_length: usize,
-}
-impl Default for PrecipitationQcPolicy {
-    fn default() -> Self {
-        Self {
-            high_threshold_mm: 50.0,
-            sequence_lower_mm: 0.0,
-            sequence_upper_mm: 1.0,
-            sequence_min_length: 5,
-        }
-    }
-}
+use crate::store::PrecipitationQcPolicy;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PrecipitationQcFinding {
     pub station_id: String,

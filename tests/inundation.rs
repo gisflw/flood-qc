@@ -17,7 +17,6 @@ const FLOOD_SOURCE_DIAGNOSTIC: &str = "flood_source_unavailable.txt";
 
 fn flood_source(path: &Path) {
     let mut file = netcdf::create(path).unwrap();
-    file.add_attribute("schema_version", 1_i32).unwrap();
     file.add_attribute("historical_count", 1_i64).unwrap();
     for (name, value) in [
         ("artifact_kind", "flood_source"),
@@ -118,8 +117,14 @@ fn catchments(path: &Path, last_id: i32) {
 fn fixture(dir: &Path) -> InundationProcessRequest {
     let scenario_dir = dir.join("results/reference");
     fs::create_dir_all(&scenario_dir).unwrap();
-    let manifest = serde_json::json!({"state":"completed","recipe":{},"inputs":[],"scenarios":[{"id":"reference","state":"completed"}],"created_at":"2025-03-05T10:00:00-03:00"});
-    mgb_ops::store::write_draft(&dir.join("manifest.toml"), &manifest).unwrap();
+    let mut manifest = serde_json::json!({"state":"completed","recipe":{},"inputs":[],"scenarios":[{"id":"reference","state":"completed"}],"created_at":"2025-03-05T10:00:00-03:00"});
+    manifest["recipe"] = serde_json::to_value(
+        toml::from_str::<mgb_ops::store::ExecutionRecipe>(include_str!("fixtures/recipe.toml"))
+            .unwrap(),
+    )
+    .unwrap();
+    let manifest: mgb_ops::store::OperationManifest = serde_json::from_value(manifest).unwrap();
+    mgb_ops::store::write_run_manifest(dir, &manifest).unwrap();
     flood_source(&scenario_dir.join(FLOOD_SOURCE_FILE));
     let request = InundationProcessRequest {
         run: dir.into(),
@@ -143,6 +148,14 @@ fn processes_and_reuses_a_compressed_scenario_mask() {
     assert_eq!(report.status, InundationProcessStatus::Created);
     assert_eq!((report.historical_count, report.forecast_count), (1, 3));
     let mask = InundationMask::open(&report.path).unwrap();
+    assert!(
+        terrio::multidim::open(report.path.to_str().unwrap())
+            .unwrap()
+            .root
+            .attributes
+            .get("schema_version")
+            .is_none()
+    );
     assert_eq!(mask.metadata().epsg, 4618);
     assert_eq!(mask.metadata().timeline.time_zone, "America/Sao_Paulo");
     assert_eq!(mask.metadata().timeline.bounds[0].start.hour(), 10);
@@ -328,4 +341,22 @@ fn workspace_inundation_derives_and_reuses_aligned_catchments() {
     );
     assert_eq!(process().unwrap().status, InundationProcessStatus::Reused);
     assert_eq!(fs::read_dir(root.join("cache/spatial")).unwrap().count(), 1);
+}
+
+#[test]
+fn masks_validate_coordinate_and_scientific_units_without_a_version_field() {
+    fs::create_dir_all("runs").unwrap();
+    let dir = tempfile::tempdir_in("runs").unwrap();
+    let report = process_inundation(fixture(dir.path()), &OperationControl::default()).unwrap();
+    for variable in ["x", "y", "time", "inundation_mask", "inundation_mask_4x"] {
+        let bad = dir.path().join(format!("bad-{variable}.nc"));
+        fs::copy(&report.path, &bad).unwrap();
+        let mut file = netcdf::append(&bad).unwrap();
+        file.variable_mut(variable)
+            .unwrap()
+            .put_attribute("units", "invalid")
+            .unwrap();
+        file.close().unwrap();
+        assert!(InundationMask::open(&bad).is_err(), "accepted {variable}");
+    }
 }

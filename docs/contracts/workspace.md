@@ -94,7 +94,8 @@ workspace/
 
 Object names are readable stable IDs; checksums verify content. Station data
 and related coverage publish in one SQLite revision. Metadata and application
-records use TOML, with the null encoding described in [registered inputs](inputs.md#manifest-and-payload).
+records use typed TOML with ordinary root fields and domain tables; see
+[registered inputs](inputs.md#manifest-and-payload).
 Wind observations and reservoir schedules use TOML; gridded inputs, forcing and
 results use NetCDF. Regional geometry retains its native spatial format.
 
@@ -105,25 +106,10 @@ separate permanent copy for each attempt. Failed runs retain diagnostics and
 leave active results unchanged. Use [result retention](operations.md#active-run-and-rainfall-cache)
 and [portable input exports](inputs.md#capture-export-and-replay) when needed.
 
-Initialize with `mgb-ops workspace init --workspace /region`. Conversion of a
-legacy workspace is explicit: first export an interchange with
-`tools/export_legacy_registry.py`, then use `mgb-ops workspace convert` with
-that interchange and a new destination. The source must be quiescent and have
-its existing regular `.operation.lock`; conversion never creates a source lock.
-The Parquet bridge also locks its existing `access.lock` and verifies that the
-selected generation and every input member remain unchanged. The source is preserved:
-
-```sh
-python3 tools/export_legacy_registry.py /old/workspace /tmp/legacy-interchange
-mgb-ops workspace convert --source /old/workspace --workspace /new/workspace \
-  --interchange /tmp/legacy-interchange
-```
-
-The standalone Python bridge requires `pyarrow` for legacy Parquet inputs; it is
-not a runtime dependency. It also accepts independently saved legacy input sets
-and preserves their indexed payload for conversion. See the utility's help for
-arguments and supported legacy forms. There is no automatic schema migration
-framework.
+Initialize a new workspace with `mgb-ops workspace init --workspace /region`.
+Configuration and reviewed model sources must already be present. The registry
+starts empty; import the station inventory and acquire fresh inputs. Existing
+incompatible application stores are rejected without modification or migration.
 
 ## Path resolution
 

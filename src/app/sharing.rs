@@ -46,46 +46,26 @@ fn check_detached_destination(workspace: &Path, destination: &Path) -> Result<()
     Ok(())
 }
 
-fn bind_inputs(
-    manifest: &crate::store::OperationManifest,
-    inputs: &crate::store::InputSetManifest,
-) -> Result<(), String> {
-    let mut recipe = manifest.recipe.clone();
-    recipe
-        .as_object_mut()
-        .ok_or("invalid run recipe")?
-        .remove("input_set_id");
-    if inputs.files != manifest.inputs || inputs.recipe != recipe {
-        return Err("input values or recipe do not match the completed run".into());
-    }
-    Ok(())
-}
-
 fn checked_bundle(root: &Path) -> Result<BundleManifest, String> {
     let bundle = validate_bundle(root)?;
     super::read_trial(root).map_err(|error| error.to_string())?;
-    let manifest = read_retained_manifest(root)?;
-    if root.join("legacy-manifest.json").exists() {
-        let reference = manifest
-            .inputs
+    let expected = Path::new("runs").join(format!("{}.toml", bundle.run_id));
+    if crate::store::run_manifest_path(root)? != root.join(&expected)
+        || bundle
+            .files
             .iter()
-            .find(|f| f.path == Path::new("legacy-manifest.json"))
-            .ok_or("unregistered legacy manifest evidence")?;
-        if manifest.recipe["legacy_manifest_sha256"].as_str() != Some(reference.sha256.as_str()) {
-            return Err("legacy manifest binding differs".into());
-        }
-        crate::store::verify_inputs(root, std::slice::from_ref(reference))?;
+            .any(|f| f.path.starts_with("runs") && f.path != expected)
+    {
+        return Err("bundle must have exactly one authoritative run record".into());
     }
-    let run_input_id = manifest
-        .recipe
-        .get("input_set_id")
-        .and_then(serde_json::Value::as_str);
+    let manifest = read_retained_manifest(root)?;
+    let run_input_id = manifest.recipe.input_set_id.as_deref();
     if let Some(id) = &bundle.input_set_id {
         let inputs = read_input_set(&root.join("inputs"))?;
         if &inputs.id != id || run_input_id != Some(id.as_str()) {
             return Err("bundled input set does not match the run".into());
         }
-        bind_inputs(&manifest, &inputs)?;
+        crate::store::validate_run_inputs(&manifest, &inputs)?;
         let mut expected = inputs.files;
         if let Some(snapshot) = inputs.observation_snapshot {
             expected.push(snapshot);
@@ -129,8 +109,7 @@ fn checked_bundle(root: &Path) -> Result<BundleManifest, String> {
     }
     if bundle.files.iter().any(|file| {
         file.path != Path::new("manifest.toml")
-            && file.path != Path::new("legacy-manifest.json")
-            && ["results", "scenarios", "inputs"]
+            && ["results", "scenarios", "inputs", "runs"]
                 .iter()
                 .all(|entry| !file.path.starts_with(entry))
     }) {
@@ -153,27 +132,24 @@ pub fn export_run(
     destination: &Path,
 ) -> Result<RunBundleReport, String> {
     let run_path = run.canonicalize().map_err(|e| e.to_string())?;
-    let name = run_path
-        .file_name()
+    let canonical = crate::store::run_manifest_path(&run_path)?;
+    let name = canonical
+        .file_stem()
         .and_then(|n| n.to_str())
-        .ok_or("expected run directory")?;
+        .ok_or("invalid run identity")?;
     if let Some(workspace) = run_path.parent().and_then(Path::parent)
         && run_path.parent() == Some(workspace.join("results").as_path())
     {
         check_detached_destination(workspace, destination)?;
-        let lock =
-            fs::File::open(workspace.join("results/access.lock")).map_err(|e| e.to_string())?;
-        lock.lock_shared().map_err(|e| e.to_string())?;
-        if !run_path.join("manifest.toml").is_file() {
-            return Err("selected run results are no longer available".into());
-        }
-        let manifest = read_retained_manifest(&run_path)?;
-        let inferred = manifest
-            .recipe
-            .get("input_set_id")
-            .and_then(|v| v.as_str())
-            .map(|id| workspace.join("assets/selections").join(id));
-        return export_run_directory(&run_path, name, inputs.or(inferred.as_deref()), destination);
+        return crate::store::with_available_run(workspace, &run_path, true, |path| {
+            let manifest = read_retained_manifest(path)?;
+            let inferred = manifest
+                .recipe
+                .input_set_id
+                .as_ref()
+                .map(|id| workspace.join("assets/selections").join(id));
+            export_run_directory(path, name, inputs.or(inferred.as_deref()), destination)
+        });
     }
     export_run_directory(&run_path, name, inputs, destination)
 }
@@ -198,13 +174,8 @@ fn export_run_directory(
                 return Err("bundle destination is inside its source input set".into());
             }
             let inputs = read_input_set(root)?;
-            bind_inputs(&manifest, &inputs)?;
-            if manifest
-                .recipe
-                .get("input_set_id")
-                .and_then(serde_json::Value::as_str)
-                != Some(inputs.id.as_str())
-            {
+            crate::store::validate_run_inputs(&manifest, &inputs)?;
+            if manifest.recipe.input_set_id.as_deref() != Some(inputs.id.as_str()) {
                 return Err("input set does not match the run".into());
             }
             Ok((root, inputs))
@@ -212,14 +183,14 @@ fn export_run_directory(
         .transpose()?;
     publish_directory(destination, |stage| {
         copy_member(run, Path::new("manifest.toml"), stage)?;
-        if let Some(reference) = manifest
-            .inputs
-            .iter()
-            .find(|f| f.path == Path::new("legacy-manifest.json"))
-        {
-            crate::store::verify_inputs(run, std::slice::from_ref(reference))?;
-            copy_member(run, Path::new("legacy-manifest.json"), stage)?;
-        }
+        let canonical = crate::store::run_manifest_path(run)?;
+        fs::create_dir(stage.join("runs")).map_err(|e| e.to_string())?;
+        crate::store::copy_tree(
+            &canonical,
+            &stage
+                .join("runs")
+                .join(canonical.file_name().ok_or("invalid run record")?),
+        )?;
         copy_optional(run, Path::new("scenarios/.history/logs"), stage)?;
         let mut scenarios = std::collections::HashSet::new();
         for scenario in manifest.scenarios {

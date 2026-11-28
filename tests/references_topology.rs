@@ -399,19 +399,9 @@ fn detached_reference_reader_rejects_duplicate_and_invalid_records() {
 
     drop(store);
     corrupt_references(&db, false);
-    assert!(
-        ObservationStore::open_read_only(&db)
-            .unwrap()
-            .read_level_references()
-            .is_err()
-    );
+    assert!(ObservationStore::open_read_only(&db).is_err());
     corrupt_references(&db, true);
-    assert!(
-        ObservationStore::open_read_only(&db)
-            .unwrap()
-            .read_level_references()
-            .is_err()
-    );
+    assert!(ObservationStore::open_read_only(&db).is_err());
 }
 
 #[test]
@@ -535,33 +525,21 @@ fn reference_json_cli_reports_success_and_operational_failures() {
 }
 
 fn corrupt_references(root: &std::path::Path, invalid_kind: bool) {
-    use sha2::{Digest, Sha256};
     pollster::block_on(async {
         let db = turso::Builder::new_local(root.to_str().unwrap())
             .build()
             .await
             .unwrap();
         let conn = db.connect().unwrap();
-        let mut rows=conn.query("SELECT payload FROM observation_metadata JOIN observation_revision ON observation_metadata.key=observation_revision.metadata_key ORDER BY id DESC LIMIT 1",()).await.unwrap();
-        let row = rows.next().await.unwrap().unwrap();
-        let turso::Value::Text(payload) = row.get_value(0).unwrap() else {
-            panic!("metadata text");
-        };
-        drop(rows);
-        let mut metadata: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        metadata["references"] = if invalid_kind {
-            serde_json::json!([{"station_id":"a","kind":"historical","date":null,"level_cm":1.0}])
-        } else {
-            serde_json::json!([{"station_id":"a","kind":"alert","date":null,"level_cm":1.0},{"station_id":"a","kind":"alert","date":null,"level_cm":2.0}])
-        };
-        let payload = serde_json::to_string(&metadata).unwrap();
-        let key = format!("{:x}", Sha256::digest(payload.as_bytes()));
-        conn.execute(
-            "INSERT INTO observation_metadata VALUES (?1,?2)",
-            (key.clone(), payload),
-        )
-        .await
-        .unwrap();
-        conn.execute("UPDATE observation_revision SET metadata_key=?1 WHERE id=(SELECT MAX(id) FROM observation_revision)",[key]).await.unwrap();
+        if invalid_kind {
+            assert!(
+                conn.execute("UPDATE station SET latitude=1000", ())
+                    .await
+                    .is_err()
+            );
+        }
+        conn.execute("UPDATE station SET name='corrupted'", ())
+            .await
+            .unwrap();
     });
 }

@@ -142,7 +142,11 @@ pub(crate) fn write_additional_forcing(
         ));
     }
     let tables = [
-        (QOBS_FILE, &forcing.qobs, !forcing.qobs.is_empty()),
+        (
+            QOBS_FILE,
+            &forcing.qobs,
+            forcing.missing_qobs || !forcing.qobs.is_empty(),
+        ),
         (
             RESERVOIR_FILE,
             &forcing.reservoirs,
@@ -191,6 +195,48 @@ mod tests {
     use chrono::Duration;
 
     #[test]
+    fn explicit_missing_forcing_writes_complete_engine_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path();
+        fs::write(input.join("PARHIG.hig"), b"2 QOBS_hora.PRN\n43 12\n13 QSUBST_hora.PRN\n1\n2\n8468\n4\n5\n6\n7\n8\n9\n10\n11\n12\n8181\n").unwrap();
+        let first: chrono::NaiveDateTime = "2026-11-28T00:00:00".parse().unwrap();
+        let forcing = PreparedAdditionalForcing {
+            timeline: IntervalAxis {
+                time_zone: "UTC".into(),
+                bounds: (0..3)
+                    .map(|hour| TimeInterval {
+                        start: first + Duration::hours(hour),
+                        end: first + Duration::hours(hour + 1),
+                    })
+                    .collect(),
+            },
+            qobs: BTreeMap::new(),
+            reservoirs: BTreeMap::new(),
+            wind: Some(vec![None; 3]),
+            disable_reservoirs: true,
+            missing_qobs: true,
+        };
+        write_additional_forcing(input, &forcing).unwrap();
+        for (name, columns) in [(QOBS_FILE, 2), (RESERVOIR_FILE, 13)] {
+            let table = fs::read_to_string(input.join(name)).unwrap();
+            let rows: Vec<_> = table.lines().collect();
+            assert_eq!(rows.len(), 4);
+            for row in &rows[1..] {
+                let values: Vec<_> = row.split_whitespace().skip(4).collect();
+                let expected = vec!["-1"; columns];
+                assert_eq!(values, expected);
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(input.join("vento.txt")).unwrap(),
+            "-1 -1\n-1 -1\n-1 -1\n"
+        );
+        let mut conflicting = forcing;
+        conflicting.qobs.insert(43, vec![Some(0.0); 3]);
+        assert!(write_additional_forcing(input, &conflicting).is_err());
+    }
+
+    #[test]
     fn serializers_keep_column_order_time_labels_and_missing_distinct_from_zero() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
@@ -221,6 +267,7 @@ mod tests {
                 None,
             ]),
             disable_reservoirs: false,
+            missing_qobs: false,
         };
         write_additional_forcing(path, &prepared).unwrap();
         let qobs = fs::read_to_string(path.join(QOBS_FILE)).unwrap();

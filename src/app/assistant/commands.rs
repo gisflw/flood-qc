@@ -210,7 +210,7 @@ fn run_summary(session: &Session, arguments: Value) -> Result {
                 "station_results":stations, "failure":scenario.error.as_ref().map(|failure| &failure.message)})
         }).collect();
         let reference = if summary.reference.is_empty() {
-            summary.manifest.recipe.pointer("/document/reference_time").cloned().unwrap_or(Value::Null)
+            Value::String(summary.manifest.recipe.document.reference_time.clone())
         } else {
             serde_json::json!(summary.reference)
         };

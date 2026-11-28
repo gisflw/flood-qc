@@ -63,7 +63,7 @@ pub struct OperationManifest {
     #[serde(default)]
     pub preparation_sha256: Option<String>,
     pub state: String,
-    pub recipe: serde_json::Value,
+    pub recipe: super::ExecutionRecipe,
     pub inputs: Vec<InputReference>,
     pub scenarios: Vec<ScenarioRecord>,
     pub created_at: String,
@@ -369,16 +369,86 @@ fn make_working_input_writable(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn write_run_manifest(root: &Path, manifest: &OperationManifest) -> Result<(), String> {
-    super::write_draft(&root.join("manifest.toml"), manifest)?;
-    sync_directory(root)
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResultReference {
+    run_id: String,
 }
 
-pub fn read_retained_manifest(root: &Path) -> Result<OperationManifest, String> {
-    let manifest: OperationManifest = super::read_draft(&root.join("manifest.toml"))?;
-    if manifest.state == "prepared" {
-        return read_operation_manifest(root);
+pub fn run_manifest_path(root: &Path) -> Result<PathBuf, String> {
+    let reference: ResultReference = super::read_draft(&root.join("manifest.toml"))?;
+    if !super::run_cache::valid_run_id(&reference.run_id) {
+        return Err("invalid run reference".into());
     }
+    let member = Path::new("runs").join(format!("{}.toml", reference.run_id));
+    let workspace = root.parent().and_then(Path::parent);
+    let managed = root
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|n| n == "results" || n == "work")
+        && workspace.is_some_and(|p| p.join("results/access.lock").is_file());
+    if managed {
+        if root.file_name().and_then(|n| n.to_str()) != Some(reference.run_id.as_str())
+            || root.join("runs").exists()
+        {
+            return Err("result reference does not match the managed run".into());
+        }
+        return Ok(workspace.ok_or("missing run workspace")?.join(member));
+    }
+    if root.join(&member).is_file() {
+        Ok(root.join(member))
+    } else {
+        Err("missing authoritative run record".into())
+    }
+}
+pub fn write_run_manifest(root: &Path, manifest: &OperationManifest) -> Result<(), String> {
+    if manifest.state == "prepared" {
+        super::write_draft(&root.join("manifest.toml"), manifest)?;
+    } else {
+        let managed = root
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == "work" || n == "results")
+            && root
+                .parent()
+                .and_then(Path::parent)
+                .is_some_and(|p| p.join("results/access.lock").is_file());
+        let workspace = if managed {
+            root.parent()
+                .and_then(Path::parent)
+                .ok_or("missing run workspace")?
+        } else {
+            root
+        };
+        let id = if managed {
+            super::run_cache::run_stage_id(root)?.to_owned()
+        } else {
+            root.file_name()
+                .and_then(|n| n.to_str())
+                .filter(|id| super::run_cache::valid_run_id(id))
+                .unwrap_or("standalone")
+                .to_owned()
+        };
+        let path = workspace.join("runs").join(format!("{id}.toml"));
+        let mut attempt = if path.is_file() {
+            super::run_cache::read_run_attempt(&path)?
+        } else {
+            super::run_cache::RunAttemptManifest::new(id.clone())
+        };
+        attempt.state = manifest.state.clone();
+        attempt.finished_at = manifest.finished_at.clone();
+        attempt.error = manifest.error.clone();
+        attempt.operation = Some(manifest.clone());
+        super::run_cache::write_run_attempt(workspace, &attempt)?;
+        super::write_draft(&root.join("manifest.toml"), &ResultReference { run_id: id })?;
+    }
+    sync_directory(root)
+}
+pub fn read_retained_manifest(root: &Path) -> Result<OperationManifest, String> {
+    let path = run_manifest_path(root)?;
+    let manifest = super::run_cache::read_run_attempt(&path)?
+        .operation
+        .ok_or("run has no execution record")?;
     if !["completed", "failed"].contains(&manifest.state.as_str())
         || !manifest
             .scenarios
@@ -431,7 +501,7 @@ pub fn read_operation_manifest(root: &Path) -> Result<OperationManifest, String>
             return Err("missing scenario forcing reference".into());
         }
     }
-    if manifest.recipe.get("workspace_scenarios").is_none()
+    if manifest.recipe.workspace_scenarios.is_none()
         && !manifest
             .inputs
             .iter()

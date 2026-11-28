@@ -19,7 +19,7 @@ pub struct RunParameters {
     pub reference_time: Option<String>,
     pub lookback_days: Option<u32>,
     pub forecast_days: Option<u32>,
-    pub historical_rainfall: Option<super::request::HistoricalRainfall>,
+    pub historical_rainfall: Option<crate::store::HistoricalRainfall>,
     /// None selects zero and the latest usable raw cycle of each product.
     pub scenarios: Option<Vec<RunScenario>>,
     pub forcing: Option<ForcingDocument>,
@@ -35,7 +35,7 @@ pub struct RunScenario {
     pub id: String,
     pub base: ScenarioBase,
     #[serde(default)]
-    pub edits: Vec<crate::analysis::ScenarioGridEdit>,
+    pub edits: Vec<crate::store::ScenarioGridEdit>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -46,7 +46,7 @@ pub enum ScenarioBase {
     Scenario { id: String },
 }
 
-pub type ForecastAdjustment = crate::analysis::ScenarioGridEdit;
+pub type ForecastAdjustment = crate::store::ScenarioGridEdit;
 
 impl std::str::FromStr for RunScenario {
     type Err = String;
@@ -202,16 +202,7 @@ pub struct OperationalRun {
     >,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ResolvedScenario {
-    pub forecast: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base: Option<String>,
-    pub edits: Vec<ForecastAdjustment>,
-}
-
-pub(super) type ResolvedScenarios = Vec<ResolvedScenario>;
+use crate::store::{ResolvedScenario, ResolvedScenarios};
 
 impl OperationalRun {
     pub fn open_workspace(workspace: PathBuf, now: DateTime<Utc>) -> Result<Self, String> {
@@ -284,7 +275,7 @@ impl OperationalRun {
         settings
     }
 
-    pub fn historical_rainfall(&self) -> super::request::HistoricalRainfall {
+    pub fn historical_rainfall(&self) -> crate::store::HistoricalRainfall {
         self.parameters
             .historical_rainfall
             .clone()
@@ -553,8 +544,7 @@ impl OperationalRun {
 
     pub fn check_parameters(&self) -> Result<(), String> {
         self.coverage()?;
-        if let super::request::HistoricalRainfall::Imerg { object_ids } = self.historical_rainfall()
-        {
+        if let crate::store::HistoricalRainfall::Imerg { object_ids } = self.historical_rainfall() {
             let mut seen = HashSet::new();
             if object_ids.is_empty()
                 || object_ids

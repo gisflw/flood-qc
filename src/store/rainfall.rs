@@ -282,6 +282,7 @@ mod tests {
     fn an_in_flight_reader_keeps_its_generation_during_publication() {
         fs::create_dir_all("runs").unwrap();
         let workspace = tempfile::tempdir_in("runs").unwrap();
+        File::create(workspace.path().join(".operation.lock")).unwrap();
         let reference = chrono::NaiveDate::from_ymd_opt(2026, 1, 1)
             .unwrap()
             .and_hms_opt(1, 0, 0)
@@ -292,7 +293,7 @@ mod tests {
             let manifest = super::super::OperationManifest {
                 preparation_sha256: None,
                 state: "completed".into(),
-                recipe: serde_json::Value::Null,
+                recipe: crate::store::recipe::test_recipe(),
                 inputs: Vec::new(),
                 created_at: reference.to_string(),
                 finished_at: Some(reference.to_string()),
@@ -311,7 +312,7 @@ mod tests {
                     station_result: None,
                 }],
             };
-            write_draft(&run.join("manifest.toml"), &manifest).unwrap();
+            crate::store::write_run_manifest(&run, &manifest).unwrap();
             let info = stage_rainfall(
                 &run,
                 reference,
@@ -328,7 +329,7 @@ mod tests {
             (run, info)
         };
         let (first_run, first) = build("first");
-        publish_run(workspace.path(), &first_run).unwrap();
+        let first_result = publish_run(workspace.path(), &first_run).unwrap();
         let (second_run, second) = build("second");
         let (reading, reader_ready) = mpsc::channel();
         let (release, reader_release) = mpsc::channel();
@@ -344,7 +345,9 @@ mod tests {
                         .decode(Path::new("member"), &mut None, |path| {
                             reading.send(()).unwrap();
                             // The timeout lets the scoped reader finish if the writer assertion fails.
-                            reader_release.recv_timeout(Duration::from_secs(2)).unwrap();
+                            reader_release
+                                .recv_timeout(Duration::from_secs(45))
+                                .unwrap();
                             fs::read_to_string(path).map_err(|e| e.to_string())
                         })
                         .cloned()
@@ -359,13 +362,17 @@ mod tests {
                 published.send(second).unwrap();
             });
             writer_ready.recv().unwrap();
-            let still_reading = writer_done.recv_timeout(Duration::from_millis(50)).is_err();
-            release.send(()).unwrap();
-            assert!(still_reading);
             let second = writer_done.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert!(first_result.is_dir());
+            release.send(()).unwrap();
             assert_eq!(rainfall_cache_info(workspace.path()).unwrap(), Some(second));
         });
-        let first_retired = !first_run.exists();
-        assert!(first_retired);
+        let retired = workspace.path().join("results").join(first.generation);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while retired.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let removed = !retired.exists();
+        assert!(removed);
     }
 }

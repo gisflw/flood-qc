@@ -1,6 +1,6 @@
 use super::{
     CALENDAR, CHUNK, FILL, INUNDATION_TILE, InundationLevel, InundationMask, InundationMetadata,
-    LEVELS, SCHEMA_VERSION, TIME_UNITS, format_error, schema,
+    LEVELS, TIME_UNITS, format_error, schema,
 };
 use crate::store::{StoreError, sync_directory};
 use chrono::TimeZone;
@@ -178,7 +178,6 @@ fn build_file(
 ) -> Result<FileMut, Box<dyn std::error::Error>> {
     let mut file = netcdf::create(path)?;
     file.add_attribute("Conventions", "CF-1.8")?;
-    file.add_attribute("schema_version", SCHEMA_VERSION)?;
     file.add_attribute("artifact_kind", "flood_mask")?;
     file.add_attribute("processing_json", serde_json::to_string(&meta.provenance)?)?;
     file.add_attribute("operation_timezone", meta.timeline.time_zone.as_str())?;

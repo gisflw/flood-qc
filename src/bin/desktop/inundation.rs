@@ -1343,7 +1343,9 @@ mod tests {
             root: directory.path().into(),
             scenario: "test".into(),
         };
-        let manifest = source.root.join("manifest.toml");
+        std::fs::create_dir(source.root.join("runs")).unwrap();
+        std::fs::write(source.root.join("manifest.toml"), b"run_id = 'test'\n").unwrap();
+        let manifest = source.root.join("runs/test.toml");
         std::fs::write(&manifest, b"first manifest").unwrap();
         let mut provenance = grid(4326).meta.provenance;
         provenance.run_manifest_sha256 = digest_file(&manifest).unwrap().0;

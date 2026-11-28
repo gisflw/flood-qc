@@ -911,7 +911,8 @@ mod tests {
         let manifest = canonical::OperationManifest {
             preparation_sha256: None,
             state: "failed".into(),
-            recipe: serde_json::Value::Null,
+            recipe: toml::from_str(&std::fs::read_to_string("tests/fixtures/recipe.toml").unwrap())
+                .unwrap(),
             inputs: vec![],
             scenarios: vec![
                 scenario("broken", "completed"),
@@ -922,7 +923,7 @@ mod tests {
             finished_at: None,
             error: Some("synthetic sibling failure".into()),
         };
-        canonical::write_draft(&root.join("manifest.toml"), &manifest).unwrap();
+        canonical::write_run_manifest(root, &manifest).unwrap();
     }
     #[test]
     fn partial_runs_keep_usable_siblings_and_reject_unsafe_scenario_paths() {
@@ -941,7 +942,7 @@ mod tests {
 
         let mut manifest = run.manifest.clone();
         manifest.scenarios[0].id = "../outside".into();
-        canonical::write_draft(&dir.path().join("manifest.toml"), &manifest).unwrap();
+        canonical::write_run_manifest(dir.path(), &manifest).unwrap();
         assert!(read_run(dir.path().into()).is_err());
     }
     #[test]
@@ -953,15 +954,15 @@ mod tests {
         std::fs::write(
             root.join("config.toml"),
             r#"[spatial]
-gpkg_path = "/workspace/rs_hydro_forecast/source/rs_hydro.gpkg"
-[engine]
-input_dir = "/workspace/rs_hydro_forecast/mgb_runner/Input"
-executable = "/workspace/rs_hydro_forecast/mgb_runner/MGB_Inercial_Prev_RSH"
+mini_layers = "/workspace/mgb-ops/target/rs_hydro_forecast/source/rs_hydro.gpkg"
+[model]
+input_dir = "/workspace/mgb-ops/target/rs_hydro_forecast/mgb_runner/Input"
+executable = "/workspace/mgb-ops/target/rs_hydro_forecast/mgb_runner/MGB_Inercial_Prev_RSH"
 "#,
         )
         .unwrap();
         let geometry = canonical::read_basin_geometry(Path::new(
-            "/workspace/rs_hydro_forecast/mgb_runner/Input/MINI.gtp",
+            "/workspace/mgb-ops/target/rs_hydro_forecast/mgb_runner/Input/MINI.gtp",
         ))
         .unwrap();
         let synthetic = root.join("data/runs/synthetic");
@@ -1039,7 +1040,7 @@ executable = "/workspace/rs_hydro_forecast/mgb_runner/MGB_Inercial_Prev_RSH"
         saved_trial(dir.path(), 0., 0.);
         let root = dir.path();
         let config = root.join("workspace.toml");
-        std::fs::write(&config, "[spatial]\ngpkg_path = \"missing.gpkg\"\n").unwrap();
+        std::fs::write(&config, "[spatial]\nmini_layers = \"missing.gpkg\"\n").unwrap();
         let mut project = open(config, root.into(), None).unwrap();
         Arc::get_mut(&mut project).unwrap().topology = vec![
             MiniTopology {
@@ -1073,7 +1074,7 @@ executable = "/workspace/rs_hydro_forecast/mgb_runner/MGB_Inercial_Prev_RSH"
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let config = root.join("workspace.toml");
-        std::fs::write(&config, "[spatial]\ngpkg_path = \"missing.gpkg\"\n").unwrap();
+        std::fs::write(&config, "[spatial]\nmini_layers = \"missing.gpkg\"\n").unwrap();
         let mut previous = open(config.clone(), root.into(), None).unwrap();
         let old = Arc::get_mut(&mut previous).unwrap();
         old.topology = vec![MiniTopology {
@@ -1123,7 +1124,7 @@ executable = "/workspace/rs_hydro_forecast/mgb_runner/MGB_Inercial_Prev_RSH"
         std::fs::create_dir_all(root.join("config")).unwrap();
         std::fs::create_dir_all(root.join("data")).unwrap();
         let config = root.join("config.toml");
-        std::fs::write(&config, "[spatial]\ngpkg_path = \"missing.gpkg\"\n").unwrap();
+        std::fs::write(&config, "[spatial]\nmini_layers = \"missing.gpkg\"\n").unwrap();
         let original = std::fs::read(&config).unwrap();
         let mut database =
             canonical::ObservationStore::create(&root.join("assets/registry.sqlite"), "UTC")

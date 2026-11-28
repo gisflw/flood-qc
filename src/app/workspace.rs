@@ -54,8 +54,8 @@ impl std::fmt::Display for FindingStatus {
     }
 }
 
-use crate::analysis::PrecipitationQcPolicy;
 use crate::store::ForecastProvider;
+use crate::store::PrecipitationQcPolicy;
 use serde::{Deserialize, Serialize, Serializer};
 use std::fs::{self, File};
 use std::io::Read;
@@ -108,7 +108,7 @@ fn serialize_optional_path<S: Serializer>(
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceConfig {
     pub spatial: Option<WorkspaceSpatial>,
-    #[serde(rename = "model", alias = "engine")]
+    #[serde(rename = "model")]
     pub engine: Option<WorkspaceEngine>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<WorkspaceRun>,
@@ -134,7 +134,7 @@ type Config = WorkspaceConfig;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkspaceSpatial {
-    #[serde(rename = "mini_layers", alias = "gpkg_path")]
+    #[serde(rename = "mini_layers")]
     pub gpkg_path: Option<String>,
     pub hand_raster: Option<PathBuf>,
     pub catchment_raster: Option<PathBuf>,
@@ -158,7 +158,7 @@ pub struct WorkspaceRun {
     pub lookback_days: u32,
     pub forecast_days: u32,
     pub timestep_hours: u32,
-    pub historical_rainfall: super::request::HistoricalRainfall,
+    pub historical_rainfall: crate::store::HistoricalRainfall,
 }
 impl Default for WorkspaceRun {
     fn default() -> Self {

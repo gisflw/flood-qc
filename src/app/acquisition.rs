@@ -194,7 +194,7 @@ impl AcquisitionDocument {
         } else {
             let document = ForecastDocument {
                 catalog: super::workspace::FORECASTS_PATH.into(),
-                artifact_root: "assets/forecasts".into(),
+                artifact_root: super::workspace::FORECASTS_PATH.into(),
                 providers: options.forecast_providers,
                 lookback_cycles: options.lookback_cycles,
                 buffer_fraction: options.buffer_fraction,
@@ -391,4 +391,30 @@ pub fn export_workspace_inventory(workspace: &Path, output: &Path) -> Result<usi
     let data = writer.into_inner().map_err(|error| error.to_string())?;
     crate::store::write_new_atomic(output, &data)?;
     Ok(count)
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+    #[test]
+    fn workspace_acquisition_uses_the_registered_forecast_object_root() {
+        let config: super::super::WorkspaceConfig = toml::from_str(
+            r#"
+[run]
+time_zone = "UTC"
+[spatial]
+bounds = [-55.0, -32.0, -50.0, -27.0]
+[acquisition]
+forecast_providers = ["ecmwf"]
+"#,
+        )
+        .unwrap();
+        let document = AcquisitionDocument::from_workspace(&config).unwrap();
+        let forecast = document.forecasts.unwrap();
+        assert_eq!(
+            forecast.catalog,
+            Path::new(super::super::workspace::FORECASTS_PATH)
+        );
+        assert_eq!(forecast.artifact_root, forecast.catalog);
+    }
 }

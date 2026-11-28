@@ -53,6 +53,14 @@ fn grid_basin_and_frame_preserve_canonical_values_and_reject_bad_mask() {
     };
     let file = dir.path().join("grid.nc");
     write_grid_series(&file, &g).unwrap();
+    assert!(
+        terrio::multidim::open(file.to_str().unwrap())
+            .unwrap()
+            .root
+            .attributes
+            .get("schema_version")
+            .is_none()
+    );
     let got = read_grid_series(&file).unwrap();
     assert_eq!(got.grid, g.grid);
     assert_eq!(got.timeline, g.timeline);
@@ -100,4 +108,64 @@ fn grid_basin_and_frame_preserve_canonical_values_and_reject_bad_mask() {
     let bad = dir.path().join("bad.nc");
     ds.write(bad.to_str().unwrap()).unwrap();
     assert!(read_basin_forcing(&bad).is_err());
+}
+
+#[test]
+fn readers_validate_required_variables_types_units_and_relationships_directly() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original.nc");
+    write_grid_series(
+        &original,
+        &GridSeries {
+            timeline: axis(),
+            grid: grid(),
+            values: vec![0.; 4],
+            valid: vec![true; 4],
+            provenance: provenance(),
+        },
+    )
+    .unwrap();
+    for change in ["missing", "type", "units", "time_bounds", "coordinate"] {
+        let mut ds = terrio::multidim::open(original.to_str().unwrap()).unwrap();
+        let idx = ds
+            .root
+            .arrays
+            .iter()
+            .position(|a| {
+                a.info.name
+                    == match change {
+                        "coordinate" => "latitude",
+                        "time_bounds" => "time_bounds",
+                        _ => "precipitation",
+                    }
+            })
+            .unwrap();
+        match change {
+            "missing" => {
+                ds.root.arrays.remove(idx);
+            }
+            "type" => {
+                let mut info = ds.root.arrays[idx].info.clone();
+                info.data_type = terrio::DataType::F32;
+                ds.root.arrays[idx] = Array::from_bytes(info, vec![0; 16]).unwrap();
+            }
+            "time_bounds" => {
+                let info = ds.root.arrays[idx].info.clone();
+                ds.root.arrays[idx] = Array::from_bytes(
+                    info,
+                    [0i64, 1].into_iter().flat_map(i64::to_le_bytes).collect(),
+                )
+                .unwrap();
+            }
+            _ => {
+                let bytes = ds.root.arrays[idx].read().unwrap().bytes;
+                let mut info = ds.root.arrays[idx].info.clone();
+                info.attributes["units"] = "invalid".into();
+                ds.root.arrays[idx] = Array::from_bytes(info, bytes).unwrap();
+            }
+        }
+        let bad = dir.path().join(format!("{change}.nc"));
+        ds.write(bad.to_str().unwrap()).unwrap();
+        assert!(read_grid_series(&bad).is_err(), "accepted {change}");
+    }
 }

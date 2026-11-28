@@ -435,6 +435,15 @@ fn calibration_action(
 }
 #[derive(Subcommand)]
 enum RunCommand {
+    /// Preview old history and unreferenced inputs, or explicitly apply pruning.
+    Prune {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        before: String,
+        #[arg(long)]
+        apply: bool,
+    },
     /// Retain a result set when the active results change.
     Keep {
         #[arg(long)]
@@ -555,10 +564,10 @@ fn parse_parameter<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, Str
     serde_json::from_str(value).map_err(|error| error.to_string())
 }
 
-fn parse_routing(value: &str) -> Result<mgb_ops::app::RoutingMode, String> {
+fn parse_routing(value: &str) -> Result<mgb_ops::store::RoutingMode, String> {
     match value {
-        "inertial" => Ok(mgb_ops::app::RoutingMode::Inertial),
-        "muskingum_cunge" => Ok(mgb_ops::app::RoutingMode::MuskingumCunge),
+        "inertial" => Ok(mgb_ops::store::RoutingMode::Inertial),
+        "muskingum_cunge" => Ok(mgb_ops::store::RoutingMode::MuskingumCunge),
         _ => Err("Use inertial or muskingum_cunge".into()),
     }
 }
@@ -583,8 +592,8 @@ impl RunOptions {
                 lookback_days: self.lookback_days,
                 forecast_days: self.forecast_days,
                 historical_rainfall: match self.historical_rainfall.as_deref() {
-                    Some("stations") if self.imerg_objects.is_empty() => Some(mgb_ops::app::HistoricalRainfall::Stations),
-                    Some("imerg") if !self.imerg_objects.is_empty() => Some(mgb_ops::app::HistoricalRainfall::Imerg { object_ids: self.imerg_objects }),
+                    Some("stations") if self.imerg_objects.is_empty() => Some(mgb_ops::store::HistoricalRainfall::Stations),
+                    Some("imerg") if !self.imerg_objects.is_empty() => Some(mgb_ops::store::HistoricalRainfall::Imerg { object_ids: self.imerg_objects }),
                     None if self.imerg_objects.is_empty() => None,
                     _ => return Err("select --historical-rainfall imerg with one or more --imerg-object values, or stations without objects".into()),
                 },
@@ -625,13 +634,6 @@ enum InputCommand {
         workspace: PathBuf,
         #[arg(long)]
         output: PathBuf,
-    },
-    /// Convert an exported legacy input set into retained registrations.
-    Convert {
-        #[arg(long)]
-        workspace: PathBuf,
-        #[arg(long)]
-        interchange: PathBuf,
     },
     /// Clear the current input selection while retaining registrations and runs.
     Discard {
@@ -725,22 +727,6 @@ enum WorkspaceCommand {
     Imerg {
         #[command(subcommand)]
         command: WorkspaceImergCommand,
-    },
-    /// Import logical station data into the registry.
-    ImportObservations {
-        #[arg(long)]
-        workspace: PathBuf,
-        #[arg(long)]
-        interchange: PathBuf,
-    },
-    /// Convert a legacy workspace into a new workspace.
-    Convert {
-        #[arg(long)]
-        source: PathBuf,
-        #[arg(long)]
-        workspace: PathBuf,
-        #[arg(long)]
-        interchange: PathBuf,
     },
     /// Initialize the workspace assets using config.toml.
     Init {
@@ -969,6 +955,16 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         }
         Command::Run { command } => {
             match command {
+                RunCommand::Prune {
+                    workspace,
+                    before,
+                    apply,
+                } => {
+                    serde_json::to_writer_pretty(
+                        &mut out,
+                        &mgb_ops::app::prune_workspace_history(&workspace, &before, apply)?,
+                    )?;
+                }
                 RunCommand::Keep { workspace, id } => {
                     mgb_ops::app::keep_workspace_results(&workspace, &id, true)?;
                     write!(out, "Retained {id}")?;
@@ -1127,18 +1123,6 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                     serde_json::to_writer_pretty(
                         &mut out,
                         &mgb_ops::app::save_workspace_inputs(&workspace.canonicalize()?, &output)?,
-                    )?;
-                }
-                InputCommand::Convert {
-                    workspace,
-                    interchange,
-                } => {
-                    serde_json::to_writer_pretty(
-                        &mut out,
-                        &mgb_ops::app::convert_saved_inputs(
-                            &workspace.canonicalize()?,
-                            &interchange,
-                        )?,
                     )?;
                 }
                 InputCommand::Discard { workspace } => {
@@ -1336,29 +1320,6 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                     }
                 }
             }
-            Ok(true)
-        }
-        Command::Workspace {
-            command:
-                WorkspaceCommand::ImportObservations {
-                    workspace,
-                    interchange,
-                },
-        } => {
-            let revision = mgb_ops::app::import_registered_observations(&workspace, &interchange)?;
-            writeln!(out, "Imported observation revision {revision}")?;
-            Ok(true)
-        }
-        Command::Workspace {
-            command:
-                WorkspaceCommand::Convert {
-                    source,
-                    workspace,
-                    interchange,
-                },
-        } => {
-            mgb_ops::app::convert_workspace(&source, &workspace, &interchange)?;
-            writeln!(out, "Converted workspace: {}", workspace.display())?;
             Ok(true)
         }
         Command::Workspace {

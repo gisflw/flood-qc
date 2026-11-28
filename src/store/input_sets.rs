@@ -45,7 +45,7 @@ pub struct InputSetManifest {
     pub id: String,
     pub created_at: String,
     pub engine: InputReference,
-    pub recipe: serde_json::Value,
+    pub recipe: super::ExecutionRecipe,
     pub files: Vec<InputReference>,
     #[serde(default)]
     pub objects: Vec<RegisteredFile>,
@@ -62,7 +62,7 @@ pub struct RegisteredFile {
     pub member: Option<PathBuf>,
 }
 
-fn object_filename(member: &InputReference) -> String {
+pub(super) fn object_filename(member: &InputReference) -> String {
     member
         .path
         .extension()
@@ -240,7 +240,7 @@ pub struct CurrentInputSet {
     pub saved_to: Option<PathBuf>,
 }
 
-fn valid_id(id: &str) -> bool {
+pub(super) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 96
         && id.as_bytes()[0].is_ascii_alphanumeric()
@@ -267,7 +267,29 @@ pub fn current_input_set(workspace: &Path) -> Result<Option<CurrentInputSet>, St
 pub fn current_input_root(workspace: &Path) -> Result<Option<PathBuf>, String> {
     Ok(current_input_set(workspace)?.map(|set| input_cache(workspace).join(set.id)))
 }
+pub(super) fn input_read_lock(root: &Path) -> Result<Option<fs::File>, String> {
+    let Some(objects) = root
+        .ancestors()
+        .map(|p| p.join("assets/objects"))
+        .find(|p| p.is_dir())
+    else {
+        return Ok(None);
+    };
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(objects.join("access.lock"))
+        .map_err(|e| e.to_string())?;
+    file.lock_shared().map_err(|e| e.to_string())?;
+    Ok(Some(file))
+}
 pub fn read_input_set(root: &Path) -> Result<InputSetManifest, String> {
+    let _objects = input_read_lock(root)?;
+    read_input_set_unlocked(root)
+}
+pub(super) fn read_input_set_unlocked(root: &Path) -> Result<InputSetManifest, String> {
     let manifest: InputSetManifest = read_draft(&root.join("input-set.toml"))?;
     if !valid_id(&manifest.id) {
         return Err("unsupported input set".into());
@@ -330,45 +352,30 @@ pub fn read_input_set(root: &Path) -> Result<InputSetManifest, String> {
         .iter()
         .find(|m| m.path == Path::new("sources/recipe.toml"))
         .ok_or("missing recipe")?;
-    let recorded_recipe: serde_json::Value =
+    let recorded_recipe: super::ExecutionRecipe =
         read_draft(&input_member(root, &manifest, recipe_member)?)?;
     if recorded_recipe != manifest.recipe {
         return Err("input-set recipe differs from indexed recipe".into());
     }
-    let recipe = manifest
-        .recipe
-        .as_object()
-        .ok_or("invalid input-set recipe")?;
-    if recipe.get("engine_identity")
-        != Some(&serde_json::to_value(&manifest.engine).map_err(|e| e.to_string())?)
-    {
+    let recipe = &manifest.recipe;
+    if recipe.engine_identity != manifest.engine {
         return Err("input-set engine identity differs from recipe".into());
     }
-    let document = recipe
-        .get("document")
-        .and_then(|v| v.as_object())
-        .ok_or("missing input document")?;
-    let scenarios = document
-        .get("scenarios")
-        .and_then(|v| v.as_array())
-        .ok_or("missing scenarios")?;
+    let scenarios = &recipe.document.scenarios;
     let resolved = recipe
-        .get("workspace_scenarios")
-        .and_then(|v| v.as_array())
+        .workspace_scenarios
+        .as_ref()
         .ok_or("missing resolved scenarios")?;
     if scenarios.is_empty() || scenarios.len() != resolved.len() {
         return Err("invalid resolved scenario membership".into());
     }
     let mut seen = std::collections::HashSet::new();
     for scenario in scenarios {
-        let id = scenario
-            .get("id")
-            .and_then(|v| v.as_str())
-            .ok_or("missing scenario ID")?;
+        let id = &scenario.id;
         if !valid_id(id) || !seen.insert(id) {
             return Err("invalid scenario identity".into());
         }
-        if let Some(base) = scenario.get("base").and_then(|v| v.as_str())
+        if let Some(base) = &scenario.base
             && (base == id || !seen.contains(base))
         {
             return Err("invalid scenario base".into());
@@ -489,12 +496,26 @@ pub(crate) fn publish_captured_input_set(
     Ok(destination)
 }
 
+/// Check that a run selects exactly the immutable files and recipe it captured.
+pub(crate) fn validate_run_inputs(
+    run: &super::OperationManifest,
+    inputs: &InputSetManifest,
+) -> Result<(), String> {
+    let mut recipe = run.recipe.clone();
+    recipe.input_set_id = None;
+    if inputs.files != run.inputs || inputs.recipe != recipe {
+        return Err("input values or recipe do not match the run".into());
+    }
+    Ok(())
+}
+
 /// Resolve shared immutable members into disposable execution storage.
 pub(crate) fn materialize_input_set(
     root: &Path,
     destination: &Path,
 ) -> Result<InputSetManifest, String> {
-    let manifest = read_input_set(root)?;
+    let _objects = input_read_lock(root)?;
+    let manifest = read_input_set_unlocked(root)?;
     publish_directory(destination, |stage| {
         for member in &manifest.files {
             let destination = stage.join(&member.path);
@@ -508,12 +529,13 @@ pub(crate) fn materialize_input_set(
         let mut local = manifest.clone();
         local.objects.clear();
         write_draft(&stage.join("input-set.toml"), &local)?;
-        read_input_set(stage)
+        read_input_set_unlocked(stage)
     })
 }
 
 pub fn save_input_set(root: &Path, destination: &Path) -> Result<InputSetManifest, String> {
-    let manifest = read_input_set(root)?;
+    let _objects = input_read_lock(root)?;
+    let manifest = read_input_set_unlocked(root)?;
     if destination.starts_with(root) || root.starts_with(destination) {
         return Err("save inputs to an independent directory".into());
     }
@@ -529,44 +551,42 @@ pub fn save_input_set(root: &Path, destination: &Path) -> Result<InputSetManifes
         exported.objects.clear();
         if let Some(existing) = &manifest.observation_snapshot {
             super::copy_staged_tree(&root.join(&existing.path), &stage.join(&existing.path))?;
-        } else if let Some(revision) = manifest.recipe["document"]["observed"]["revision"].as_i64()
+        } else if let Some(revision) = manifest.recipe.document.observed.revision
             && !stage.join("sources/observations.sqlite").is_file()
         {
-            let source = manifest.recipe["document"]["observed"]["path"]
-                .as_str()
-                .ok_or("missing observation registry path")?;
-            let source = if Path::new(source).ends_with("assets/registry.sqlite") {
+            let source = &manifest.recipe.document.observed.path;
+            let source = if source.ends_with("assets/registry.sqlite") {
                 root.ancestors()
                     .find(|p| p.join("assets/registry.sqlite").is_file())
                     .map(|p| p.join("assets/registry.sqlite"))
-                    .unwrap_or_else(|| source.into())
+                    .unwrap_or_else(|| source.clone())
             } else {
-                source.into()
+                source.clone()
             };
             let store = super::ObservationStore::open_revision(&source, revision)
                 .map_err(|e| e.to_string())?;
-            if let Some(identity) = manifest.recipe["observation_registry_id"].as_str()
+            if let Some(identity) = manifest.recipe.observation_registry_id.as_deref()
                 && store.registry_id().map_err(|e| e.to_string())? != identity
             {
                 return Err("observation registry identity differs from pinned inputs".into());
             }
             let target = stage.join("sources/observations.sqlite");
-            let doc = &manifest.recipe["document"];
-            let selected: Vec<super::Station> =
-                serde_json::from_value(doc["selected_stations"].clone())
-                    .map_err(|e| e.to_string())?;
+            let doc = &manifest.recipe.document;
             let selection = super::ObservationSelection {
                 provider_codes: Vec::new(),
-                station_ids: selected.iter().map(|s| s.station_id.clone()).collect(),
+                station_ids: manifest
+                    .recipe
+                    .selected_stations
+                    .iter()
+                    .map(|s| s.station_id.clone())
+                    .collect(),
             };
-            let start = doc["historical_first_end"]
-                .as_str()
-                .ok_or("missing historical start")?
+            let start = doc
+                .historical_first_end
                 .parse::<chrono::NaiveDateTime>()
                 .map_err(|e| e.to_string())?;
-            let end = doc["historical_last_end"]
-                .as_str()
-                .ok_or("missing historical end")?
+            let end = doc
+                .historical_last_end
                 .parse::<chrono::NaiveDateTime>()
                 .map_err(|e| e.to_string())?;
             let mut at = start;
@@ -579,15 +599,14 @@ pub fn save_input_set(root: &Path, destination: &Path) -> Result<InputSetManifes
                 at += chrono::Duration::hours(1);
             }
             let timeline = super::IntervalAxis {
-                time_zone: doc["time_zone"].as_str().ok_or("missing timezone")?.into(),
+                time_zone: doc.time_zone.clone(),
                 bounds,
             };
-            let extra: Vec<String> = serde_json::from_value(doc["levels"]["station_ids"].clone())
-                .map_err(|e| e.to_string())?;
+            let extra = &doc.levels.station_ids;
             if selection.provider_codes.is_empty() && selection.station_ids.is_empty() {
                 store.export_revision(&target)
             } else {
-                store.snapshot_revision(&target, &selection, &timeline, &[], &extra)
+                store.snapshot_revision(&target, &selection, &timeline, &[], extra)
             }
             .map_err(|e| e.to_string())?;
             let (sha256, size) = super::digest_file(&target)?;
@@ -599,7 +618,7 @@ pub fn save_input_set(root: &Path, destination: &Path) -> Result<InputSetManifes
             });
         }
         write_draft(&stage.join("input-set.toml"), &exported)?;
-        read_input_set(stage)?;
+        read_input_set_unlocked(stage)?;
         Ok(exported)
     })
 }
@@ -693,7 +712,7 @@ mod registry_tests {
             id: "test".into(),
             created_at: "2026-01-01T00:00:00Z".into(),
             engine: files[0].clone(),
-            recipe: serde_json::Value::Null,
+            recipe: crate::store::recipe::test_recipe(),
             files,
             objects: Vec::new(),
             observation_snapshot: None,

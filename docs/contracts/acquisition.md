@@ -105,8 +105,9 @@ are grouped into requests bounded by the configured window size.
 
 Missing measurements alone do not invalidate successful historical coverage.
 Use `--force` to retrieve revisions or retry a previously empty historical day.
-Full-day coverage is stored with canonical observations; current-day progress
-is retained in `assets/ana-partial-coverage.json`. Future and incomplete-hour
+Full-day and partial-day coverage are stored in typed relational tables with
+canonical observations in `assets/registry.sqlite`, in the same acquisition
+transaction as the samples and response provenance. Future and incomplete-hour
 readings are excluded using the current completed-hour cutoff.
 
 ### Retained responses and normalization

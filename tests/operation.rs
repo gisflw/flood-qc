@@ -689,7 +689,7 @@ fn failed_scenario_archives_sibling_outcome_and_lock_rejects_overlap() {
     assert_eq!(report.scenarios[1].exit_code, Some(3));
     let manifest: serde_json::Value = mgb_ops::store::read_draft(&report.run_artifact).unwrap();
     assert_eq!(manifest["state"], "failed");
-    assert_eq!(manifest["operation"]["scenarios"][0]["state"], "completed");
+    assert_eq!(manifest["scenarios"][0]["state"], "completed");
     fs::write(path.join("Input/control.txt"), "").unwrap();
     let empty_request = fs::read_to_string(path.join("request.toml"))
         .unwrap()
@@ -757,7 +757,7 @@ fn malformed_output_archives_completed_siblings_and_bounded_log_tails() {
             .contains("incorrect stream length")
     );
     let manifest: serde_json::Value = mgb_ops::store::read_draft(&report.run_artifact).unwrap();
-    assert_eq!(manifest["operation"]["scenarios"][2]["state"], "completed");
+    assert_eq!(manifest["scenarios"][2]["state"], "completed");
     let diagnostic = manifest["diagnostics"]
         .as_array()
         .unwrap()
@@ -801,7 +801,7 @@ fn final_manifest_failure_reaps_children_and_archives_attempt() {
         .path();
     let manifest: serde_json::Value = mgb_ops::store::read_draft(&manifest).unwrap();
     assert_eq!(manifest["state"], "failed");
-    assert_eq!(manifest["operation"]["scenarios"][0]["state"], "completed");
+    assert_eq!(manifest["scenarios"][0]["state"], "completed");
     assert!(mgb_ops::discover_trials(&path).unwrap().is_empty());
 }
 
@@ -1124,17 +1124,15 @@ fn supplied_instructions_match_registered_and_frozen_execution() {
         .unwrap();
     let edits: Vec<_> = [2., 3.]
         .into_iter()
-        .map(
-            |multiplication_factor| mgb_ops::analysis::ScenarioGridEdit {
-                start: time("2026-01-01T02:00:00"),
-                end: time("2026-01-01T03:00:00"),
-                bbox: None,
-                multiplication_factor,
-                rotation_deg: 0.,
-                shift_lon_pixels: 0.,
-                shift_lat_pixels: 0.,
-            },
-        )
+        .map(|multiplication_factor| mgb_ops::store::ScenarioGridEdit {
+            start: time("2026-01-01T02:00:00"),
+            end: time("2026-01-01T03:00:00"),
+            bbox: None,
+            multiplication_factor,
+            rotation_deg: 0.,
+            shift_lon_pixels: 0.,
+            shift_lat_pixels: 0.,
+        })
         .collect();
     drop(catalog);
     let mut document: mgb_ops::PreparationDocument =
@@ -1234,7 +1232,7 @@ fn cancellation_reaps_engines_archives_outcomes_and_releases_lock() {
         }
         let manifest: serde_json::Value = mgb_ops::store::read_draft(&report.run_artifact).unwrap();
         assert_eq!(manifest["state"], "cancelled");
-        assert_eq!(manifest["operation"]["scenarios"][0]["state"], "completed");
+        assert_eq!(manifest["scenarios"][0]["state"], "completed");
         assert!(mgb_ops::discover_trials(&root).unwrap().is_empty());
         let lock = fs::OpenOptions::new()
             .read(true)
@@ -1340,10 +1338,7 @@ fn cli_sigint_cancels_history_and_reaps_child() {
     let archive = Path::new(result["report"]["run_artifact"].as_str().unwrap());
     let manifest: serde_json::Value = mgb_ops::store::read_draft(archive).unwrap();
     assert_eq!(manifest["state"], "cancelled");
-    assert_eq!(
-        manifest["operation"]["scenarios"][0]["error"]["stage"],
-        "history"
-    );
+    assert_eq!(manifest["scenarios"][0]["error"]["stage"], "history");
 
     #[cfg(target_os = "linux")]
     assert!(!Path::new("/proc").join(pid.trim()).exists());
@@ -1691,9 +1686,9 @@ fn workspace_parameters_resolve_cycles_and_freeze_forecast_corrections_once() {
     let manifest = mgb_ops::store::read_operation_manifest(&prepared).unwrap();
     assert_eq!(manifest.scenarios.len(), 3);
     let corrected = &manifest.scenarios[2].id;
-    let edits = &manifest.recipe["workspace_scenarios"][2]["edits"];
-    assert_eq!(edits[0]["multiplication_factor"], 2.0);
-    assert_eq!(edits[1]["multiplication_factor"], 3.0);
+    let edits = &manifest.recipe.workspace_scenarios.as_ref().unwrap()[2].edits;
+    assert_eq!(edits[0].multiplication_factor, 2.0);
+    assert_eq!(edits[1].multiplication_factor, 3.0);
     assert!(!prepared.join("request.toml").exists());
     assert!(prepared.join("sources/forecasts").exists());
     let working = mgb_ops::store::read_grid_series(
@@ -1722,8 +1717,18 @@ fn workspace_parameters_resolve_cycles_and_freeze_forecast_corrections_once() {
     let run = operation.run_all_report(&mgb_ops::OperationControl::default());
     assert!(run.error.is_none(), "{:?}", run.error);
     let first = run.execution.unwrap();
+    let cleanup =
+        mgb_ops::app::prune_workspace_history(&root, "2099-01-01T00:00:00Z", true).unwrap();
+    assert!(cleanup.protected_runs.contains(&first.run_id));
+    assert!(root.join("assets/objects/forecasts/access.lock").is_file());
+    assert!(
+        mgb_ops::store::read_input_set(&root.join("assets/selections").join(&first.run_id)).is_ok()
+    );
     let active = mgb_ops::store::read_retained_manifest(&first.run_root).unwrap();
-    assert_eq!(active.recipe["workspace_scenarios"][2]["edits"], *edits);
+    assert_eq!(
+        active.recipe.workspace_scenarios.as_ref().unwrap()[2].edits,
+        *edits
+    );
 
     operation
         .set_scenarios(&["missing-provider".into()])
@@ -1745,8 +1750,8 @@ fn workspace_parameters_resolve_cycles_and_freeze_forecast_corrections_once() {
     let saved: serde_json::Value =
         mgb_ops::store::read_draft(&root.join("runs").join(format!("{id}.toml"))).unwrap();
     assert_eq!(
-        saved["operation"]["recipe"]["workspace_scenarios"][2]["edits"],
-        *edits
+        saved["recipe"]["workspace_scenarios"][2]["edits"],
+        serde_json::to_value(edits).unwrap()
     );
     assert!(!first.run_root.exists());
 }
@@ -1805,7 +1810,7 @@ fn registered_inputs_are_reused_and_retained_without_a_decision() {
     let frozen = mgb_ops::app::current_workspace_inputs(&root)
         .unwrap()
         .unwrap();
-    assert_eq!(manifest.recipe["input_set_id"], frozen.id);
+    assert_eq!(manifest.recipe.input_set_id.unwrap(), frozen.id);
     assert_eq!(manifest.inputs, frozen.files);
     assert!(mgb_ops::store::read_input_set(&first_root).is_ok());
     let source = saved.join("input-set.toml");
@@ -1814,6 +1819,131 @@ fn registered_inputs_are_reused_and_retained_without_a_decision() {
     mgb_ops::store::write_draft(&source, &changed).unwrap();
     assert!(mgb_ops::store::read_input_set(&saved).is_err());
     assert!(report.run_artifact.is_file());
+}
+
+#[test]
+fn history_pruning_preserves_kept_replay_and_reclaims_only_unreferenced_versions() {
+    let _guard = serialize_fixture();
+    fs::create_dir_all("runs").unwrap();
+    let dir = tempfile::tempdir_in("runs").unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut batch = fixture(&root);
+    batch.samples.push(ObservationSample {
+        series_id: "r".into(),
+        observed_at: time("2026-01-01T00:00:00"),
+        value: Some(ObservationValue::RainMm(1.0)),
+    });
+    configure_workspace(&root, &batch);
+    let run = || {
+        let operation =
+            mgb_ops::app::OperationalRun::open_workspace(root.clone(), chrono::Utc::now()).unwrap();
+        let report = operation.run_all_report(&Default::default());
+        assert!(report.error.is_none(), "{:?}", report.error);
+        report.execution.unwrap()
+    };
+    fs::write(root.join("Input/reviewed-parameter.txt"), b"first").unwrap();
+    let first = run();
+    mgb_ops::app::keep_workspace_results(&root, &first.run_id, true).unwrap();
+    let first_manifest = mgb_ops::store::read_retained_manifest(&first.run_root).unwrap();
+    let selected = root
+        .join("assets/selections")
+        .join(first_manifest.recipe.input_set_id.as_ref().unwrap());
+    let before =
+        mgb_ops::store::read_result_series(&first.run_root.join("results/zero/basin.nc")).unwrap();
+    fs::write(
+        root.join("Input/reviewed-parameter.txt"),
+        b"second unique version",
+    )
+    .unwrap();
+    let second = run();
+    let second_inputs = mgb_ops::store::current_input_set(&root).unwrap().unwrap();
+    let second_set =
+        mgb_ops::store::read_input_set(&root.join("assets/selections").join(&second_inputs.id))
+            .unwrap();
+    let orphan = second_set
+        .objects
+        .iter()
+        .find(|o| o.path == Path::new("baseline/Input/reviewed-parameter.txt"))
+        .unwrap()
+        .object
+        .clone();
+    let mut registry =
+        ObservationStore::open_writable(&root.join("assets/registry.sqlite")).unwrap();
+    let mut station = batch.stations[0].clone();
+    station.name = "Updated inventory after acquisition".into();
+    registry.update_station_inventory(&[station]).unwrap();
+    let new_revision = registry.revision().unwrap();
+    assert!(new_revision > first_manifest.recipe.document.observed.revision.unwrap());
+    drop(registry);
+    fs::write(root.join("Input/reviewed-parameter.txt"), b"third").unwrap();
+    let latest = run();
+    let db = mgb_ops::store::digest_file(&root.join("assets/registry.sqlite")).unwrap();
+    let cutoff = "2099-01-01T00:00:00Z";
+    // A plausible but wrong extant selection must not let GC erase the real
+    // inputs of either an active or explicitly kept run.
+    for report in [&first, &latest] {
+        let original = fs::read(&report.run_artifact).unwrap();
+        let mut wrong: toml::Value =
+            toml::from_str(std::str::from_utf8(&original).unwrap()).unwrap();
+        wrong["recipe"]["input_set_id"] = toml::Value::String(second_inputs.id.clone());
+        mgb_ops::store::write_draft(&report.run_artifact, &wrong).unwrap();
+        assert!(mgb_ops::app::prune_workspace_history(&root, cutoff, true).is_err());
+        assert!(second.run_artifact.is_file());
+        assert!(root.join("assets/objects").join(&orphan).is_dir());
+        fs::write(&report.run_artifact, original).unwrap();
+    }
+    let preview = mgb_ops::app::prune_workspace_history(&root, cutoff, false).unwrap();
+    assert!(preview.runs.contains(&second.run_id));
+    assert!(!preview.runs.contains(&first.run_id));
+    assert!(!preview.runs.contains(&latest.run_id));
+    assert!(!preview.applied);
+    assert!(
+        root.join("runs")
+            .join(format!("{}.toml", second.run_id))
+            .is_file()
+    );
+    assert!(root.join("assets/objects").join(&orphan).is_dir());
+    let applied = mgb_ops::app::prune_workspace_history(&root, cutoff, true).unwrap();
+    assert!(applied.applied);
+    assert!(applied.reclaimable_bytes > 0);
+    assert!(
+        !root
+            .join("runs")
+            .join(format!("{}.toml", second.run_id))
+            .exists()
+    );
+    assert!(!root.join("assets/objects").join(&orphan).exists());
+    assert_eq!(
+        mgb_ops::store::digest_file(&root.join("assets/registry.sqlite")).unwrap(),
+        db
+    );
+    let replay = mgb_ops::app::execute_input_set(
+        &root,
+        &selected,
+        &root.join("engine"),
+        &Default::default(),
+    )
+    .unwrap();
+    let after =
+        mgb_ops::store::read_result_series(&replay.run_root.join("results/zero/basin.nc")).unwrap();
+    assert_eq!(before.timeline, after.timeline);
+    assert_eq!(before.precipitation, after.precipitation);
+    assert_eq!(before.flow, after.flow);
+    assert_eq!(before.raw_level_cm, after.raw_level_cm);
+    let reference: toml::Value =
+        toml::from_str(&fs::read_to_string(first.run_root.join("manifest.toml")).unwrap()).unwrap();
+    assert_eq!(reference.as_table().unwrap().len(), 1);
+    assert_eq!(reference["run_id"].as_str(), Some(first.run_id.as_str()));
+    let record: toml::Value = toml::from_str(
+        &fs::read_to_string(root.join("runs").join(format!("{}.toml", first.run_id))).unwrap(),
+    )
+    .unwrap();
+    assert!(record.get("record").is_none());
+    assert!(record.get("operation").is_none());
+    assert!(record.get("inputs").is_some());
+    assert!(record.get("scenarios").is_some());
+    mgb_ops::app::keep_workspace_results(&root, &first.run_id, false).unwrap();
+    assert!(!first.run_root.exists());
 }
 
 #[test]
@@ -1842,7 +1972,7 @@ fn derived_scenario_failure_retains_captured_inputs_before_engine_execution() {
     parameters.scenarios = Some(vec![mgb_ops::app::RunScenario {
         id: "outside-grid".into(),
         base: mgb_ops::app::ScenarioBase::Zero,
-        edits: vec![mgb_ops::analysis::ScenarioGridEdit {
+        edits: vec![mgb_ops::store::ScenarioGridEdit {
             start: time("2026-01-01T02:00:00"),
             end: time("2026-01-01T03:00:00"),
             bbox: None,
@@ -1883,7 +2013,8 @@ fn derived_scenario_failure_retains_captured_inputs_before_engine_execution() {
 #[test]
 fn registered_imerg_runs_are_pinned_and_exported_for_replay() {
     use chrono::Duration;
-    use mgb_ops::app::{HistoricalRainfall, OperationalRun};
+    use mgb_ops::app::OperationalRun;
+    use mgb_ops::store::HistoricalRainfall;
     use mgb_ops::store::{GridSeries, IntervalAxis, Provenance, RegularGridSpec, TimeInterval};
 
     let _guard = serialize_fixture();
@@ -2026,178 +2157,4 @@ fn registered_imerg_runs_are_pinned_and_exported_for_replay() {
     assert_eq!(original.flow_valid, replay.flow_valid);
     assert_eq!(original.raw_level_cm, replay.raw_level_cm);
     assert_eq!(original.raw_level_valid, replay.raw_level_valid);
-}
-
-#[test]
-#[ignore = "explicit PyArrow legacy conversion and replay qualification"]
-fn legacy_saved_inputs_convert_and_replay_with_and_without_forecast() {
-    use chrono::Duration;
-    use mgb_ops::app::OperationalRun;
-    use mgb_ops::store::{
-        CanonicalForecastMetadata, ForecastCatalog, GridSeries, IntervalAxis, Provenance,
-        RegularGridSpec, TimeInterval,
-    };
-
-    let _guard = serialize_fixture();
-    let python = std::env::var_os("MGB_LEGACY_PYTHON")
-        .expect("set MGB_LEGACY_PYTHON to a Python with PyArrow");
-    let project = Path::new(env!("CARGO_MANIFEST_DIR"));
-    fs::create_dir_all("runs").unwrap();
-    let temporary = tempfile::tempdir_in("runs").unwrap();
-    let root = temporary.path().canonicalize().unwrap();
-    for with_forecast in [false, true] {
-        let source = root.join(if with_forecast { "forecast" } else { "zero" });
-        fs::create_dir(&source).unwrap();
-        let mut batch = fixture(&source);
-        batch.samples.push(ObservationSample {
-            series_id: "r".into(),
-            observed_at: time("2026-01-01T00:00:00"),
-            value: Some(ObservationValue::RainMm(1.0)),
-        });
-        configure_workspace(&source, &batch);
-        let mut operation =
-            OperationalRun::open_workspace(source.clone(), chrono::Utc::now()).unwrap();
-        if with_forecast {
-            let grid = RegularGridSpec::new([-1.0, -1.0, 1.0, 1.0], 1.0).unwrap();
-            let cells = grid.latitudes.len() * grid.longitudes.len();
-            let start = time("2026-01-01T02:00:00");
-            let forecast = GridSeries {
-                timeline: IntervalAxis {
-                    time_zone: "UTC".into(),
-                    bounds: vec![TimeInterval {
-                        start,
-                        end: start + Duration::hours(25),
-                    }],
-                },
-                grid,
-                values: vec![50.0; cells],
-                valid: vec![true; cells],
-                provenance: Provenance {
-                    source_ids: vec!["legacy-forecast-fixture".into()],
-                    processing: serde_json::json!({}),
-                },
-            };
-            let native = source.join("forecast.nc");
-            mgb_ops::store::write_grid_series(&native, &forecast).unwrap();
-            let path = mgb_ops::app::forecast_assets(&source);
-            let mut catalog = ForecastCatalog::open(&source, &path, &path).unwrap();
-            catalog
-                .register_canonical(
-                    &native,
-                    &CanonicalForecastMetadata {
-                        provider: "fixture".into(),
-                        model: "native".into(),
-                        product: "rain".into(),
-                        cycle_utc: start.and_utc(),
-                    },
-                )
-                .unwrap();
-            operation
-                .set_scenarios(&[
-                    "zero".into(),
-                    "fixture/native/rain@2026-01-01T02:00:00Z".into(),
-                ])
-                .unwrap();
-        } else {
-            operation.set_scenarios(&["zero".into()]).unwrap();
-        }
-        let run = operation.run_all_report(&Default::default());
-        assert!(run.error.is_none(), "{:?}", run.error);
-        let run = run.execution.unwrap();
-        let portable = root.join(if with_forecast {
-            "portable-forecast"
-        } else {
-            "portable-zero"
-        });
-        let inputs = mgb_ops::app::save_workspace_inputs(&source, &portable).unwrap();
-        let recipe = root.join(if with_forecast {
-            "recipe-forecast.json"
-        } else {
-            "recipe-zero.json"
-        });
-        fs::write(&recipe, serde_json::to_vec_pretty(&inputs.recipe).unwrap()).unwrap();
-        let legacy = root.join(if with_forecast {
-            "legacy-forecast"
-        } else {
-            "legacy-zero"
-        });
-        let output = Command::new(&python)
-            .arg(project.join("tests/support/legacy_saved_fixture.py"))
-            .arg(&portable)
-            .arg(&recipe)
-            .arg(&legacy)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let before = mgb_ops::store::digest_file(&legacy.join("input-set.json")).unwrap();
-        let interchange = root.join(if with_forecast {
-            "interchange-forecast"
-        } else {
-            "interchange-zero"
-        });
-        let output = Command::new(&python)
-            .arg(project.join("tools/export_legacy_registry.py"))
-            .arg(&legacy)
-            .arg(&interchange)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            mgb_ops::store::digest_file(&legacy.join("input-set.json")).unwrap(),
-            before
-        );
-        let receiver = root.join(if with_forecast {
-            "receiver-forecast"
-        } else {
-            "receiver-zero"
-        });
-        fs::create_dir(&receiver).unwrap();
-        let converted = mgb_ops::app::convert_saved_inputs(&receiver, &interchange).unwrap();
-        let converted_root = mgb_ops::store::current_input_root(&receiver)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            mgb_ops::store::read_input_set(&converted_root).unwrap().id,
-            converted.id
-        );
-        let replay = mgb_ops::app::execute_input_set(
-            &receiver,
-            &converted_root,
-            &source.join("engine"),
-            &Default::default(),
-        )
-        .unwrap();
-        for scenario in &run.scenarios {
-            let original = mgb_ops::store::read_result_series(
-                &run.run_root
-                    .join("results")
-                    .join(&scenario.id)
-                    .join("basin.nc"),
-            )
-            .unwrap();
-            let repeated = mgb_ops::store::read_result_series(
-                &replay
-                    .run_root
-                    .join("results")
-                    .join(&scenario.id)
-                    .join("basin.nc"),
-            )
-            .unwrap();
-            assert_eq!(original.timeline, repeated.timeline);
-            assert_eq!(original.precipitation, repeated.precipitation);
-            assert_eq!(original.precipitation_valid, repeated.precipitation_valid);
-            assert_eq!(original.flow, repeated.flow);
-            assert_eq!(original.flow_valid, repeated.flow_valid);
-            assert_eq!(original.raw_level_cm, repeated.raw_level_cm);
-            assert_eq!(original.raw_level_valid, repeated.raw_level_valid);
-        }
-    }
 }

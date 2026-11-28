@@ -111,7 +111,6 @@ pub(super) fn base(
     let origin = axis.bounds[0].start;
     let mut root = Group::new("/");
     root.attributes = attributes(vec![
-        ("schema_version", 1.into()),
         ("artifact_kind", kind.into()),
         ("units", units.into()),
         ("operation_timezone", axis.time_zone.clone().into()),
@@ -349,8 +348,7 @@ pub(super) fn open(
 ) -> Result<(Dataset, IntervalAxis, Provenance), StoreError> {
     let ds = terrio::multidim::open(path(p)?).map_err(format_error)?;
     let attrs = &ds.root.attributes;
-    if attrs.get("schema_version").and_then(Value::as_i64) != Some(1)
-        || attr(attrs, "artifact_kind")? != kind
+    if attr(attrs, "artifact_kind")? != kind
         || attr(attrs, "units")? != units
         || attr(attrs, "crs")? != "EPSG:4326"
     {

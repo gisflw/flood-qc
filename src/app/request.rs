@@ -1,7 +1,6 @@
-use crate::analysis::PrecipitationQcPolicy;
+use crate::store::PrecipitationQcPolicy;
 use crate::store::{IdwSettings, IntervalAxis, RegularGridSpec, TimeInterval};
 use chrono::{Duration, NaiveDateTime, Timelike};
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -21,144 +20,7 @@ fn invalid(field: &str, message: impl Into<String>) -> RequestError {
         message: message.into(),
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PreparationDocument {
-    pub time_zone: String,
-    pub reference_time: String,
-    pub step_seconds: u32,
-    pub historical_first_end: String,
-    pub historical_last_end: String,
-    pub forecast_first_end: String,
-    pub forecast_last_end: String,
-    pub observed: ObservedDocument,
-    pub geometry: GeometryDocument,
-    pub grid: GridDocument,
-    pub interpolation: InterpolationDocument,
-    pub qc: PrecipitationQcPolicy,
-    pub levels: LevelsDocument,
-    pub engine: EngineDocument,
-    pub forecasts: ForecastsDocument,
-    pub scenarios: Vec<ScenarioDocument>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub forcing: Option<ForcingDocument>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub calibration: Option<CalibrationDocument>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hot_start: Option<HotStartDocument>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub routing: Option<RoutingMode>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ForcingDocument {
-    pub mappings: crate::store::ForcingSelections,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reservoir_schedules: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wind_observations: Option<PathBuf>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct CalibrationDocument {
-    pub use_edited_geometry: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub soil: Option<PathBuf>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct HotStartDocument {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub use_bundle: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub save_at: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RoutingMode {
-    Inertial,
-    MuskingumCunge,
-}
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum HistoricalRainfall {
-    #[default]
-    Stations,
-    Imerg {
-        object_ids: Vec<String>,
-    },
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ObservedDocument {
-    #[serde(default)]
-    pub historical_rainfall: HistoricalRainfall,
-    pub path: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<i64>,
-    pub provider_codes: Vec<String>,
-    pub station_ids: Vec<String>,
-    #[serde(default)]
-    pub series_ids: Vec<String>,
-    pub replacement_ids: Vec<String>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GeometryDocument {
-    pub mini_gtp: PathBuf,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GridDocument {
-    pub bbox: [f64; 4],
-    pub resolution_degrees: f64,
-}
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct InterpolationDocument {
-    pub nearest_stations: usize,
-    pub power: f64,
-}
-impl Default for InterpolationDocument {
-    fn default() -> Self {
-        Self {
-            nearest_stations: 5,
-            power: 2.0,
-        }
-    }
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LevelsDocument {
-    pub station_ids: Vec<String>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EngineDocument {
-    pub executable: PathBuf,
-    pub input_dir: PathBuf,
-    pub omp_threads: usize,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ForecastsDocument {
-    pub catalog: PathBuf,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ScenarioDocument {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub asset_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub edits: Vec<crate::analysis::ScenarioGridEdit>,
-}
+use crate::store::{HistoricalRainfall, PreparationDocument};
 pub(super) struct ValidatedRequest {
     pub document: PreparationDocument,
     pub historical: IntervalAxis,
@@ -247,7 +109,7 @@ fn resolve_file(
 }
 /// Return retained operation day horizons when its frozen hourly boundaries round-trip exactly.
 pub fn retained_day_horizons(manifest: &crate::store::OperationManifest) -> Option<(u32, u32)> {
-    let mut document = manifest.recipe.get("document")?.clone();
+    let mut document = serde_json::to_value(&manifest.recipe.document).ok()?;
     if !compact_period(&mut document) {
         return None;
     }
@@ -868,14 +730,14 @@ id = "zero"
         let mut manifest = crate::store::OperationManifest {
             preparation_sha256: None,
             state: "completed".into(),
-            recipe: serde_json::Value::Object(
-                [(
-                    "document".into(),
-                    serde_json::to_value(preparation).unwrap(),
-                )]
-                .into_iter()
-                .collect(),
-            ),
+            recipe: {
+                let mut recipe: crate::store::ExecutionRecipe = toml::from_str(
+                    &std::fs::read_to_string("tests/fixtures/recipe.toml").expect("recipe fixture"),
+                )
+                .unwrap();
+                recipe.document = preparation;
+                recipe
+            },
             inputs: vec![],
             scenarios: vec![],
             created_at: String::new(),
@@ -883,9 +745,9 @@ id = "zero"
             error: None,
         };
         assert_eq!(retained_day_horizons(&manifest), Some((10, 5)));
-        manifest.recipe["document"]["forecast_last_end"] = "2026-07-25T00:00:00".into();
+        manifest.recipe.document.forecast_last_end = "2026-07-25T00:00:00".into();
         assert_eq!(retained_day_horizons(&manifest), None);
-        manifest.recipe = serde_json::Value::Null;
+        manifest.recipe.document.reference_time = "invalid".into();
         assert_eq!(retained_day_horizons(&manifest), None);
     }
     #[test]

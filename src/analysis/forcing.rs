@@ -179,8 +179,13 @@ pub fn prepare_additional_forcing(
         timeline: timeline.clone(),
         qobs,
         reservoirs,
-        wind,
+        wind: if selections.missing_wind {
+            Some(vec![None; timeline.bounds.len()])
+        } else {
+            wind
+        },
         disable_reservoirs: selections.disable_reservoirs,
+        missing_qobs: selections.missing_qobs,
     };
     prepared.validate()?;
     Ok(prepared)

@@ -1,0 +1,51 @@
+historical_count = 1
+forecast_count = 1
+selected_station_ids = []
+offsets = []
+registered_replacements = []
+selected_series = []
+selected_stations = []
+replacement_values = []
+omp_threads = 1
+[engine_identity]
+path = "baseline/engine"
+kind = "baseline"
+size = 1
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+[document]
+time_zone = "UTC"
+reference_time = "2026-01-01T01:00:00"
+step_seconds = 3600
+historical_first_end = "2026-01-01T01:00:00"
+historical_last_end = "2026-01-01T01:00:00"
+forecast_first_end = "2026-01-01T02:00:00"
+forecast_last_end = "2026-01-01T02:00:00"
+[document.observed]
+path = "assets/registry.sqlite"
+provider_codes = []
+station_ids = []
+series_ids = []
+replacement_ids = []
+[document.geometry]
+mini_gtp = "baseline/Input/MINI.gtp"
+[document.grid]
+bbox = [0.0,0.0,1.0,1.0]
+resolution_degrees = 1.0
+[document.interpolation]
+nearest_stations = 5
+power = 2.0
+[document.qc]
+high_threshold_mm = 50.0
+sequence_lower_mm = 0.0
+sequence_upper_mm = 1.0
+sequence_min_length = 5
+[document.levels]
+station_ids = []
+[document.engine]
+executable = "baseline/engine"
+input_dir = "baseline/Input"
+omp_threads = 1
+[document.forecasts]
+catalog = "sources/forecasts"
+[[document.scenarios]]
+id = "zero"

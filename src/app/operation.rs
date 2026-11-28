@@ -5,12 +5,11 @@ use crate::model::{
 };
 use crate::store::{
     FLOOD_SOURCE_DIAGNOSTIC, FLOOD_SOURCE_FILE, RunAttemptManifest, ScenarioFailure,
-    ScenarioRecord, StationOffset, active_run, collect_run_diagnostics, digest_file,
-    publish_run_checked, read_basin_forcing, read_operation_manifest, recover_run_cache,
-    run_cache_root, run_stage_id, stage_working_inputs, sync_tree, write_run_attempt,
-    write_run_journal, write_run_manifest,
+    ScenarioRecord, active_run, collect_run_diagnostics, digest_file, publish_run_checked,
+    read_basin_forcing, read_operation_manifest, recover_run_cache, run_cache_root, run_stage_id,
+    stage_working_inputs, sync_tree, write_run_attempt, write_run_journal, write_run_manifest,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
     fs::{self, OpenOptions},
     path::{Path, PathBuf},
@@ -206,7 +205,7 @@ impl OperationControl {
         self.emit(|| OperationEvent::Download(event()));
     }
 
-    pub(super) fn selection(&self, document: &super::request::PreparationDocument) {
+    pub(super) fn selection(&self, document: &crate::store::PreparationDocument) {
         self.emit(|| OperationEvent::Selection {
             reference_time: document.reference_time.clone(),
             time_zone: document.time_zone.clone(),
@@ -331,25 +330,7 @@ impl std::fmt::Display for OperationError {
 }
 impl std::error::Error for OperationError {}
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ExecutionRecipe {
-    pub engine_identity: crate::store::InputReference,
-    #[serde(default)]
-    pub observation_registry_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_set_id: Option<String>,
-    pub document: serde_json::Value,
-    pub historical_count: usize,
-    pub forecast_count: usize,
-    pub selected_station_ids: Vec<String>,
-    pub offsets: Vec<StationOffset>,
-    #[serde(default)]
-    pub registered_replacements: Vec<crate::store::ObservationReplacement>,
-    pub omp_threads: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_scenarios: Option<super::operational_run::ResolvedScenarios>,
-}
+use crate::store::ExecutionRecipe;
 
 fn resolved(invocation: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() {
@@ -361,9 +342,8 @@ fn resolved(invocation: &Path, path: &Path) -> PathBuf {
 fn now(recipe: &ExecutionRecipe) -> String {
     let zone = recipe
         .document
-        .get("time_zone")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|value| value.parse::<chrono_tz::Tz>().ok())
+        .time_zone
+        .parse::<chrono_tz::Tz>()
         .unwrap_or(chrono_tz::UTC);
     chrono::Utc::now()
         .with_timezone(&zone)
@@ -380,7 +360,7 @@ fn validate_recipe(
     root: &Path,
     recipe: &ExecutionRecipe,
     scenarios: &[ScenarioRecord],
-) -> Result<super::request::PreparationDocument, String> {
+) -> Result<crate::store::PreparationDocument, String> {
     use crate::store::{ObservationSelection, ObservationStore};
     if recipe.historical_count == 0 || recipe.forecast_count == 0 || recipe.omp_threads == 0 {
         return Err("invalid prepared timing or thread count".into());
@@ -389,24 +369,14 @@ fn validate_recipe(
         .historical_count
         .checked_add(recipe.forecast_count)
         .ok_or("timeline overflow")?;
-    let binding: serde_json::Value = crate::store::read_draft(&root.join("sources/recipe.toml"))?;
-    if binding != serde_json::to_value(recipe).map_err(|e| e.to_string())? {
+    let binding: ExecutionRecipe = crate::store::read_draft(&root.join("sources/recipe.toml"))?;
+    if binding != *recipe {
         return Err("recipe differs from frozen input values".into());
     }
-    let mut document = recipe.document.clone();
-    let object = document.as_object_mut().ok_or("invalid recipe document")?;
-    let selected_series = object
-        .remove("selected_series")
-        .ok_or("missing selected series")?;
-    let selected_stations = object
-        .remove("selected_stations")
-        .ok_or("missing selected stations")?;
-    let replacement_values = object
-        .remove("replacement_values")
-        .ok_or("missing replacement values")?;
-
-    let document: super::request::PreparationDocument =
-        serde_json::from_value(document).map_err(|error| error.to_string())?;
+    let document = recipe.document.clone();
+    let selected_series = recipe.selected_series.clone();
+    let selected_stations = recipe.selected_stations.clone();
+    let replacement_values = recipe.replacement_values.clone();
     if recipe.workspace_scenarios.is_none() {
         let mut retained = super::request::parse_request(
             fs::read(root.join("request.toml")).map_err(|error| error.to_string())?,
@@ -600,17 +570,15 @@ fn validate_recipe(
             .read_selection_with_stations(&selection, &historical, &[], &extra_stations)
             .map_err(|e| e.to_string())?
     };
-    let selected_series: Vec<crate::store::ObservationSeries> =
-        serde_json::from_value(selected_series).map_err(|e| e.to_string())?;
+
     if selected_series
         .iter()
         .any(|chosen| !inputs.series.contains(chosen))
-        || serde_json::to_value(&inputs.stations).map_err(|e| e.to_string())? != selected_stations
+        || inputs.stations != selected_stations
     {
         return Err("observation records disagree with recipe".into());
     }
-    let replacements: Vec<crate::store::ObservationReplacement> =
-        serde_json::from_value(replacement_values).map_err(|e| e.to_string())?;
+    let replacements = replacement_values;
     for replacement in &replacements {
         crate::store::validate_replacement(replacement).map_err(|e| e.to_string())?;
     }
@@ -683,9 +651,24 @@ fn prepare_worker(
         };
         crate::model::write_additional_forcing(&input, &selected)?;
     }
-    if !history && let Some(at) = hot_save_time(&recipe.document)? {
-        crate::model::write_hot_save_request(&input, at)?;
-    }
+    // This executable unconditionally reads DATA.hot. An instruction beyond
+    // the worker's axis explicitly requests no save during this execution.
+    let requested = if history {
+        None
+    } else {
+        hot_save_time(&recipe.document)?
+    };
+    let save_at = requested
+        .or_else(|| {
+            forcing
+                .timeline
+                .bounds
+                .last()?
+                .end
+                .checked_add_signed(chrono::Duration::hours(1))
+        })
+        .ok_or("state-save instruction exceeds the supported calendar")?;
+    crate::model::write_hot_save_request(&input, save_at)?;
     Ok(EnginePlan {
         executable: snapshot.join(crate::store::PREPARED_ENGINE),
         cwd: worker.clone(),
@@ -693,20 +676,17 @@ fn prepare_worker(
         output: worker.join("Output"),
         logs: worker.join("logs"),
         omp_threads: recipe.omp_threads,
-        time_zone: recipe
-            .document
-            .get("time_zone")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("missing timezone")?
-            .to_string(),
+        time_zone: recipe.document.time_zone.clone(),
     })
 }
 
-fn hot_save_time(document: &serde_json::Value) -> Result<Option<chrono::NaiveDateTime>, String> {
+fn hot_save_time(
+    document: &crate::store::PreparationDocument,
+) -> Result<Option<chrono::NaiveDateTime>, String> {
     document
-        .get("hot_start")
-        .and_then(|selection| selection.get("save_at"))
-        .and_then(serde_json::Value::as_str)
+        .hot_start
+        .as_ref()
+        .and_then(|s| s.save_at.as_deref())
         .map(|at| super::request::timestamp("hot_start.save_at", at).map_err(|e| e.to_string()))
         .transpose()
 }
@@ -848,12 +828,12 @@ pub(super) fn run_captured_locked(
 fn operation_from_inputs(
     inputs: &crate::store::InputSetManifest,
 ) -> crate::store::OperationManifest {
-    let ids = inputs.recipe["document"]["scenarios"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|s| s["id"].as_str())
-        .map(|id| scenario_record(id.to_owned()))
+    let ids = inputs
+        .recipe
+        .document
+        .scenarios
+        .iter()
+        .map(|s| scenario_record(s.id.clone()))
         .collect();
     crate::store::OperationManifest {
         preparation_sha256: None,
@@ -881,26 +861,25 @@ pub(super) fn execute_locked(
                 message,
             }
         })?;
-        let recipe: ExecutionRecipe = serde_json::from_value(manifest.recipe)
-            .map_err(|error| store_error(prepared, error))?;
-        let zone: chrono_tz::Tz = recipe.document["time_zone"]
+        let recipe = manifest.recipe;
+        let zone: chrono_tz::Tz = recipe
+            .document
+            .time_zone
             .as_str()
-            .ok_or_else(|| store_error(prepared, "Missing operation timezone"))?
             .parse()
             .map_err(|error| store_error(prepared, error))?;
         super::workspace::initialize_assets(workspace, zone)
             .map_err(|error| store_error(workspace, error))?;
     }
     let admitted = admit_preparation(prepared)?;
-    let reference = admitted.recipe.document["reference_time"]
+    let reference = admitted
+        .recipe
+        .document
+        .reference_time
         .as_str()
-        .ok_or_else(|| store_error(prepared, "missing run reference"))?
         .parse::<chrono::NaiveDateTime>()
         .map_err(|e| store_error(prepared, e))?;
-    let zone = admitted.recipe.document["time_zone"]
-        .as_str()
-        .ok_or_else(|| store_error(prepared, "missing run timezone"))?
-        .to_owned();
+    let zone = admitted.recipe.document.time_zone.as_str().to_owned();
     run_attempt(
         workspace,
         control,
@@ -967,11 +946,7 @@ fn run_attempt(
             }
             if let Some(operation) = &mut attempt.operation {
                 operation.inputs = input_set.files;
-                operation
-                    .recipe
-                    .as_object_mut()
-                    .ok_or_else(|| store_error(&frozen, "invalid recipe"))?
-                    .insert("input_set_id".into(), input_set.id.into());
+                operation.recipe.input_set_id = Some(input_set.id);
             }
             crate::store::clean_materialized_inputs(&frozen).map_err(|e| store_error(&frozen, e))
         })()
@@ -1011,7 +986,9 @@ fn run_attempt(
                 *path = new.join(relative);
             }
         }
-        relocate(&mut report.run_artifact, &run_root, &destination);
+        report.run_artifact = workspace
+            .join("runs")
+            .join(format!("{}.toml", attempt.attempt_id));
         relocate(&mut report.run_root, &run_root, &destination);
         for scenario in &mut report.scenarios {
             for path in scenario.logs.iter_mut().chain(&mut scenario.results) {
@@ -1076,7 +1053,7 @@ struct PreparedAdmission {
     manifest: crate::store::OperationManifest,
     identity: (String, u64),
     recipe: ExecutionRecipe,
-    document: super::request::PreparationDocument,
+    document: crate::store::PreparationDocument,
 }
 
 fn admit_preparation(prepared: &Path) -> Result<PreparedAdmission, OperationError> {
@@ -1086,8 +1063,7 @@ fn admit_preparation(prepared: &Path) -> Result<PreparedAdmission, OperationErro
     };
     let identity = digest_file(&prepared.join("manifest.toml")).map_err(invalid)?;
     let manifest = read_operation_manifest(prepared).map_err(invalid)?;
-    let recipe: ExecutionRecipe =
-        serde_json::from_value(manifest.recipe.clone()).map_err(|e| invalid(e.to_string()))?;
+    let recipe = manifest.recipe.clone();
     let document = validate_recipe(prepared, &recipe, &manifest.scenarios).map_err(invalid)?;
     if digest_file(&prepared.join("manifest.toml")).map_err(invalid)? != identity {
         return Err(invalid(
@@ -1204,14 +1180,7 @@ fn execute_in_stage(
             crate::store::read_draft(&snapshot.join("input-set.toml"))
                 .map_err(|error| store_error(&snapshot, error))?;
         manifest.inputs = input_set.files;
-        manifest
-            .recipe
-            .as_object_mut()
-            .ok_or_else(|| store_error(&snapshot, "invalid recipe"))?
-            .insert(
-                "input_set_id".into(),
-                serde_json::Value::String(input_set.id),
-            );
+        manifest.recipe.input_set_id = Some(input_set.id);
         attempt.operation = Some(manifest.clone());
         write_run_journal(run_root, attempt).map_err(|error| store_error(run_root, error))?;
         write_run_manifest(run_root, &manifest).map_err(|error| store_error(run_root, error))?;
@@ -1502,7 +1471,7 @@ fn run_scenario(
         );
         processing.insert("snapshot_sha256".into(), snapshot_hash.into());
         if snapshot.join("forcing/additional.toml").is_file()
-            || recipe.document.get("calibration").is_some()
+            || recipe.document.calibration.is_some()
         {
             let mut selected = serde_json::Map::new();
             for name in [
@@ -1671,7 +1640,7 @@ fn read_trial_artifacts(root: &Path) -> Result<TrialCache, OperationError> {
             results.push(flood);
         }
         if let Some(at) =
-            hot_save_time(&manifest.recipe["document"]).map_err(|e| store_error(root, e))?
+            hot_save_time(&manifest.recipe.document).map_err(|e| store_error(root, e))?
         {
             let state = root.join("scenarios").join(id).join("state");
             let record: crate::store::HotStartManifest =
@@ -1719,7 +1688,7 @@ fn read_trial_artifacts(root: &Path) -> Result<TrialCache, OperationError> {
     Ok(TrialCache {
         root: root.into(),
         preparation_sha256: manifest.preparation_sha256,
-        recipe: manifest.recipe,
+        recipe: serde_json::to_value(manifest.recipe).map_err(|e| store_error(root, e))?,
         scenarios,
     })
 }

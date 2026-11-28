@@ -114,8 +114,9 @@ sequence in [operations](contracts/operations.md#run-from-a-workspace).
 
 App owns the process-local session for an explicitly selected workspace. It
 holds the configuration selection, the viewed run, and the current run
-parameters. Reads that follow the active generation hold the cache's shared
-guard through artifact access. Run parameter proposals apply to the same
+parameters. Reads that follow the active generation acquire a per-generation lease through
+artifact access. Publication switches the active pointer under a short metadata
+lock; retirement waits for that generation's readers. Run parameter proposals apply to the same
 session and revision, with updates serialized against job admission.
 
 Saved assistant conversations are local application state, separate from regional
@@ -130,7 +131,9 @@ form. See the [assistant contract](contracts/assistant.md).
 
 ## Operational data decisions
 
-Canonical observations and their metadata are revisioned in SQLite. Shared
+Canonical observations and their metadata occupy typed relational tables in SQLite.
+Immutable per-entity and sample revisions preserve scientific history; metadata
+updates do not retain complete serialized documents. Shared
 file objects retain canonical NetCDF grids and other input files. Store owns
 registration, immutable identities, integrity and atomic publication. Acquisition
 and review publish new revisions; retained runs select the original values.
@@ -149,8 +152,7 @@ identities and store replaces references transactionally. Read-only opens never 
 [reference-level](contracts/observations.md#station-reference-levels) contracts.
 
 Observation replacements preserve raw measurements and support a point or a
-[start,end) period, with an absent end meaning indefinitely. NA replacements
-express exclusions. Automatic precipitation flags mask raw rainfall in the
+[start,end) period, with an absent end meaning indefinitely. Explicit exclusion instructions mask observations. Automatic precipitation flags mask raw rainfall in the
 final observation view before replacements; ordered selected instructions apply with last match winning.
 App selects a base and ordered working-grid edits for each scenario. The run
 manifest owns the resolved base identity and edit values. See [scenario selection](contracts/operations.md#scenarios).
@@ -239,6 +241,10 @@ Saved preparation and execution follow these rules:
   rainfall from the same validated execution. Inundation products extend that
   generation. Store owns atomic publication and file retirement. App decides
   when to commit based on all requested scenarios and required outputs.
+- `runs/<id>.toml` is the sole authoritative operation record. Results and
+  bundles reference its ID; publication bookkeeping is temporary.
+- Explicit history pruning traverses retained run/input roots before reclaiming
+  unreferenced registered file versions. Canonical observation history is archival.
 - Superseded and failed attempts retain their manifests. Operators explicitly
   keep or export full results for long-term retention.
   See the [operation contract](contracts/operations.md#active-run-and-rainfall-cache).

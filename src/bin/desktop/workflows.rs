@@ -35,6 +35,7 @@ impl Intake {
 
 #[derive(Clone)]
 pub enum Task {
+    PruneHistory(String, bool),
     Acquire(AcquisitionRequest, AcquisitionKind),
     ImportAnaCsv(AcquisitionRequest, PathBuf),
     Init(PathBuf, String),
@@ -71,6 +72,7 @@ pub enum AutomationTask {
 }
 
 pub enum Output {
+    PruneHistory(mgb_ops::store::HistoryPruneReport),
     Notice(String),
     Acquisition(Box<AcquisitionReport>),
     Edits(Vec<ObservationEdit>),
@@ -108,6 +110,10 @@ impl Task {
         use mgb_ops::store::ObservationStore;
         let resolve = |path: &Path| workspace_path(workspace, path);
         let notice = match self {
+            Self::PruneHistory(before, apply) => {
+                return mgb_ops::app::prune_workspace_history(workspace, &before, apply)
+                    .map(Output::PruneHistory);
+            }
             Self::Acquire(request, kind) => {
                 return mgb_ops::app::acquire_inputs(&request, kind, control)
                     .map(|report| Output::Acquisition(Box::new(report)));
@@ -293,6 +299,8 @@ impl AutomationTask {
 
 #[derive(Default)]
 pub struct Forms {
+    prune_before: String,
+    prune_preview: Option<mgb_ops::store::HistoryPruneReport>,
     acquisition_reference: String,
     acquisition_csv: PathBuf,
     intake: Intake,
@@ -432,6 +440,9 @@ impl Forms {
 
     pub fn receive(&mut self, response: Output, context: &egui::Context) {
         match response {
+            Output::PruneHistory(report) => {
+                self.prune_preview = Some(report);
+            }
             Output::Edits(rows) => {
                 self.review_edits = Some(rows.into_iter().map(EditRow::from).collect());
             }
@@ -492,7 +503,12 @@ impl Forms {
         let task = match form {
             Form::Intake => self.intake(ui, pt, &project.time_zone),
             Form::Review => self.review(ui, pt, project)?,
-            Form::RunBundle => self.share(ui, pt, run.map(|run| run.root.as_path())),
+            Form::RunBundle => self.share(
+                ui,
+                pt,
+                &project.time_zone,
+                run.map(|run| run.root.as_path()),
+            ),
             Form::Analysis => self.analysis(ui, pt),
             Form::Bulletin => self.bulletin(ui, pt, project, run),
             Form::Automation => self.automation(ui, pt),
@@ -1169,7 +1185,79 @@ impl Forms {
         }))
     }
 
-    fn share(&mut self, ui: &mut egui::Ui, pt: bool, run: Option<&Path>) -> Option<Task> {
+    fn share(
+        &mut self,
+        ui: &mut egui::Ui,
+        pt: bool,
+        zone: &str,
+        run: Option<&Path>,
+    ) -> Option<Task> {
+        ui.collapsing(
+            text(pt, "Prune run history", "Remover histórico de execuções"),
+            |ui| {
+                ui.label(text(
+                    pt,
+                    "Remove history created before (local date and time)",
+                    "Remover histórico criado antes de (data e hora locais)",
+                ));
+                if ui.text_edit_singleline(&mut self.prune_before).changed() {
+                    self.prune_preview = None;
+                }
+            },
+        );
+        let cutoff = zone.parse::<chrono_tz::Tz>().ok().and_then(|zone| {
+            use chrono::TimeZone;
+            let local =
+                chrono::NaiveDateTime::parse_from_str(&self.prune_before, "%Y-%m-%dT%H:%M:%S")
+                    .ok()?;
+            zone.from_local_datetime(&local)
+                .single()
+                .map(|t| t.to_utc())
+        });
+        if cutoff.is_some()
+            && ui
+                .button(text(
+                    pt,
+                    "Preview history cleanup",
+                    "Prévia da limpeza do histórico",
+                ))
+                .clicked()
+        {
+            return Some(Task::PruneHistory(cutoff.as_ref()?.to_rfc3339(), false));
+        }
+        if let Some(report) = &self.prune_preview {
+            ui.label(format!(
+                "{} {}; {} bytes; {} {}",
+                report.runs.len(),
+                text(pt, "runs", "execuções"),
+                report.reclaimable_bytes,
+                report.protected_runs.len(),
+                text(pt, "protected", "protegidas")
+            ));
+            ui.collapsing(text(pt, "Affected files", "Arquivos afetados"), |ui| {
+                for path in &report.members {
+                    ui.label(path.display().to_string());
+                }
+            });
+            let current = cutoff
+                == chrono::DateTime::parse_from_rfc3339(&report.before)
+                    .ok()
+                    .map(|t| t.to_utc());
+            if !report.applied
+                && current
+                && ui
+                    .button(text(
+                        pt,
+                        "Apply history cleanup",
+                        "Aplicar limpeza do histórico",
+                    ))
+                    .clicked()
+            {
+                return Some(Task::PruneHistory(cutoff.as_ref()?.to_rfc3339(), true));
+            }
+        }
+        ui.separator();
+
         path_field(
             ui,
             "bundle",
@@ -1344,12 +1432,12 @@ impl Forms {
             );
             ui.selectable_value(
                 routing,
-                Some(mgb_ops::app::RoutingMode::Inertial),
+                Some(mgb_ops::store::RoutingMode::Inertial),
                 text(pt, "Inertial", "Inercial"),
             );
             ui.selectable_value(
                 routing,
-                Some(mgb_ops::app::RoutingMode::MuskingumCunge),
+                Some(mgb_ops::store::RoutingMode::MuskingumCunge),
                 "Muskingum–Cunge",
             );
         });

@@ -13,6 +13,10 @@ pub struct ForcingSelections {
     pub reservoirs: Vec<ReservoirMapping>,
     pub wind: Vec<WindMapping>,
     pub disable_reservoirs: bool,
+    #[serde(default)]
+    pub missing_qobs: bool,
+    #[serde(default)]
+    pub missing_wind: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -228,6 +232,12 @@ impl ForcingSelections {
                 extrapolation.validate()?;
             }
         }
+        if self.missing_qobs && !self.qobs.is_empty() || self.missing_wind && !self.wind.is_empty()
+        {
+            return Err(ValueError(
+                "missing forcing mode cannot have selected mappings".into(),
+            ));
+        }
         if self.disable_reservoirs && !self.reservoirs.is_empty() {
             return Err(ValueError(
                 "disabled reservoirs cannot have mappings".into(),
@@ -251,6 +261,8 @@ impl ForcingSelections {
             && self.reservoirs.is_empty()
             && self.wind.is_empty()
             && !self.disable_reservoirs
+            && !self.missing_qobs
+            && !self.missing_wind
     }
 }
 
@@ -276,13 +288,103 @@ impl ReleaseExtrapolation {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(into = "PreparedForcingRecord", try_from = "PreparedForcingRecord")]
 pub struct PreparedAdditionalForcing {
     pub timeline: IntervalAxis,
     pub qobs: BTreeMap<i64, Vec<Option<f64>>>,
     pub reservoirs: BTreeMap<i64, Vec<Option<f64>>>,
     pub wind: Option<Vec<Option<WindVector>>>,
     pub disable_reservoirs: bool,
+    pub missing_qobs: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreparedForcingRecord {
+    timeline: IntervalAxis,
+    qobs: Vec<FlowColumn>,
+    reservoirs: Vec<FlowColumn>,
+    wind: Option<Vec<WindPoint>>,
+    disable_reservoirs: bool,
+    missing_qobs: bool,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlowColumn {
+    mini_id: i64,
+    samples: Vec<FlowPoint>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+enum FlowPoint {
+    Missing,
+    Value { value: f64 },
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WindPoint {
+    wind: Option<WindVector>,
+}
+impl From<PreparedAdditionalForcing> for PreparedForcingRecord {
+    fn from(v: PreparedAdditionalForcing) -> Self {
+        let columns = |map: BTreeMap<i64, Vec<Option<f64>>>| {
+            map.into_iter()
+                .map(|(mini_id, samples)| FlowColumn {
+                    mini_id,
+                    samples: samples
+                        .into_iter()
+                        .map(|v| v.map_or(FlowPoint::Missing, |value| FlowPoint::Value { value }))
+                        .collect(),
+                })
+                .collect()
+        };
+        Self {
+            timeline: v.timeline,
+            qobs: columns(v.qobs),
+            reservoirs: columns(v.reservoirs),
+            wind: v
+                .wind
+                .map(|v| v.into_iter().map(|wind| WindPoint { wind }).collect()),
+            disable_reservoirs: v.disable_reservoirs,
+            missing_qobs: v.missing_qobs,
+        }
+    }
+}
+impl TryFrom<PreparedForcingRecord> for PreparedAdditionalForcing {
+    type Error = String;
+    fn try_from(v: PreparedForcingRecord) -> Result<Self, String> {
+        let columns = |rows: Vec<FlowColumn>| -> Result<BTreeMap<i64, Vec<Option<f64>>>, String> {
+            let mut result = BTreeMap::new();
+            for row in rows {
+                if result
+                    .insert(
+                        row.mini_id,
+                        row.samples
+                            .into_iter()
+                            .map(|v| match v {
+                                FlowPoint::Missing => None,
+                                FlowPoint::Value { value } => Some(value),
+                            })
+                            .collect(),
+                    )
+                    .is_some()
+                {
+                    return Err("duplicate forcing column".into());
+                }
+            }
+            Ok(result)
+        };
+        let result = Self {
+            timeline: v.timeline,
+            qobs: columns(v.qobs)?,
+            reservoirs: columns(v.reservoirs)?,
+            wind: v.wind.map(|v| v.into_iter().map(|v| v.wind).collect()),
+            disable_reservoirs: v.disable_reservoirs,
+            missing_qobs: v.missing_qobs,
+        };
+        result.validate().map_err(|e| e.to_string())?;
+        Ok(result)
+    }
 }
 
 impl PreparedAdditionalForcing {
@@ -311,6 +413,7 @@ impl PreparedAdditionalForcing {
                     || values.iter().flatten().any(|&value| !valid_flow(value))
             })
             || (self.disable_reservoirs && !self.reservoirs.is_empty())
+            || (self.missing_qobs && !self.qobs.is_empty())
         {
             return Err(ValueError("invalid prepared flow forcing".into()));
         }

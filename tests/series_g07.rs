@@ -147,7 +147,7 @@ fn canonical_comparisons_are_isolated_and_csv_is_atomic() {
     let manifest = OperationManifest {
         preparation_sha256: None,
         state: "completed".into(),
-        recipe: serde_json::Value::Null,
+        recipe: toml::from_str(include_str!("fixtures/recipe.toml")).unwrap(),
         inputs: vec![],
         scenarios: ["good", "bad", "reference", "offset", "mini", "coordinates"]
             .iter()
@@ -157,7 +157,7 @@ fn canonical_comparisons_are_isolated_and_csv_is_atomic() {
         finished_at: None,
         error: None,
     };
-    mgb_ops::store::write_draft(&root.join("manifest.toml"), &manifest).unwrap();
+    mgb_ops::store::write_run_manifest(&root, &manifest).unwrap();
     let selection = |scenario: &str| SeriesSelection::Model {
         root: root.clone(),
         scenario_id: scenario.into(),

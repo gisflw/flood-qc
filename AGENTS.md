@@ -25,6 +25,7 @@ Sub-agents reasoning set: {6.1 Terra high}
 
 Follow the [documentation rules](docs/contracts/rules-exceptions.md#documentation-rules)
 and [validation requirements](docs/contracts/rules-exceptions.md#validation-and-evidence).
+Follow the [persistence and reproducibility rules](docs/contracts/rules-exceptions.md#persistence-and-reproducibility).
 Keep one authoritative home for each fact. The architecture owns module and
 lifecycle decisions; the rules document owns cross-cutting requirements and
 exceptions. Update the migration checklist when capabilities or evidence change.
@@ -36,7 +37,8 @@ Legacy worktrees are `../legacy_python/` (`legacy/python`) and `../legacy_vbnet/
 (`legacy/vbnet`); use the maps in `references/`. The regional runtime is
 `/workspace/mgb-ops/target/rs_hydro_forecast/`; frozen regression artifacts are outside Git at
 `/workspace/mgb-ops/target/regression-rs-hourly/` (see [the case record](references/regression/rs-hourly/README.md)).
-The regional workspace is `/workspace/mgb-ops/target/workspace/`.
+The preserved regional workspace is `/workspace/mgb-ops/target/workspace/`.
+The fresh working workspace is `/workspace/mgb-ops/target/workspace-fresh/`.
 Follow the [preservation and experiment rules](docs/contracts/rules-exceptions.md#sources-experiments-and-handoff).
 The `target/` directory contains external data as well as build output: never
 run an unrestricted `cargo clean` or remove the whole directory.

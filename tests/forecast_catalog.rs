@@ -168,3 +168,63 @@ fn canonical_snapshot_contains_native_and_inline_selection() {
             .unwrap();
     assert_eq!(reopened.load_native(&asset.asset_id).unwrap().1, native);
 }
+
+#[test]
+fn pruning_keeps_all_registrations_in_the_latest_forecast_cycle() {
+    use mgb_ops::store::{CanonicalForecastMetadata, write_grid_series};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "[run]\ntime_zone='UTC'\n").unwrap();
+    let root = std::path::Path::new("assets/objects/forecasts");
+    let mut catalog = ForecastCatalog::open(dir.path(), root, root).unwrap();
+    let mut assets = Vec::new();
+    for (day, value) in [(1, 1.0), (2, 2.0), (2, 3.0)] {
+        let cycle = Utc.with_ymd_and_hms(2026, 1, day, 0, 0, 0).unwrap();
+        let native = GridSeries {
+            timeline: IntervalAxis {
+                time_zone: "UTC".into(),
+                bounds: vec![TimeInterval {
+                    start: cycle.naive_utc(),
+                    end: cycle.naive_utc() + chrono::Duration::hours(1),
+                }],
+            },
+            grid: RegularGridSpec {
+                requested_bbox: [0., 0., 1., 1.],
+                resolution_degrees: 1.,
+                latitudes: vec![0.5],
+                longitudes: vec![0.5],
+                effective_bbox: [0., 0., 1., 1.],
+            },
+            values: vec![value],
+            valid: vec![true],
+            provenance: Provenance {
+                source_ids: vec!["external".into()],
+                processing: serde_json::Value::Null,
+            },
+        };
+        let source = dir.path().join(format!("source-{value}.nc"));
+        write_grid_series(&source, &native).unwrap();
+        assets.push(
+            catalog
+                .register_canonical(
+                    &source,
+                    &CanonicalForecastMetadata {
+                        provider: "local".into(),
+                        model: "model".into(),
+                        product: "rainfall".into(),
+                        cycle_utc: cycle,
+                    },
+                )
+                .unwrap(),
+        );
+    }
+    let before = "2099-01-01T00:00:00Z";
+    let preview = mgb_ops::app::prune_workspace_history(dir.path(), before, false).unwrap();
+    assert_eq!(preview.members, [root.join(&assets[0].asset_id)]);
+    assert!(dir.path().join(&assets[0].native_artifact).is_file());
+    mgb_ops::app::prune_workspace_history(dir.path(), before, true).unwrap();
+    assert!(!dir.path().join(&assets[0].native_artifact).exists());
+    assert_eq!(catalog.asset_choices().unwrap().len(), 2);
+    for asset in &assets[1..] {
+        assert!(catalog.load_native(&asset.asset_id).is_ok());
+    }
+}

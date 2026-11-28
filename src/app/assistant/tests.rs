@@ -168,16 +168,24 @@ fn active_selection_rejects_aliases_and_keeps_saved_reads_fixed() {
             .send(crate::store::publish_run(&workspace, &second_path))
             .unwrap();
     });
+    let mut published = None;
     let first_id = reader
         .read(None, |root, id| {
             assert_eq!(root, first);
             start.send(()).unwrap();
-            assert!(status.recv_timeout(Duration::from_millis(70)).is_err());
-            assert_eq!(fs::read(root.join("manifest.toml")).unwrap(), b"{}");
+            published = Some(
+                status
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+                    .unwrap(),
+            );
+            let reference: toml::Value =
+                toml::from_str(&fs::read_to_string(root.join("manifest.toml")).unwrap()).unwrap();
+            assert_eq!(reference["run_id"].as_str(), Some("test-first"));
             Ok(id.to_owned())
         })
         .unwrap();
-    let second = status.recv().unwrap().unwrap();
+    let second = published.unwrap();
     publication.join().unwrap();
     let second_id = reader
         .read(None, |root, id| {
@@ -703,17 +711,20 @@ fn series_queries_keep_masks_units_and_detect_stale_sources() {
     let manifest = OperationManifest {
         preparation_sha256: None,
         state: "completed".into(),
-        recipe: Value::Null,
+        recipe: toml::from_str(
+            &std::fs::read_to_string("tests/fixtures/recipe.toml").expect("recipe fixture"),
+        )
+        .unwrap(),
         inputs: vec![],
         scenarios: vec![scenario("broken"), scenario("main")],
         created_at: reference.to_string(),
         finished_at: None,
         error: None,
     };
-    crate::store::write_draft(&first.join("manifest.toml"), &manifest).unwrap();
+    crate::store::write_run_manifest(&first, &manifest).unwrap();
     let saved = session.workspace().join("saved");
     fs::create_dir(&saved).unwrap();
-    crate::store::write_draft(&saved.join("manifest.toml"), &manifest).unwrap();
+    crate::store::write_run_manifest(&saved, &manifest).unwrap();
     crate::store::publish_run(session.workspace(), &first).unwrap();
     let summary = result(commands::run(
         &session,
@@ -782,7 +793,7 @@ fn series_queries_keep_masks_units_and_detect_stale_sources() {
     assert_eq!(finding["code"], "stale_run");
     session.select_run(RunSelection::Active).unwrap();
     let second = crate::store::new_run_stage_for(session.workspace(), "series-second").unwrap();
-    crate::store::write_draft(&second.join("manifest.toml"), &manifest).unwrap();
+    crate::store::write_run_manifest(&second, &manifest).unwrap();
     crate::store::publish_run(session.workspace(), &second).unwrap();
     let stale = commands::run(&session, "series.query", query("rain", mini, start, end));
     let Err(finding) = stale else {

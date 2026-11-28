@@ -109,12 +109,55 @@ results, rainfall and processed masks. Publication switches the validated
 results and rainfall together. Failed or cancelled attempts retain diagnostics
 and leave the previous result active. Workspace executions share a lock.
 
-Each attempt has a dated TOML manifest in `runs/`, including resolved inputs,
-settings and outcome. Ordinary superseded results may be reclaimed. Use
-`mgb-ops run keep --workspace /region --id RUN_ID` while results are available
-to retain them across replacement; `run release` permits later reclamation and
-`run retained` lists kept results. Independently export a run to retain it outside
-the workspace. Manifests and their registered inputs remain available separately.
+Each attempt has one authoritative typed TOML record at `runs/<id>.toml`, with
+root identity/status fields, `[inputs]`, resolved recipe and ordered
+`[[scenarios]]`. A result directory's `manifest.toml` contains only `run_id`.
+Independent result bundles carry that reference and one `runs/<id>.toml`.
+Preparation descriptors contain frozen inputs and pending scenarios, not a second
+completed-run record. Publication journals contain only temporary bookkeeping.
+
+| Data | Retention |
+| --- | --- |
+| Latest successful results and rainfall | Until a later successful publication |
+| Explicitly kept results | Until released |
+| Superseded, unkept results | Until their readers finish |
+| Failed execution files | Removed after bounded diagnostics are retained |
+| Run history and its registered inputs | Until explicit history pruning |
+| Canonical observations and data revisions | Archival; excluded from pruning |
+
+Use `mgb-ops run keep --workspace /region --id RUN_ID` while results exist.
+`run release` removes protection and immediately attempts reclamation; an open
+reader delays retirement. `run retained` lists kept results. Publication uses a
+short metadata lock and per-generation reader leases, so replacing the active
+pointer does not wait for readers of an older generation.
+
+Preview history created before an explicit timestamp:
+
+```sh
+mgb-ops run prune --workspace /region --before 2026-01-01T00:00:00Z
+mgb-ops run prune --workspace /region --before 2026-01-01T00:00:00Z --apply
+```
+
+The desktop's sharing controls expose the same preview and apply workflow.
+Preview reports eligible history, protected runs, registered members and bytes.
+The command first performs ordinary publication recovery and result retirement.
+Apply recomputes reachability under the operation lock. Active/kept runs, reader
+leases, remaining history, current/retained input selections, configured IMERG
+days and the latest forecast cycle per provider/model/product are protected.
+Only unreferenced selections and registered file versions are reclaimed;
+canonical observations and raw provider captures remain archival. Malformed or
+unresolved references stop pruning before deletion. History is removed before
+its orphaned inputs; interrupted cleanup can be safely repeated. Temporary trash
+is outside the discoverable registries.
+
+Original engine streams preserve the executable's exact numerical output and
+support independent decoder qualification. Unpacked NetCDF products provide the
+canonical axes, units, masks and station-reference results required by inspection,
+analysis and maps. Both representations are retained with a result generation;
+their scientific overlap does not make either disposable under this contract.
+Storage measurements report them separately, including any flood sources/masks.
+The [regional storage qualification](../../references/regression/registry-storage.md)
+records measured costs and numerical comparisons.
 
 ## Execution lifecycle
 
@@ -139,8 +182,9 @@ grids, numerical settings, and baseline Input. A prepared execution directory
 also carries a copy of the selected executable and generated forcing. An [independent export](inputs.md) retains the executable
 identity and recipes alongside selected input values. Canonical forcing and
 checkpoints retain f64 precision.
-The generated `manifest.toml` records resolved settings, scenario recipes and
-outcomes, and the files needed to validate the snapshot.
+The preparation descriptor `manifest.toml` records resolved settings, pending
+scenario recipes and the files needed to validate the snapshot. Completed
+outcomes belong to the authoritative run record.
 
 The prepared tree contains `sources/`, `baseline/Input/`, `baseline/engine`,
 `forcing/` and `checkpoints/`. Each selected scenario has a combined
@@ -225,8 +269,10 @@ descendant processes are outside the normal cancellation guarantee.
 CHUVABIN is little-endian f32, time outermost and basin innermost, without headers
 or record markers. MINI.gtp supplies actual mini IDs, order and centroids.
 Metadata edits preserve unrelated baseline content and calibration. Every private
-Input carries the retained baseline state. An explicit qualified state request
-retains state under the successful scenario.
+Input carries the retained baseline state. The engine's required `DATA.hot`
+instruction is generated for each worker: an explicit requested save time, or
+an hour beyond that worker's final label to request no save. An explicit
+qualified state request retains state under the successful scenario.
 
 The qualified decoder keeps four original streams separate. A history-only run
 recovers levels overwritten by the engine's forecast prefix; historical flow and

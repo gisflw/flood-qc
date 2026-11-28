@@ -36,8 +36,8 @@ pub use self::forecast::{
 pub use self::operation::{
     HotStartManifest, InputReference, OperationManifest, ScenarioFailure, ScenarioRecord,
     collect_inputs, copy_tree, copy_working_inputs, digest_file, finalize_prepared,
-    publish_directory, read_operation_manifest, read_retained_manifest, sync_directory, sync_tree,
-    verify_inputs, write_run_manifest,
+    publish_directory, read_operation_manifest, read_retained_manifest, run_manifest_path,
+    sync_directory, sync_tree, verify_inputs, write_run_manifest,
 };
 pub(crate) use self::operation::{copy_staged_tree, stage_working_inputs};
 
@@ -116,8 +116,8 @@ pub use self::input_sets::{
 };
 pub(crate) use self::input_sets::{
     clean_materialized_inputs, discard_current_inputs, materialize_input_set,
-    publish_captured_input_set, register_imported_selection, save_current_inputs,
-    stage_preparation, write_cache_json,
+    publish_captured_input_set, save_current_inputs, stage_preparation, validate_run_inputs,
+    write_cache_json,
 };
 
 mod acquisition;
@@ -133,3 +133,15 @@ pub(crate) use self::run_cache::new_run_stage;
 
 pub(crate) use self::draft::record_bytes as draft_record_bytes;
 pub(crate) use self::run_cache::{with_available_run, with_kept_run};
+
+mod recipe;
+pub use self::recipe::{
+    CalibrationDocument, EngineDocument, ExecutionRecipe, ForcingDocument, ForecastsDocument,
+    GeometryDocument, GridDocument, HistoricalRainfall, HotStartDocument, InterpolationDocument,
+    LevelsDocument, ObservedDocument, PrecipitationQcPolicy, PreparationDocument, ResolvedScenario,
+    ResolvedScenarios, RoutingMode, ScenarioDocument, ScenarioGridEdit,
+};
+
+mod history;
+pub use self::history::HistoryPruneReport;
+pub(crate) use self::history::prune_history;

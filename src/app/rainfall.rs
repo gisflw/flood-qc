@@ -1,10 +1,10 @@
 use super::OperationControl;
-use super::operation::ExecutionRecipe;
-use super::request::{ScenarioDocument, timestamp};
+use super::request::timestamp;
 use crate::analysis::{
     HourlyWindow, RainSummary, accumulated_valid_basin_forcing, accumulated_valid_grid_rain,
     resolve_hourly_window, signed_rainfall_window,
 };
+use crate::store::ExecutionRecipe;
 use crate::store::{
     BasinForcing, DecodedRainfallFile, GridSeries, InputReference, MiniTopology, RainfallCacheInfo,
     RegularGridSpec, TimeInterval, copy_staged_tree, read_basin_forcing, read_grid_series,
@@ -270,10 +270,14 @@ pub(super) fn stage(
     inputs: &[InputReference],
     control: &OperationControl,
 ) -> Result<RainfallCacheInfo, String> {
-    let field = |key: &str| {
-        recipe.document[key]
-            .as_str()
-            .ok_or_else(|| format!("Missing rainfall recipe {key}"))
+    let field = |key: &str| -> Result<&str, String> {
+        match key {
+            "reference_time" => Ok(&recipe.document.reference_time),
+            "time_zone" => Ok(&recipe.document.time_zone),
+            "historical_first_end" => Ok(&recipe.document.historical_first_end),
+            "forecast_last_end" => Ok(&recipe.document.forecast_last_end),
+            _ => Err(format!("Unknown rainfall field {key}")),
+        }
     };
     let reference =
         timestamp("reference_time", field("reference_time")?).map_err(|e| e.to_string())?;
@@ -286,8 +290,7 @@ pub(super) fn stage(
         end: timestamp("forecast_last_end", field("forecast_last_end")?)
             .map_err(|error| error.to_string())?,
     };
-    let scenarios: Vec<ScenarioDocument> =
-        serde_json::from_value(recipe.document["scenarios"].clone()).map_err(|e| e.to_string())?;
+    let scenarios = &recipe.document.scenarios;
     let ids = scenarios
         .iter()
         .map(|scenario| scenario.id.clone())

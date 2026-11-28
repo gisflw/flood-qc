@@ -1,4 +1,3 @@
-use crate::store::ObservationStore;
 use std::{fs, path::Path};
 
 pub fn register_workspace_imerg(workspace: &Path, source: &Path) -> Result<String, String> {
@@ -7,13 +6,6 @@ pub fn register_workspace_imerg(workspace: &Path, source: &Path) -> Result<Strin
 }
 pub fn imerg_choices(workspace: &Path) -> Result<Vec<String>, String> {
     crate::store::registered_imerg_choices(workspace)
-}
-pub fn import_registered_observations(workspace: &Path, interchange: &Path) -> Result<i64, String> {
-    let _lock = super::operation::lock_workspace_job(workspace).map_err(|e| e.to_string())?;
-    let target = super::observation_assets(workspace);
-    ObservationStore::import_interchange(&target, interchange)
-        .and_then(|store| store.revision())
-        .map_err(|e| e.to_string())
 }
 pub fn keep_workspace_results(workspace: &Path, id: &str, keep: bool) -> Result<(), String> {
     let _lock = super::operation::lock_workspace_job(workspace).map_err(|e| e.to_string())?;
@@ -104,4 +96,22 @@ pub fn register_imerg_acquisition(
     days.iter()
         .map(|path| crate::store::register_imerg_day(workspace, path))
         .collect()
+}
+
+pub fn prune_workspace_history(
+    workspace: &Path,
+    before: &str,
+    apply: bool,
+) -> Result<crate::store::HistoryPruneReport, String> {
+    let before = chrono::DateTime::parse_from_rfc3339(before)
+        .map_err(|e| e.to_string())?
+        .to_utc();
+    let workspace = workspace.canonicalize().map_err(|e| e.to_string())?;
+    let _lock = super::operation::lock_workspace_job(&workspace).map_err(|e| e.to_string())?;
+    let config = super::read_workspace_config(&super::workspace_config_path(&workspace))?;
+    let imerg = match config.run.map(|r| r.historical_rainfall) {
+        Some(crate::store::HistoricalRainfall::Imerg { object_ids }) => object_ids,
+        _ => Vec::new(),
+    };
+    crate::store::prune_history(&workspace, before, apply, &imerg)
 }

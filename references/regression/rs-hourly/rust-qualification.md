@@ -95,15 +95,14 @@ and coordinates matched, and the original geometry identity is retained among
 manifest input references. Implementation-specific artifact names, source IDs
 and processing metadata are not numerical comparisons.
 
-The current Linux regression test consumes an independently prepared Parquet
-observation asset directory for the frozen case. Supply the canonical export of
-`capture/fixtures/observations.sqlite`, with series creation timestamps in the
-documented local ISO format. The executable and forecast GRIBs come from the
-original frozen bundle. The test exercises the unchanged zero, ECMWF and NOAA
-scenarios.
+The current Linux regression test loads the fixed scientific fixture
+`capture/fixtures/observations.sqlite` read-only into a disposable typed registry.
+The case-specific test reader preserves its values and ordering and parses the
+recorded creation labels without changing their meaning. No application storage
+converter is used. The executable and forecast GRIBs come from the original
+frozen bundle. The test exercises the unchanged zero, ECMWF and NOAA scenarios.
 
 ```sh
-MGB_RS_OBSERVATIONS=/path/to/exported/observations \
   MGB_RS_REFERENCE=/workspace/mgb-ops/target/regression-rs-hourly \
   cargo test --locked --release --test rs_saved -- --ignored --nocapture
 ```

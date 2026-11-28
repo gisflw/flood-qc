@@ -2,10 +2,10 @@ use super::{layout::Form, text};
 use chrono::{TimeZone, Timelike};
 use eframe::egui;
 use mgb_ops::app::{
-    AcquisitionReport, ForecastAdjustment, ForecastPreview, HistoricalRainfall, OperationalRun,
-    OperationalRunReport, RunScenario, RunSetupRevision, ScenarioBase, Session, WorkspaceConfig,
-    WorkspaceJob,
+    AcquisitionReport, ForecastAdjustment, ForecastPreview, OperationalRun, OperationalRunReport,
+    RunScenario, RunSetupRevision, ScenarioBase, Session, WorkspaceConfig, WorkspaceJob,
 };
+use mgb_ops::store::HistoricalRainfall;
 use std::{
     path::{Path, PathBuf},
     sync::{

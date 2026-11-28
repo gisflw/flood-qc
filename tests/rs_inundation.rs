@@ -128,7 +128,6 @@ fn flood_source(
     let times = timeline.historical_count + timeline.forecast_count;
     assert_eq!(depths.len(), times * ids.len());
     let mut file = netcdf::create(path).unwrap();
-    file.add_attribute("schema_version", 1_i32).unwrap();
     file.add_attribute("historical_count", timeline.historical_count as i64)
         .unwrap();
     let provenance = serde_json::json!({"source_ids":["saved-rs-handtudo"], "processing":{"flood_source":{"scenario":scenario,"depth_datum":"model_channel_bed"}}}).to_string();
@@ -230,14 +229,10 @@ fn compare_mask(path: &Path, expected: &Expected, scenario: &Scenario) {
     assert_eq!(
         metadata.provenance.run_manifest_sha256,
         digest_file(
-            &path
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join("manifest.toml")
+            &mgb_ops::store::run_manifest_path(
+                path.parent().unwrap().parent().unwrap().parent().unwrap()
+            )
+            .unwrap()
         )
         .unwrap()
         .0
@@ -354,8 +349,14 @@ fn saved_rs_inundation_masks() {
         .tempdir_in("runs")
         .unwrap();
     let run = directory.path().canonicalize().unwrap();
-    let manifest = serde_json::json!({"state":"completed","recipe":{},"inputs":[],"scenarios":expected.scenarios.iter().map(|s| serde_json::json!({"id":s.id,"state":"completed"})).collect::<Vec<_>>(),"created_at":"2026-07-20T00:00:00-03:00"});
-    mgb_ops::store::write_draft(&run.join("manifest.toml"), &manifest).unwrap();
+    let mut manifest = serde_json::json!({"state":"completed","recipe":{},"inputs":[],"scenarios":expected.scenarios.iter().map(|s| serde_json::json!({"id":s.id,"state":"completed"})).collect::<Vec<_>>(),"created_at":"2026-07-20T00:00:00-03:00"});
+    manifest["recipe"] = serde_json::to_value(
+        toml::from_str::<mgb_ops::store::ExecutionRecipe>(include_str!("fixtures/recipe.toml"))
+            .unwrap(),
+    )
+    .unwrap();
+    let manifest: mgb_ops::store::OperationManifest = serde_json::from_value(manifest).unwrap();
+    mgb_ops::store::write_run_manifest(&run, &manifest).unwrap();
     for scenario in &expected.scenarios {
         let raw_path = reference
             .join("capture/runs")

@@ -163,7 +163,7 @@ fn trial(root: &Path) {
     let manifest = OperationManifest {
         preparation_sha256: None,
         state: "completed".into(),
-        recipe: serde_json::Value::Null,
+        recipe: toml::from_str(include_str!("fixtures/recipe.toml")).unwrap(),
         inputs: vec![],
         scenarios: ["forecast", "upper"]
             .into_iter()
@@ -185,7 +185,7 @@ fn trial(root: &Path) {
         finished_at: None,
         error: None,
     };
-    mgb_ops::store::write_draft(&root.join("manifest.toml"), &manifest).unwrap();
+    mgb_ops::store::write_run_manifest(root, &manifest).unwrap();
 }
 
 fn observation_db(path: &Path) {

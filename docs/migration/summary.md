@@ -71,7 +71,7 @@ record unverified platforms and remaining gaps explicitly.
 | [Frozen RS hourly reference](../../references/regression/rs-hourly/README.md) | 1: consolidated reference capture | Complete: canonical fixtures and staged expectations for four scenarios, exact fresh repeat, direct source normalization equality and shared history-only level recovery. Linux only; acquisition, Windows, state qualification and Rust equivalence remain outside this evidence. |
 | [Rust workspace inspection, shared library, and CLI foundation](core_and_cli.md) | 2: read-only foundation | Complete for Linux inspection: strict TOML, path semantics, text/JSON findings, source preservation and architecture checks pass. Hosted CI and Windows remain unverified. Numerical execution acceptance is separate below. |
 | [Workspace layout and run input retention](../contracts/inputs.md) | Registry migration | Implemented. Registrations remain available without replacement decisions; portable selected-data exports and matching-engine regeneration have automated checks. |
-| [Shared registered inputs and dated run manifests](../contracts/inputs.md) | Registry migration | Implemented. Shared objects, immutable SQLite revision pins, TOML manifests, local-hour run IDs, latest-plus-kept results, explicit conversion and station/IMERG selection replace the old storage model. See [validation](#registered-inputs-and-runs). |
+| [Shared registered inputs and dated run manifests](../contracts/inputs.md) | Registry migration | Implemented. Shared objects, immutable SQLite revision pins, TOML manifests, local-hour run IDs, latest-plus-kept results, explicit history pruning and station/IMERG selection replace the old storage model. See [validation](#registered-inputs-and-runs). |
 | [Rust SQLite qualification](../../tests/support/sqlite-qualification.md) | Registry foundation | The pure-Rust candidate is now the production store. The earlier crash/transaction experiment and asymmetric benchmark are recorded [below](#rust-sqlite-qualification); they do not establish Windows or physical-power-loss durability. |
 | [Live CLI run output](../contracts/operations.md#controlled-actions-and-cancellation) | Saved-run CLI follow-up | Complete for direct saved-run commands on Linux. Synthetic checks cover live history and scenario output, JSON stream routing, engine failure, SIGINT, and publication with blocked or closed console output. Retained engine logs match the fixture bytes. Windows remains unverified. |
 | [Live CLI download progress](../contracts/acquisition.md#cli-download-progress) | Acquisition CLI follow-up | Linux fixtures cover ANA spinner refresh and cleanup, redirected station summaries, JSON stream routing, forecast cycle fallback and reuse, and the transition to MGB in Run All. Live provider and Windows checks were outside this console validation. |
@@ -197,52 +197,47 @@ and unrestricted multiprocess WAL remain unqualified.
 
 ## Registered inputs and runs
 
-The full registry model replaces Parquet in production. SQLite schema versions
-and automatic schema migrations are not used. Observation data revisions and
-registry identities pin values; SHA-256 verifies samples and metadata. Complete
-ANA registrations atomically include values, retained-response provenance and
-full/partial coverage. Forecast revisions preserve earlier objects. IMERG uses
-complete regional UTC days, explicit selection and no station fallback. Desktop
-registration and catalog refresh run outside UI frames. Kept results remain
-selectable under shared read locks; release cannot race a protected read.
+The registry now uses typed relational sample and metadata tables with immutable
+data revisions, queryable numeric fields, exact signed-zero reconstruction and
+transactional acquisition coverage/provenance. TOML records use domain fields
+and explicit correction actions. Each run has one authoritative record; results
+reference its ID and publication bookkeeping is temporary. Readers lease their
+result generation while publication and later retirement proceed independently.
+History pruning previews its cutoff, protects retained roots and reclaims only
+unreferenced file versions. Observation history remains archival.
 
-Linux formatting, default and desktop Clippy with warnings denied, default tests
-(184 passed), desktop tests (259 passed), the standalone architecture gate
-(11 passed), and qualification Clippy passed. The explicit release transaction
-and crash suite passed five targets. Five external bridge tests passed, and the
-explicit legacy saved-set test converted and replayed both zero and
-forecast-bearing cases with exact decoded values, masks and timelines. Routine
-tests do not require Python or PyArrow.
+The [prior regional cutover evidence](../../references/registry-cutover.md) remains
+preserved separately. Application storage conversion support and application
+schema-version attributes have been removed. Existing regional workspaces and frozen evidence are preserved.
+The separate fresh workspace uses fifteen individually reviewed regional files,
+fresh ANA/ECMWF/NOAA acquisitions and explicit missing/disabled supplemental
+forcing. Five executions, retained replay after an acquisition-provenance update
+and pruning, and portable replay in a bare receiving workspace completed.
+All twelve engine streams and 84 decoded variables matched on every fresh replay.
 
-The regional legacy conversion preserved and independently compared all
-2,001,960 samples (including 1,116,615 valid zeros), 440 stations, 414 series,
-six replacements, 101 offsets and 810 inventory entries. SQLite integrity and
-foreign-key checks passed. The original had no acquisition-coverage table or
-complete response provenance; conversion preserves that unknown state rather
-than inventing completed coverage. Old run outcomes and unchanged inundation
-masks retain indexed original-manifest evidence. A release conversion took
-66.8 seconds with a 1,390,816 KiB peak child RSS on this host; this single run is
-not a general performance benchmark. Release preparation and all three real MGB
-scenarios (zero, ECMWF and NOAA) completed. After removing the disposable source
-workspace, the portable regional bundle replayed all three scenarios and matched
-all twelve complete engine flow/level streams byte-for-byte. This is a same-host
-repeat, distinct from the historical frozen-environment limitation below.
+The [regional storage qualification](../../references/regression/registry-storage.md)
+owns reviewed input identities, numerical comparisons and disk measurements.
+The pre-change comparison matched twelve engine streams and 142 variables across
+eighteen NetCDF files. All 4,344 regional native/overview mask frame digests
+matched. Disk use stabilized with one kept result and the latest successful
+result; each further repeat added 309,758 bytes of history/selection metadata.
+Explicit pruning reclaimed 929,274 bytes while retaining reproducibility.
 
-The final release-profile suites passed 185 default and 260 desktop tests,
-including the canonical-path guard check for SQLite symlink aliases. Release
-Clippy passed with warnings denied. Debug-profile cleanup removed only build
-artifacts, and both release binaries built afterward; no debug build followed.
-Release CLI help/version passed. Desktop startup returned the missing-display
-Winit error because neither X11 nor Wayland was configured; native rendering was
-not established. The regional target now uses the converted model with its
-original active results retained. All 2,098 original workspace entries were
-checked for unchanged bytes, modes and modification times before preserving the
-original directory as a separate backup. The conversion ledger records that
-backup location, and post-cutover workspace inspection passed.
-
-Windows, physical power-loss durability, operator hardware and unrestricted
-multiprocess WAL remain unqualified. The historical frozen engine-stream
-execution-environment limitation above is unchanged.
+Linux formatting, default/desktop Clippy with warnings denied, 198 default tests,
+273 desktop tests, the eleven-check architecture gate and the explicit five-test
+SQLite qualification pass. Registry tests exercise real process crashes,
+atomic samples/coverage/provenance, exact float bits, metadata deltas, missing or
+reassigned history, snapshots, publication and reader retirement. Pruning tests
+cover protected recipe bindings, forecast-bearing selections, older forecast
+cycles, unique unused inputs, symlink rejection, interruption and replay.
+After validation, debug-profile cleanup removed 68.3 GiB of build artifacts.
+Both release binaries built successfully. Release CLI help/version and fresh
+workspace inspection passed; no debug build followed cleanup. Desktop startup
+returned Winit's missing-display error because X11/Wayland were not configured;
+native rendering remains unverified.
+Windows, physical power-loss durability, operator graphics hardware and
+unrestricted multiprocess WAL remain unqualified. The separately recorded
+historical frozen-environment engine-stream limitation remains unchanged.
 
 ## Operational flow
 

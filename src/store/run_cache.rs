@@ -15,6 +15,11 @@ const RETAINED: &str = ".retained";
 struct ActiveRun {
     id: String,
 }
+#[cfg(test)]
+#[derive(Serialize)]
+struct ActiveRunReference {
+    run_id: String,
+}
 
 pub(crate) fn run_cache_root(workspace: &Path) -> PathBuf {
     workspace.join("results")
@@ -26,7 +31,7 @@ pub(crate) fn is_managed_run_path(workspace: &Path, resolved: &Path) -> bool {
         .any(|root| resolved.starts_with(root.canonicalize().unwrap_or_else(|_| root.clone())))
 }
 
-fn valid_run_id(id: &str) -> bool {
+pub(super) fn valid_run_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 96
         && id.as_bytes()[0].is_ascii_alphanumeric()
@@ -75,6 +80,12 @@ pub(crate) fn allocate_run_id(
             format!("{base}-{index:02}")
         };
         let path = directory.join(format!("{id}.toml"));
+        if ["work", "results", "assets/selections"]
+            .iter()
+            .any(|root| workspace.join(root).join(&id).exists())
+        {
+            continue;
+        }
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut file) => {
                 let mut initial = RunAttemptManifest::new(id.clone());
@@ -127,35 +138,152 @@ fn access_lock(root: &Path, create: bool) -> Result<File, String> {
         .map_err(|error| error.to_string())
 }
 
+struct ResultLease {
+    file: File,
+    workspace: PathBuf,
+}
+impl Drop for ResultLease {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+        if !try_retire(&self.workspace) {
+            queue_retirement(&self.workspace);
+        }
+    }
+}
+fn generation_lock(path: &Path) -> Result<File, String> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.join("readers.lock"))
+        .map_err(|e| e.to_string())
+}
+fn retire_locked(workspace: &Path, root: &Path) -> Result<(), String> {
+    let active = active_run(workspace)?;
+    for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if !entry.file_type().map_err(|e| e.to_string())?.is_dir()
+            || !valid_run_id(&entry.file_name().to_string_lossy())
+            || active.as_deref() == Some(path.as_path())
+            || path.join(RETAINED).is_file()
+            || path.join(JOURNAL).is_file()
+        {
+            continue;
+        }
+        let lock = generation_lock(&path)?;
+        match lock.try_lock() {
+            Ok(()) => fs::remove_dir_all(&path).map_err(|e| e.to_string())?,
+            Err(std::fs::TryLockError::WouldBlock) => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    sync_directory(root)
+}
+fn try_retire(workspace: &Path) -> bool {
+    let Ok(operation) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(workspace.join(".operation.lock"))
+    else {
+        return true;
+    };
+    if operation.try_lock().is_err() {
+        return false;
+    }
+    let root = run_cache_root(workspace);
+    let Ok(metadata) = access_lock(&root, false) else {
+        return true;
+    };
+    if metadata.try_lock().is_err() {
+        return false;
+    }
+    let _ = retire_locked(workspace, &root);
+    true
+}
+static RETIREMENTS: std::sync::Mutex<std::collections::BTreeMap<PathBuf, bool>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+fn queue_retirement(workspace: &Path) {
+    let mut pending = RETIREMENTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(dirty) = pending.get_mut(workspace) {
+        *dirty = true;
+        return;
+    }
+    let workspace = workspace.to_owned();
+    pending.insert(workspace.clone(), true);
+    drop(pending);
+    std::thread::spawn(move || {
+        loop {
+            let mut pending = RETIREMENTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pending.get(&workspace) == Some(&false) {
+                pending.remove(&workspace);
+                return;
+            }
+            pending.insert(workspace.clone(), false);
+            drop(pending);
+            let cleanup = || -> Result<(), String> {
+                let operation = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(workspace.join(".operation.lock"))
+                    .map_err(|e| e.to_string())?;
+                operation.lock().map_err(|e| e.to_string())?;
+                let root = run_cache_root(&workspace);
+                let metadata = access_lock(&root, false)?;
+                metadata.lock().map_err(|e| e.to_string())?;
+                retire_locked(&workspace, &root)
+            };
+            let _ = cleanup();
+        }
+    });
+}
 pub(crate) fn with_active_run<T>(
     workspace: &Path,
     read: impl FnOnce(&Path) -> Result<T, String>,
 ) -> Result<Option<T>, String> {
     let root = run_cache_root(workspace);
-    let lock = match File::open(root.join("access.lock")) {
-        Ok(lock) => lock,
-        Err(error) if error.kind() == ErrorKind::NotFound && active_run(workspace)?.is_none() => {
-            return Ok(None);
-        }
-        Err(error) => return Err(error.to_string()),
-    };
-    lock.lock_shared().map_err(|error| error.to_string())?;
+    if !root.join("active.toml").exists() {
+        return Ok(None);
+    }
+    let metadata = access_lock(&root, false)?;
+    metadata.lock_shared().map_err(|e| e.to_string())?;
     let Some(path) = active_run(workspace)? else {
         return Ok(None);
     };
-    if !fs::symlink_metadata(&path).is_ok_and(|entry| entry.is_dir()) {
-        return Err("Active run results are missing or invalid".into());
-    }
+    let file = generation_lock(&path)?;
+    file.lock_shared().map_err(|e| e.to_string())?;
+    let _lease = ResultLease {
+        file,
+        workspace: workspace.into(),
+    };
+    drop(metadata);
     read(&path).map(Some)
 }
 
 #[cfg(test)]
 pub(crate) fn publish_run(workspace: &Path, stage: &Path) -> Result<PathBuf, String> {
     if !stage.join(JOURNAL).exists() {
-        let mut attempt = RunAttemptManifest::new(run_stage_id(stage)?.into());
+        let id = run_stage_id(stage)?;
+        let path = workspace.join("runs").join(format!("{id}.toml"));
+        let mut attempt = if path.is_file() {
+            read_run_attempt(&path)?
+        } else {
+            RunAttemptManifest::new(id.into())
+        };
         attempt.finish("completed", None);
         write_run_journal(stage, &attempt)?;
     }
+    write_draft(
+        &stage.join("manifest.toml"),
+        &ActiveRunReference {
+            run_id: run_stage_id(stage)?.into(),
+        },
+    )?;
     publish_run_checked(workspace, stage, |commit| commit())
 }
 
@@ -191,9 +319,11 @@ pub(crate) fn publish_run_checked(
         sync_directory(&root)
     }) {
         // The pointer is the commit boundary. Never move away a committed result.
-        if active_run(workspace)?.as_deref() != Some(destination.as_path()) {
-            let _ = fs::rename(&destination, stage);
+        if active_run(workspace)?.as_deref() == Some(destination.as_path()) {
+            let _ = recover_locked(workspace, &root, Some(&destination));
+            return Ok(destination);
         }
+        let _ = fs::rename(&destination, stage);
         return Err(error);
     }
     if sync_directory(&root).is_ok() {
@@ -223,6 +353,10 @@ pub fn keep_run_results(workspace: &Path, id: &str, keep: bool) -> Result<(), St
     {
         return Err("Run results do not exist".into());
     }
+    let canonical = super::run_manifest_path(&path)?;
+    if read_run_attempt(&canonical)?.state != "completed" {
+        return Err("only a completed authoritative run can be kept".into());
+    }
     let marker = path.join(RETAINED);
     if keep {
         let file = OpenOptions::new()
@@ -235,7 +369,8 @@ pub fn keep_run_results(workspace: &Path, id: &str, keep: bool) -> Result<(), St
     } else if marker.exists() {
         fs::remove_file(marker).map_err(|e| e.to_string())?;
     }
-    sync_directory(&path)
+    sync_directory(&path)?;
+    retire_locked(workspace, &root)
 }
 
 pub fn retained_run_results(workspace: &Path) -> Result<Vec<PathBuf>, String> {
@@ -258,7 +393,7 @@ pub fn retained_run_results(workspace: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(into = "RunRecord", from = "RunRecord")]
 pub(crate) struct RunAttemptManifest {
     pub attempt_id: String,
     #[serde(default)]
@@ -273,6 +408,84 @@ pub(crate) struct RunAttemptManifest {
     pub finished_at: Option<String>,
     pub error: Option<String>,
     pub diagnostics: Vec<RunDiagnostic>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunRecord {
+    attempt_id: String,
+    reference_time: Option<String>,
+    time_zone: Option<String>,
+    utc_offset_seconds: Option<i32>,
+    state: String,
+    created_at: String,
+    finished_at: Option<String>,
+    error: Option<String>,
+    preparation_sha256: Option<String>,
+    recipe: Option<super::ExecutionRecipe>,
+    inputs: RunInputs,
+    scenarios: Vec<super::ScenarioRecord>,
+    diagnostics: Vec<RunDiagnostic>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunInputs {
+    files: Vec<super::InputReference>,
+}
+impl From<RunAttemptManifest> for RunRecord {
+    fn from(v: RunAttemptManifest) -> Self {
+        let (preparation_sha256, recipe, files, scenarios) =
+            v.operation
+                .map_or((None, None, Vec::new(), Vec::new()), |op| {
+                    (
+                        op.preparation_sha256,
+                        Some(op.recipe),
+                        op.inputs,
+                        op.scenarios,
+                    )
+                });
+        Self {
+            attempt_id: v.attempt_id,
+            reference_time: v.reference_time,
+            time_zone: v.time_zone,
+            utc_offset_seconds: v.utc_offset_seconds,
+            state: v.state,
+            created_at: v.created_at,
+            finished_at: v.finished_at,
+            error: v.error,
+            preparation_sha256,
+            recipe,
+            inputs: RunInputs { files },
+            scenarios,
+            diagnostics: v.diagnostics,
+        }
+    }
+}
+impl From<RunRecord> for RunAttemptManifest {
+    fn from(v: RunRecord) -> Self {
+        let operation = v.recipe.map(|recipe| OperationManifest {
+            preparation_sha256: v.preparation_sha256,
+            state: v.state.clone(),
+            recipe,
+            inputs: v.inputs.files,
+            scenarios: v.scenarios,
+            created_at: v.created_at.clone(),
+            finished_at: v.finished_at.clone(),
+            error: v.error.clone(),
+        });
+        Self {
+            attempt_id: v.attempt_id,
+            reference_time: v.reference_time,
+            time_zone: v.time_zone,
+            utc_offset_seconds: v.utc_offset_seconds,
+            state: v.state,
+            created_at: v.created_at,
+            finished_at: v.finished_at,
+            error: v.error,
+            operation,
+            diagnostics: v.diagnostics,
+        }
+    }
 }
 
 impl RunAttemptManifest {
@@ -365,8 +578,23 @@ pub(crate) fn collect_run_diagnostics(root: &Path) -> Vec<RunDiagnostic> {
     diagnostics
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicationJournal {
+    run_id: String,
+}
 pub(crate) fn write_run_journal(path: &Path, attempt: &RunAttemptManifest) -> Result<(), String> {
-    write_draft(&path.join(JOURNAL), attempt)?;
+    let workspace = path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("missing journal workspace")?;
+    write_run_attempt(workspace, attempt)?;
+    write_draft(
+        &path.join(JOURNAL),
+        &PublicationJournal {
+            run_id: attempt.attempt_id.clone(),
+        },
+    )?;
     sync_directory(path)
 }
 
@@ -386,7 +614,29 @@ pub(crate) fn write_run_attempt(
 }
 
 pub(crate) fn read_run_attempt(path: &Path) -> Result<RunAttemptManifest, String> {
-    let attempt: RunAttemptManifest = read_draft(path)?;
+    let attempt: RunAttemptManifest = if path.file_name().is_some_and(|n| n == JOURNAL) {
+        let journal: PublicationJournal = read_draft(path)?;
+        if !valid_run_id(&journal.run_id) {
+            return Err("invalid publication journal".into());
+        }
+        let workspace = path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .ok_or("missing journal workspace")?;
+        read_draft(
+            &workspace
+                .join("runs")
+                .join(format!("{}.toml", journal.run_id)),
+        )?
+    } else {
+        read_draft(path)?
+    };
+    if path.file_name().is_some_and(|n| n != JOURNAL)
+        && path.file_stem().and_then(|n| n.to_str()) != Some(attempt.attempt_id.as_str())
+    {
+        return Err("run record identity differs from its filename".into());
+    }
     if !valid_run_id(&attempt.attempt_id) {
         return Err("Invalid run attempt manifest".into());
     }
@@ -394,6 +644,7 @@ pub(crate) fn read_run_attempt(path: &Path) -> Result<RunAttemptManifest, String
 }
 
 pub(crate) fn recover_run_cache(workspace: &Path) -> Result<(), String> {
+    super::history::validate_roots(workspace)?;
     let root = run_cache_root(workspace);
     if !root.try_exists().map_err(|error| error.to_string())? {
         if !workspace.join("runs").is_dir() && !workspace.join("work").is_dir() {
@@ -403,6 +654,11 @@ pub(crate) fn recover_run_cache(workspace: &Path) -> Result<(), String> {
     }
     let lock = access_lock(&root, true)?;
     lock.lock().map_err(|error| error.to_string())?;
+    let trash = workspace.join("work/.prune-trash");
+    if trash.is_dir() {
+        fs::remove_dir_all(&trash).map_err(|e| e.to_string())?;
+        sync_directory(&workspace.join("work"))?;
+    }
     let active = active_run(workspace)?;
     if active.as_ref().is_some_and(|path| {
         !fs::symlink_metadata(path).is_ok_and(|entry| entry.is_dir())
@@ -481,10 +737,9 @@ fn recover_locked(workspace: &Path, root: &Path, active: Option<&Path>) -> Resul
         }
         if path.join(JOURNAL).exists() {
             archive_interrupted(workspace, &path)?;
-        } else if !path.join(RETAINED).is_file() {
-            fs::remove_dir_all(path).map_err(|e| e.to_string())?;
         }
     }
+    retire_locked(workspace, root)?;
     sync_directory(root)?;
     // A process can stop after reserving a run name but before creating its
     // working directory. Preserve that attempt instead of leaving it preparing.
@@ -546,6 +801,13 @@ pub(crate) fn with_available_run<T>(
     if !kept && !active {
         return Err("run results are no longer retained or active".into());
     }
+    let file = generation_lock(&path)?;
+    file.lock_shared().map_err(|e| e.to_string())?;
+    let _lease = ResultLease {
+        file,
+        workspace: workspace.into(),
+    };
+    drop(lock);
     read(&path)
 }
 
@@ -609,6 +871,98 @@ mod tests {
                 .state,
             "interrupted"
         );
+    }
+
+    #[test]
+    fn last_reader_is_retired_after_a_busy_writer_releases_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path();
+        let operation = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(workspace.join(".operation.lock"))
+            .unwrap();
+        operation.lock().unwrap();
+        let first = new_run_stage_for(workspace, "first").unwrap();
+        fs::write(first.join("manifest.toml"), b"staged").unwrap();
+        let first = publish_run(workspace, &first).unwrap();
+        let (ready, wait) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let reader_workspace = workspace.to_owned();
+        let reader = std::thread::spawn(move || {
+            with_active_run(&reader_workspace, |_| {
+                ready.send(()).unwrap();
+                resume.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let second = new_run_stage_for(workspace, "second").unwrap();
+        fs::write(second.join("manifest.toml"), b"staged").unwrap();
+        publish_run(workspace, &second).unwrap();
+        assert!(first.is_dir());
+        release.send(()).unwrap();
+        reader.join().unwrap();
+        assert!(first.is_dir());
+        drop(operation);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while first.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let removed = !first.exists();
+        assert!(removed);
+    }
+
+    #[test]
+    fn an_error_after_pointer_commit_cannot_fail_or_remove_the_committed_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path();
+        let stage = new_run_stage_for(workspace, "committed").unwrap();
+        fs::write(stage.join("manifest.toml"), b"run_id = 'committed'\n").unwrap();
+        let mut record = RunAttemptManifest::new("committed".into());
+        record.finish("completed", None);
+        write_run_journal(&stage, &record).unwrap();
+        let result = publish_run_checked(workspace, &stage, |commit| {
+            commit()?;
+            Err("error after commit".into())
+        })
+        .unwrap();
+        assert_eq!(active_run(workspace).unwrap(), Some(result.clone()));
+        assert!(result.is_dir());
+        let journal_removed = !result.join(JOURNAL).exists();
+        assert!(journal_removed);
+        assert_eq!(
+            read_run_attempt(&workspace.join("runs/committed.toml"))
+                .unwrap()
+                .state,
+            "completed"
+        );
+    }
+
+    #[test]
+    fn pruning_recovers_an_interrupted_publication_before_removing_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path();
+        let stage = new_run_stage_for(workspace, "interrupted").unwrap();
+        fs::write(stage.join("manifest.toml"), b"run_id = 'interrupted'\n").unwrap();
+        let mut record = RunAttemptManifest::new("interrupted".into());
+        record.finish("completed", None);
+        write_run_journal(&stage, &record).unwrap();
+        fs::rename(stage, workspace.join("results/interrupted")).unwrap();
+        let report = super::super::history::prune_history(
+            workspace,
+            chrono::Utc::now() + chrono::Duration::days(1),
+            true,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(report.runs, ["interrupted"]);
+        recover_run_cache(workspace).unwrap();
+        let removed = !workspace.join("results/interrupted").exists();
+        assert!(removed);
     }
 
     #[test]

@@ -35,19 +35,10 @@ fn saved_rs_full_workflow() {
     let dir = tempfile::tempdir_in("runs").unwrap();
     let root = dir.keep().canonicalize().unwrap();
     eprintln!("RS qualification artifacts: {}", root.display());
-    let observations = PathBuf::from(
-        std::env::var_os("MGB_RS_OBSERVATIONS")
-            .expect("MGB_RS_OBSERVATIONS must name a canonical SQLite observation snapshot"),
+    load_frozen_observation_fixture(
+        &reference.join("capture/fixtures/observations.sqlite"),
+        &root.join("observations"),
     );
-    assert!(
-        observations.is_file(),
-        "MGB_RS_OBSERVATIONS must be a SQLite file"
-    );
-    let original_store = ObservationStore::open_read_only(&observations).unwrap();
-    ObservationStore::open_revision(&observations, original_store.revision().unwrap())
-        .unwrap()
-        .export_revision(&root.join("observations"))
-        .unwrap();
     let store = ObservationStore::open_read_only(&root.join("observations")).unwrap();
     let station_ids: Vec<_> = store
         .station_locations()
@@ -176,7 +167,7 @@ asset_id = "{}"
     fs::write(&manifest_path, original_manifest).unwrap();
     fs::remove_dir_all(root.join("Input")).unwrap();
     fs::remove_file(root.join("engine")).unwrap();
-    fs::remove_dir_all(root.join("observations")).unwrap();
+    fs::remove_file(root.join("observations")).unwrap();
     fs::remove_dir_all(root.join("forecast-assets")).unwrap();
     fs::remove_file(root.join("ecmwf.grib2")).unwrap();
     fs::remove_file(root.join("noaa.grib2")).unwrap();
@@ -462,4 +453,131 @@ fn compare_metadata(baseline: &Path, expected: &Path, actual: &Path, headers: &[
             );
         }
     }
+}
+
+// This is the fixed scientific case's independent relational fixture, not an
+// application storage reader. It is loaded only by the explicit qualification.
+fn load_frozen_observation_fixture(source: &Path, destination: &Path) {
+    use mgb_ops::store::{
+        ObservationBatch, ObservationReplacement, ObservationSample, ObservationSeries,
+        ObservationValue, ReplacementKind, Station, StationOffset,
+    };
+    use turso::Value;
+    let snapshot = destination.with_extension("frozen-fixture.sqlite");
+    fs::copy(source, &snapshot).unwrap();
+    let text = |row: &turso::Row, i: usize| match row.get_value(i).unwrap() {
+        Value::Text(v) => v,
+        _ => panic!("fixture text"),
+    };
+    let number = |row: &turso::Row, i: usize| match row.get_value(i).unwrap() {
+        Value::Null => None,
+        Value::Real(v) => Some(v),
+        Value::Integer(v) => Some(v as f64),
+        _ => panic!("fixture number"),
+    };
+    let local = |s: &str| {
+        chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")
+            .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S"))
+            .unwrap()
+    };
+    let batch = pollster::block_on(async {
+        let db = turso::Builder::new_local(snapshot.to_str().unwrap())
+            .read_only(true)
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        let mut batch = ObservationBatch::default();
+        let mut rows=conn.query("SELECT station_id,provider_code,station_code,name,latitude,longitude FROM station ORDER BY rowid",()).await.unwrap();
+        while let Some(r) = rows.next().await.unwrap() {
+            batch.stations.push(Station {
+                station_id: text(&r, 0),
+                provider_code: text(&r, 1),
+                station_code: text(&r, 2),
+                name: text(&r, 3),
+                latitude: number(&r, 4),
+                longitude: number(&r, 5),
+            });
+        }
+        let mut rows=conn.query("SELECT series_id,station_id,variable,state,unit,interval_seconds,created_at FROM observation_series ORDER BY rowid",()).await.unwrap();
+        while let Some(r) = rows.next().await.unwrap() {
+            batch.series.push(ObservationSeries {
+                series_id: text(&r, 0),
+                station_id: text(&r, 1),
+                variable: text(&r, 2),
+                state: text(&r, 3),
+                unit: text(&r, 4),
+                interval_seconds: number(&r, 5).map(|v| v as i64),
+                created_at: local(&text(&r, 6)),
+            });
+        }
+        let mut rows=conn.query("SELECT series_id,observed_at,value FROM observation WHERE observed_at>='2026-07-09T23:00:00' AND observed_at<='2026-07-20T00:00:00' ORDER BY series_id,observed_at",()).await.unwrap();
+        while let Some(r) = rows.next().await.unwrap() {
+            let series_id = text(&r, 0);
+            let variable = &batch
+                .series
+                .iter()
+                .find(|s| s.series_id == series_id)
+                .unwrap()
+                .variable;
+            let value = number(&r, 2).map(|v| match variable.as_str() {
+                "rain" => ObservationValue::RainMm(v),
+                "flow" => ObservationValue::FlowM3s(v),
+                "level" => {
+                    assert!(v.fract() == 0.0 && v >= i32::MIN as f64 && v <= i32::MAX as f64);
+                    ObservationValue::LevelCm(v as i32)
+                }
+                _ => panic!("fixture variable"),
+            });
+            batch.samples.push(ObservationSample {
+                series_id,
+                observed_at: local(&text(&r, 1)),
+                value,
+            });
+        }
+        let mut rows=conn.query("SELECT replacement_id,station_id,variable,kind,start_at,end_at,value,reason FROM observation_replacement ORDER BY rowid",()).await.unwrap();
+        while let Some(r) = rows.next().await.unwrap() {
+            batch.replacements.push(ObservationReplacement {
+                replacement_id: text(&r, 0),
+                station_id: text(&r, 1),
+                variable: text(&r, 2),
+                kind: match text(&r, 3).as_str() {
+                    "point" => ReplacementKind::Point,
+                    "period" => ReplacementKind::Period,
+                    _ => panic!("fixture replacement"),
+                },
+                start_at: local(&text(&r, 4)),
+                end_at: match r.get_value(5).unwrap() {
+                    Value::Null => None,
+                    Value::Text(v) => Some(local(&v)),
+                    _ => panic!("fixture end"),
+                },
+                value: number(&r, 6),
+                reason: text(&r, 7),
+            });
+        }
+        let mut rows = conn
+            .query(
+                "SELECT station_id,mini_id,offset_m FROM station_offset ORDER BY rowid",
+                (),
+            )
+            .await
+            .unwrap();
+        while let Some(r) = rows.next().await.unwrap() {
+            batch.offsets.push(StationOffset {
+                station_id: text(&r, 0),
+                mini_id: number(&r, 1).unwrap() as i64,
+                offset_m: number(&r, 2).unwrap(),
+            });
+        }
+        batch
+    });
+    assert_eq!(batch.stations.len(), 440);
+    assert_eq!(batch.series.len(), 31);
+    assert_eq!(batch.replacements.len(), 6);
+    assert_eq!(batch.offsets.len(), 101);
+    assert!(!batch.samples.is_empty());
+    let mut store = ObservationStore::create(destination, "America/Sao_Paulo").unwrap();
+    store.write_batch(&batch).unwrap();
+    fs::remove_file(snapshot).unwrap();
 }

@@ -43,6 +43,35 @@ scientific provenance. Desktop controls display local times; timezone names and
 UTC offsets appear only in the bottom status strip, as specified in the desktop
 contract.
 
+## Persistence and reproducibility
+
+Application-owned SQLite data uses typed relational columns, indexed keys,
+foreign keys and domain constraints. Do not store JSON documents, serialized
+metadata payloads, or opaque serialized domain objects in database columns.
+Keep exact scientific values, recorded missingness and instruction order.
+Immutable data revisions identify scientific data; they are not schema versions.
+
+Write application TOML directly from domain types. Use ordinary root fields and
+named domain tables. Do not introduce generic record envelopes, intermediate JSON
+documents, reserved null tags or a general-purpose null codec. An exclusion is
+an explicit domain action; optional metadata is absent when unknown.
+
+Do not emit or require application schema-version fields in SQLite, TOML,
+NetCDF or flood masks. Validate the actual required structure, types, units,
+relationships and values. Do not add application storage converters, automatic
+migrations, compatibility readers, version dispatch or old-layout fallbacks.
+An incompatible store fails without migration. External provider/protocol
+formats, external standard identifiers, scientific revisions and preserved
+frozen-reference evidence retain their own identities and formats.
+
+A workspace has one authoritative operation record per attempt in
+`runs/<id>.toml`. Results reference that ID. Recovery bookkeeping is temporary.
+Keep enough immutable inputs to replay retained history, and preserve canonical
+observations as archival data. Explicit pruning may reclaim only inputs proven
+unreferenced by the supported retention roots. Verify these requirements against
+actual database structure and generated artifacts, as well as behavior tests for
+publication, reader retirement, pruning, interruption and replay.
+
 ## Rust safety and dependency policy
 
 Owned Rust code must contain no `unsafe`, including library, binaries, tests,

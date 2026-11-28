@@ -64,10 +64,11 @@ The pure analysis layer has no provider or filesystem access.
 without a provider artifact. It does not insert a catalog asset.
 
 NetCDF stores unpacked f64 mm values, u8 validity masks, explicit coordinate and
-interval-bound arrays, integer mini IDs, schema/provenance metadata and operation
+interval-bound arrays, integer mini IDs, scientific provenance and operation
 timezone. Invalid rainfall payloads serialize as NaN with mask zero; valid zero
 remains distinct. Time is i64 seconds from a recorded local origin, without a UTC
-suffix. Readers validate values, masks, coordinate metadata, dimensions and schema.
+suffix. Readers validate values, masks, coordinate metadata, dimensions, types, units and scientific relationships. No application schema-version
+attribute is emitted or required.
 Scenario NetCDF materializations are disposable; the working-grid footprint stays fixed.
 
 Linux is the qualification platform for saved normalization and forecast

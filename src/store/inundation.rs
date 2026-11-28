@@ -14,7 +14,6 @@ pub(crate) use self::write::{InundationStage, InundationWriter};
 pub(crate) const INUNDATION_TILE: usize = 1024;
 
 pub const FLOOD_MASK_FILE: &str = "flood_mask.nc";
-const SCHEMA_VERSION: i32 = 1;
 const FILL: u8 = 255;
 const CHUNK: usize = 256;
 const TIME_UNITS: &str = "seconds since 1970-01-01 00:00:00 +00:00";
@@ -101,49 +100,9 @@ pub fn verify_inundation_run(
             provenance.scenario
         ));
     }
-    let manifest_sha256 = super::digest_file(&run.join("manifest.toml"))?.0;
+    let manifest_sha256 = super::digest_file(&super::run_manifest_path(run)?)?.0;
     if provenance.run_manifest_sha256 == manifest_sha256 {
         return Ok(());
-    }
-    // Explicit legacy conversion retains the original manifest as indexed evidence.
-    // Bind the unchanged mask only when the old successful scenario and output
-    // paths still describe this converted run's successful scenario.
-    let Ok(manifest) = super::read_retained_manifest(run) else {
-        return Err("mask was generated for a different run manifest".into());
-    };
-    if manifest
-        .recipe
-        .get("legacy_manifest_path")
-        .and_then(|v| v.as_str())
-        == Some("legacy-manifest.json")
-        && manifest
-            .recipe
-            .get("legacy_manifest_sha256")
-            .and_then(|v| v.as_str())
-            == Some(provenance.run_manifest_sha256.as_str())
-    {
-        let path = Path::new("legacy-manifest.json");
-        if let Some(reference) = manifest.inputs.iter().find(|f| f.path == path)
-            && super::digest_file(&run.join(path))? == (reference.sha256.clone(), reference.size)
-            && reference.sha256 == provenance.run_manifest_sha256
-        {
-            let old: serde_json::Value = super::read_draft(&run.join(path))?;
-            let original = old
-                .get("scenarios")
-                .and_then(|v| v.as_array())
-                .and_then(|values| values.iter().find(|s| s["id"].as_str() == Some(scenario)));
-            let converted = manifest.scenarios.iter().find(|s| s.id == scenario);
-            if let (Some(original), Some(converted)) = (original, converted)
-                && original["state"].as_str() == Some("completed")
-                && converted.state == "completed"
-                && original["basin_result"]
-                    == serde_json::to_value(&converted.basin_result).map_err(|e| e.to_string())?
-                && original["station_result"]
-                    == serde_json::to_value(&converted.station_result).map_err(|e| e.to_string())?
-            {
-                return Ok(());
-            }
-        }
     }
     Err("mask was generated for a different run manifest".into())
 }
@@ -278,8 +237,7 @@ impl InundationMask {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let dataset = terrio::multidim::open(path_str(path)?).map_err(format_error)?;
         let attrs = &dataset.root.attributes;
-        if attrs["schema_version"].as_i64() != Some(i64::from(SCHEMA_VERSION))
-            || attrs["artifact_kind"].as_str() != Some("flood_mask")
+        if attrs["artifact_kind"].as_str() != Some("flood_mask")
             || attrs["Conventions"].as_str() != Some("CF-1.8")
         {
             return Err(schema("unsupported flood-mask schema"));
@@ -337,7 +295,14 @@ impl InundationMask {
                     (x, width),
                 ],
             )?;
-            if array.info.attributes["_FillValue"].as_u64() != Some(u64::from(FILL))
+            if array.info.attributes["units"].as_str()
+                != Some(if level == InundationLevel::Full {
+                    "1"
+                } else {
+                    "%"
+                })
+                || array.info.attributes["coordinates"].as_str() != Some("forecast_reference_time")
+                || array.info.attributes["_FillValue"].as_u64() != Some(u64::from(FILL))
                 || array.info.attributes["grid_mapping"].as_str() != Some("crs")
                 || array.info.chunks.as_deref() != Some(&level.chunk(width, height))
             {
@@ -345,6 +310,19 @@ impl InundationMask {
             }
             for (east, (coord, len)) in [(true, (x, width)), (false, (y, height))] {
                 let coordinate = checked_array(&dataset, coord, DataType::F64, &[(coord, len)])?;
+                if coordinate.info.attributes["units"].as_str()
+                    != Some(if east {
+                        "degrees_east"
+                    } else {
+                        "degrees_north"
+                    })
+                    || coordinate.info.attributes["axis"].as_str()
+                        != Some(if east { "X" } else { "Y" })
+                    || coordinate.info.attributes["standard_name"].as_str()
+                        != Some(if east { "longitude" } else { "latitude" })
+                {
+                    return Err(schema("invalid mask coordinate metadata"));
+                }
                 for start in (0..len).step_by(CHUNK) {
                     let values = coordinate
                         .view()
@@ -352,6 +330,9 @@ impl InundationMask {
                         .and_then(|view| view.read())
                         .map_err(format_error)?
                         .bytes;
+                    if values.len() != CHUNK.min(len - start) * 8 {
+                        return Err(schema("incomplete coordinate buffer"));
+                    }
                     if values
                         .as_chunks::<8>()
                         .0
@@ -400,6 +381,13 @@ impl InundationMask {
             .and_then(|view| view.read())
             .map_err(format_error)?
             .bytes;
+        if bytes.len()
+            != width
+                .checked_mul(height)
+                .ok_or_else(|| schema("mask window overflow"))?
+        {
+            return Err(schema("incomplete mask window"));
+        }
         if bytes.iter().any(|&n| n != FILL && n > level.maximum()) {
             return Err(StoreError::Integrity(format!("invalid values in {name}")));
         }
@@ -430,6 +418,17 @@ fn read_timeline(dataset: &Dataset) -> Result<IntervalAxis, StoreError> {
     .map_err(format_error)?
     .bytes;
     let ends = time.read().map_err(format_error)?.bytes;
+    if bounds.len()
+        != len
+            .checked_mul(16)
+            .ok_or_else(|| schema("time bounds overflow"))?
+        || ends.len()
+            != len
+                .checked_mul(8)
+                .ok_or_else(|| schema("time size overflow"))?
+    {
+        return Err(schema("incomplete flood-mask time buffers"));
+    }
     let time_zone = dataset.root.attributes["operation_timezone"]
         .as_str()
         .ok_or_else(|| schema("missing flood-mask operation timezone"))?;
@@ -531,62 +530,4 @@ fn format_error(error: impl std::fmt::Display) -> StoreError {
 fn path_str(path: &Path) -> Result<&str, StoreError> {
     path.to_str()
         .ok_or_else(|| StoreError::InvalidPath(format!("path is not UTF-8: {}", path.display())))
-}
-
-#[cfg(test)]
-mod conversion_tests {
-    use super::*;
-    #[test]
-    fn legacy_mask_binding_requires_indexed_original_and_matching_successful_scenario() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        let original = serde_json::json!({"scenarios":[{"id":"main","state":"completed","basin_result":"results/main/basin.nc","station_result":null}]});
-        super::super::write_draft(&root.join("legacy-manifest.json"), &original).unwrap();
-        let (hash, size) = super::super::digest_file(&root.join("legacy-manifest.json")).unwrap();
-        let mut manifest = super::super::OperationManifest {
-            preparation_sha256: None,
-            state: "completed".into(),
-            recipe: serde_json::json!({"legacy_manifest_path":"legacy-manifest.json","legacy_manifest_sha256":hash}),
-            inputs: vec![super::super::InputReference {
-                path: "legacy-manifest.json".into(),
-                kind: "legacy".into(),
-                size,
-                sha256: hash.clone(),
-            }],
-            scenarios: vec![super::super::ScenarioRecord {
-                id: "main".into(),
-                state: "completed".into(),
-                started_at: None,
-                finished_at: None,
-                exit_code: None,
-                signal: None,
-                error: None,
-                stdout: None,
-                stderr: None,
-                basin_result: Some("results/main/basin.nc".into()),
-                station_result: None,
-            }],
-            created_at: "2026-01-01T00:00:00".into(),
-            finished_at: None,
-            error: None,
-        };
-        super::super::write_run_manifest(root, &manifest).unwrap();
-        let provenance = InundationProvenance {
-            run_manifest_sha256: hash,
-            scenario: "main".into(),
-            hand_sha256: "0".repeat(64),
-            catchments_sha256: "0".repeat(64),
-            flood_source_sha256: "0".repeat(64),
-            hand_sidecars: Vec::new(),
-            catchments_sidecars: Vec::new(),
-            vertical_datum: "Z0".into(),
-            hand_vertical_shift_m: 0,
-            include_nonpositive_hand: false,
-            hand_in_decimetres: false,
-        };
-        verify_inundation_run(root, "main", &provenance).unwrap();
-        manifest.scenarios[0].basin_result = Some("results/other/basin.nc".into());
-        super::super::write_run_manifest(root, &manifest).unwrap();
-        assert!(verify_inundation_run(root, "main", &provenance).is_err());
-    }
 }

@@ -65,6 +65,8 @@ fn validate_day(series: &GridSeries) -> Result<chrono::NaiveDate, String> {
     Ok(start.date())
 }
 pub fn register_imerg_day(workspace: &Path, source: &Path) -> Result<String, String> {
+    fs::create_dir_all(workspace.join("assets/objects")).map_err(|e| e.to_string())?;
+    let _objects = super::input_sets::input_read_lock(workspace)?;
     let series = read_grid_series(source).map_err(|e| e.to_string())?;
     let utc_day = validate_day(&series)?;
     let (sha256, size) = digest_file(source)?;
@@ -112,10 +114,19 @@ pub fn register_imerg_day(workspace: &Path, source: &Path) -> Result<String, Str
             )
         })?;
     }
-    registered_imerg(workspace, &id)?;
+    let grid = read_grid_series(&registered_imerg_path_unlocked(workspace, &id)?)
+        .map_err(|e| e.to_string())?;
+    validate_day(&grid)?;
     Ok(id)
 }
 pub fn registered_imerg_path(workspace: &Path, id: &str) -> Result<PathBuf, String> {
+    let _objects = super::input_sets::input_read_lock(workspace)?;
+    registered_imerg_path_unlocked(workspace, id)
+}
+pub(super) fn registered_imerg_path_unlocked(
+    workspace: &Path,
+    id: &str,
+) -> Result<PathBuf, String> {
     if !valid(id) {
         return Err("invalid IMERG object ID".into());
     }
@@ -130,12 +141,14 @@ pub fn registered_imerg_path(workspace: &Path, id: &str) -> Result<PathBuf, Stri
     Ok(root.join("grid.nc"))
 }
 pub fn registered_imerg(workspace: &Path, id: &str) -> Result<GridSeries, String> {
-    let grid =
-        read_grid_series(&registered_imerg_path(workspace, id)?).map_err(|e| e.to_string())?;
+    let _objects = super::input_sets::input_read_lock(workspace)?;
+    let grid = read_grid_series(&registered_imerg_path_unlocked(workspace, id)?)
+        .map_err(|e| e.to_string())?;
     validate_day(&grid)?;
     Ok(grid)
 }
 pub fn registered_imerg_choices(workspace: &Path) -> Result<Vec<String>, String> {
+    let _objects = super::input_sets::input_read_lock(workspace)?;
     let root = workspace.join("assets/objects");
     if !root.exists() {
         return Ok(Vec::new());
@@ -145,7 +158,7 @@ pub fn registered_imerg_choices(workspace: &Path) -> Result<Vec<String>, String>
         let entry = entry.map_err(|e| e.to_string())?;
         let id = entry.file_name().to_string_lossy().to_string();
         if valid(&id) && entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-            registered_imerg_path(workspace, &id)?;
+            registered_imerg_path_unlocked(workspace, &id)?;
             choices.push(id);
         }
     }

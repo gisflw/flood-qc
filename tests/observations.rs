@@ -568,40 +568,29 @@ fn fresh_schema_supports_flow_edits_and_references() {
     }
 }
 
-fn corrupt_level(path: &std::path::Path, id: &str, value: f64, refresh_checksum: bool) {
-    use sha2::{Digest, Sha256};
+fn corrupt_level(path: &std::path::Path, id: &str, value: f64, _refresh_checksum: bool) {
     pollster::block_on(async {
         let db = turso::Builder::new_local(path.to_str().unwrap())
             .build()
             .await
             .unwrap();
         let conn = db.connect().unwrap();
-        let level = if value.fract() == 0.0 {
-            serde_json::json!(value as i64)
-        } else {
-            serde_json::json!(value)
-        };
-        let payload = serde_json::json!({
-            "series_id": id,
-            "observed_at": "2026-01-01T01:00:00",
-            "value": {"LevelCm": level},
-        })
-        .to_string();
-        if refresh_checksum {
-            let checksum = format!("{:x}", Sha256::digest(payload.as_bytes()));
+        let result = conn
+            .execute(
+                "UPDATE observation_sample SET level_cm=?1 WHERE series_id=?2",
+                (value, id),
+            )
+            .await;
+        if value.fract() != 0.0 || value < i32::MIN as f64 || value > i32::MAX as f64 {
+            assert!(result.is_err());
             conn.execute(
-                "UPDATE observation_sample SET payload=?1,payload_sha256=?2 WHERE series_id=?3",
-                (payload, checksum, id),
+                "UPDATE observation_sample SET level_cm=123 WHERE series_id=?1",
+                [id],
             )
             .await
             .unwrap();
         } else {
-            conn.execute(
-                "UPDATE observation_sample SET payload=?1 WHERE series_id=?2",
-                (payload, id),
-            )
-            .await
-            .unwrap();
+            result.unwrap();
         }
     });
 }
@@ -611,8 +600,9 @@ fn damage_metadata(path: &std::path::Path) {
             .build()
             .await
             .unwrap();
-        let conn = db.connect().unwrap();
-        conn.execute("UPDATE observation_metadata SET payload='{}'", ())
+        db.connect()
+            .unwrap()
+            .execute("UPDATE station SET name='damaged'", ())
             .await
             .unwrap();
     });
@@ -669,111 +659,6 @@ fn selected_snapshot_reopens_without_original_or_wal() {
             .samples,
         vec![sample]
     );
-}
-
-#[test]
-#[ignore = "regional legacy import requires runs/legacy-registry-export"]
-fn regional_legacy_interchange_imports_all_samples() {
-    let dir = tempfile::Builder::new()
-        .prefix("sqlite-import-")
-        .tempdir_in("runs")
-        .unwrap();
-    let path = dir.path().join("observations.sqlite");
-    let store = ObservationStore::import_interchange(
-        &path,
-        std::path::Path::new("runs/legacy-registry-export"),
-    )
-    .unwrap();
-    assert_eq!(store.station_locations().unwrap().len(), 440);
-    assert_eq!(store.series_choices().unwrap().len(), 414);
-    assert_eq!(store.replacement_choices().unwrap().len(), 6);
-    drop(store);
-    pollster::block_on(async {
-        let db = turso::Builder::new_local(path.to_str().unwrap())
-            .read_only(true)
-            .build()
-            .await
-            .unwrap();
-        let conn = db.connect().unwrap();
-        let mut rows = conn
-            .query("SELECT COUNT(*) FROM observation_sample", ())
-            .await
-            .unwrap();
-        assert_eq!(
-            rows.next().await.unwrap().unwrap().get_value(0).unwrap(),
-            turso::Value::Integer(2_001_960)
-        );
-    });
-}
-
-#[test]
-fn interchange_import_preserves_historical_dst_label_and_rejects_bad_digest() {
-    use sha2::{Digest, Sha256};
-    let dir = tempfile::tempdir().unwrap();
-    let input = dir.path().join("input");
-    std::fs::create_dir(&input).unwrap();
-    let mut tables = serde_json::Map::new();
-    let station = serde_json::json!({"station_id":"s","provider_code":"ana","station_code":"1","name":"station","latitude":null,"longitude":null});
-    let series = serde_json::json!({"series_id":"r","station_id":"s","variable":"rain","state":"raw","unit":"mm","interval_seconds":3600,"created_at":"2016-01-01T00:00:00"});
-    let sample = serde_json::json!({"series_id":"r","observed_at":"2016-02-20T23:00:00","rain":0.0,"flow":null,"level":null});
-    for (name, rows) in [
-        ("stations", vec![station]),
-        ("series", vec![series]),
-        ("samples", vec![sample]),
-        ("replacements", vec![]),
-        ("offsets", vec![]),
-        ("references", vec![]),
-        ("variables", vec![]),
-        ("flags", vec![]),
-        ("coverage", vec![]),
-    ] {
-        let bytes = rows
-            .iter()
-            .map(|row| format!("{}\n", row))
-            .collect::<String>();
-        let filename = format!("{name}.jsonl");
-        std::fs::write(input.join(&filename), &bytes).unwrap();
-        tables.insert(name.into(),serde_json::json!({"file":filename,"count":rows.len(),"sha256":format!("{:x}",Sha256::digest(bytes.as_bytes()))}));
-    }
-    std::fs::write(
-        input.join("manifest.json"),
-        serde_json::to_vec(&serde_json::json!({"time_zone":"America/Sao_Paulo","tables":tables}))
-            .unwrap(),
-    )
-    .unwrap();
-    let path = dir.path().join("observations.sqlite");
-    let store = ObservationStore::import_interchange(&path, &input).unwrap();
-    assert_eq!(store.series_choices().unwrap().len(), 1);
-    pollster::block_on(async {
-        let db = turso::Builder::new_local(path.to_str().unwrap())
-            .read_only(true)
-            .build()
-            .await
-            .unwrap();
-        let conn = db.connect().unwrap();
-        let mut rows = conn
-            .query("SELECT observed_at,payload FROM observation_sample", ())
-            .await
-            .unwrap();
-        let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(
-            row.get_value(0).unwrap(),
-            turso::Value::Text("2016-02-20T23:00:00".into())
-        );
-        let turso::Value::Text(payload) = row.get_value(1).unwrap() else {
-            panic!("sample payload is not text")
-        };
-        let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        assert_eq!(value["value"]["RainMm"], 0.0);
-    });
-    assert!(path.exists());
-    assert!(!dir.path().join("observations.sqlite-wal").exists());
-    std::fs::write(input.join("samples.jsonl"), b"damaged\n").unwrap();
-    let bad = dir.path().join("bad.sqlite");
-    assert!(ObservationStore::import_interchange(&bad, &input).is_err());
-    assert!(!bad.exists());
-    assert!(ObservationStore::import_interchange(&path, &input).is_err());
-    assert_eq!(store.series_choices().unwrap().len(), 1);
 }
 
 #[test]
@@ -849,5 +734,78 @@ fn sqlite_preserves_float_bits_through_revision_and_portable_snapshot() {
             })
             .collect();
         assert_eq!(actual, values.map(f64::to_bits));
+    }
+}
+
+fn alter_registry(path: &std::path::Path, sql: &str) {
+    pollster::block_on(async {
+        let db = turso::Builder::new_local(path.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        db.connect().unwrap().execute_batch(sql).await.unwrap();
+    });
+}
+
+#[test]
+fn missing_or_reassigned_sample_deltas_are_rejected_before_mutation() {
+    for change in [
+        "DELETE FROM observation_sample WHERE revision=2",
+        "UPDATE observation_sample SET revision=3 WHERE revision=2",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.sqlite");
+        let mut store = ObservationStore::create(&path, "UTC").unwrap();
+        let at = time("2026-01-01T01:00:00");
+        store
+            .write_batch(&ObservationBatch {
+                stations: vec![station()],
+                series: vec![series("r", "rain", "mm", Some(3600))],
+                samples: vec![ObservationSample {
+                    series_id: "r".into(),
+                    observed_at: at,
+                    value: Some(ObservationValue::RainMm(0.0)),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let mut renamed = station();
+        renamed.name = "Updated".into();
+        store.update_station_inventory(&[renamed]).unwrap();
+        assert_eq!(store.revision().unwrap(), 3);
+        alter_registry(&path, change);
+        assert!(store.write_batch(&ObservationBatch::default()).is_err());
+        assert_eq!(store.revision().unwrap(), 3);
+        assert!(ObservationStore::open_read_only(&path).is_err());
+        assert!(ObservationStore::open_revision(&path, 2).is_err());
+    }
+}
+
+#[test]
+fn missing_metadata_only_revision_cannot_silently_rewind_the_registry() {
+    for interior in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.sqlite");
+        let mut store = ObservationStore::create(&path, "UTC").unwrap();
+        store
+            .write_batch(&ObservationBatch {
+                stations: vec![station()],
+                ..Default::default()
+            })
+            .unwrap();
+        let mut renamed = station();
+        renamed.name = "Updated".into();
+        store.update_station_inventory(&[renamed]).unwrap();
+        if interior {
+            let mut renamed = station();
+            renamed.name = "Newest".into();
+            store.update_station_inventory(&[renamed]).unwrap();
+        }
+        alter_registry(
+            &path,
+            "PRAGMA foreign_keys=OFF; DELETE FROM observation_revision WHERE id=3;",
+        );
+        assert!(ObservationStore::open_read_only(&path).is_err());
+        assert!(store.write_batch(&ObservationBatch::default()).is_err());
     }
 }

@@ -27,7 +27,7 @@ fn fixture() -> TempDir {
     let w = temp.path();
     put(
         &w.join("config.toml"),
-        b"[spatial]\ngpkg_path = 'geometry.gpkg'\n",
+        b"[spatial]\nmini_layers = 'geometry.gpkg'\n",
     );
     put(&w.join("geometry.gpkg"), b"geometry");
     put(&w.join("model/engine"), b"#!/bin/sh\ntouch MARKER\n");
@@ -74,11 +74,11 @@ fn example_and_configuration_contract() {
     let w = t.path();
     assert!(inspect(request(w)).ok);
     for invalid in [
-        "[spatial]\ngpkg_path = 3",
+        "[spatial]\nmini_layers = 3",
         "[spatial]\nunknown = 1",
-        "[spatial]\ngpkg_path = 'x'\ngpkg_path = 'y'",
+        "[spatial]\nmini_layers = 'x'\nmini_layers = 'y'",
         "spatial: x",
-        "[spatial]\ngpkg_path = '   '",
+        "[spatial]\nmini_layers = '   '",
     ] {
         put(&w.join("config.toml"), invalid.as_bytes());
         let mut r = request(w);
@@ -93,7 +93,7 @@ fn example_and_configuration_contract() {
     }
     put(
         &w.join("config.toml"),
-        b"[spatial]\ngpkg_path = ''\n[engine]\nexecutable = ''\ninput_dir = ''\n",
+        b"[spatial]\nmini_layers = ''\n[model]\nexecutable = ''\ninput_dir = ''\n",
     );
     let mut r = request(w);
     r.gpkg_path = Some("geometry.gpkg".into());
@@ -209,7 +209,7 @@ fn cli_paths_output_and_preservation() {
     let external_config = other.path().join("config.toml");
     put(
         &external_config,
-        b"[spatial]\ngpkg_path = 'geometry.gpkg'\n",
+        b"[spatial]\nmini_layers = 'geometry.gpkg'\n",
     );
     for name in [
         "assets/registry.sqlite",
@@ -283,7 +283,7 @@ fn config_precedence_and_invalid_values() {
     let t = fixture();
     let w = t.path();
     let cfg = w.join("config.toml");
-    put(&cfg, b"[spatial]\ngpkg_path='geometry.gpkg'\n[engine]\nexecutable='no-engine'\ninput_dir='no-input'\n");
+    put(&cfg, b"[spatial]\nmini_layers='geometry.gpkg'\n[model]\nexecutable='no-engine'\ninput_dir='no-input'\n");
     let report = inspect(request(w));
     assert_eq!(
         code(&report, "engine.executable"),
@@ -297,7 +297,7 @@ fn config_precedence_and_invalid_values() {
     req.engine_executable = Some("model/engine".into());
     req.engine_input_dir = Some("model/Input".into());
     assert!(inspect(req).ok);
-    for source in ["", "[spatial]\n", "[engine]\n"] {
+    for source in ["", "[spatial]\n", "[model]\n"] {
         put(&cfg, source.as_bytes());
         assert_eq!(
             code(&inspect(request(w)), "config"),
@@ -309,9 +309,9 @@ fn config_precedence_and_invalid_values() {
     }
     for source in [
         "unknown = 1",
-        "[engine]\nunknown = 1",
-        "[engine]\nexecutable = 42",
-        "[engine]\ninput_dir = 42",
+        "[model]\nunknown = 1",
+        "[model]\nexecutable = 42",
+        "[model]\ninput_dir = 42",
     ] {
         put(&cfg, source.as_bytes());
         let mut req = request(w);

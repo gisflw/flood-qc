@@ -86,15 +86,14 @@ pub fn execute_input_set(
     let workspace = workspace.canonicalize().map_err(|e| fail(workspace, e))?;
     let lock = super::operation::lock_workspace(&workspace)?;
     let frozen = read_input_set(inputs).map_err(|e| fail(inputs, e))?;
-    let reference = frozen.recipe["document"]["reference_time"]
+    let reference = frozen
+        .recipe
+        .document
+        .reference_time
         .as_str()
-        .ok_or_else(|| fail(inputs, "missing operational reference"))?
         .parse::<chrono::NaiveDateTime>()
         .map_err(|e| fail(inputs, e))?;
-    let zone = frozen.recipe["document"]["time_zone"]
-        .as_str()
-        .ok_or_else(|| fail(inputs, "missing operational timezone"))?
-        .to_owned();
+    let zone = frozen.recipe.document.time_zone.as_str().to_owned();
     super::operation::run_preparation_locked(
         control,
         &workspace,
@@ -144,17 +143,8 @@ pub(super) fn materialize_current_input_set(
             "installed executable does not match the input set",
         ));
     }
-    let recipe: super::operation::ExecutionRecipe =
-        serde_json::from_value(frozen.recipe).map_err(|e| fail(&inputs, e))?;
-    let mut value = recipe.document.clone();
-    let object = value
-        .as_object_mut()
-        .ok_or_else(|| fail(&inputs, "invalid input recipe"))?;
-    for key in ["selected_series", "selected_stations", "replacement_values"] {
-        object.remove(key);
-    }
-    let mut document: super::PreparationDocument =
-        serde_json::from_value(value).map_err(|e| fail(&inputs, e))?;
+    let recipe = frozen.recipe;
+    let mut document = recipe.document.clone();
     if inputs.join("sources/observations.sqlite").is_file() {
         document.observed.path = inputs.join("sources/observations.sqlite");
     } else if document.observed.path.ends_with("assets/registry.sqlite") {

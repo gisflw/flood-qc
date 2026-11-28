@@ -40,7 +40,7 @@ impl ForecastAsset {
         PathBuf::from(format!("sources/original/{}.{extension}", self.asset_id))
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CanonicalForecastMetadata {
     pub provider: String,
@@ -91,16 +91,21 @@ fn canonical_source_id(hash: &str, settings: &str) -> String {
     identity.update(settings.as_bytes());
     format!("{:x}", identity.finalize())
 }
-fn forecast_asset_id(identity: &serde_json::Value, source_id: &str) -> Result<String, StoreError> {
+fn forecast_asset_id(identity: &ForecastIdentity, source_id: &str) -> Result<String, StoreError> {
     let mut digest = Sha256::new();
     digest.update(b"forecast-asset:");
-    digest.update(serde_json::to_vec(identity).map_err(|e| invalid(e.to_string()))?);
+    digest.update(
+        serde_json::to_vec(&serde_json::to_value(identity).map_err(|e| invalid(e.to_string()))?)
+            .map_err(|e| invalid(e.to_string()))?,
+    );
     digest.update(source_id.as_bytes());
     let label = |key: &str| -> Result<String, StoreError> {
-        let text = identity
-            .get(key)
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| invalid("missing forecast identity field"))?;
+        let text = match key {
+            "provider" => &identity.provider,
+            "model" => &identity.model,
+            "product" => &identity.product,
+            _ => return Err(invalid("unknown identity label")),
+        };
         let label: String = text
             .chars()
             .map(|c| {
@@ -117,10 +122,7 @@ fn forecast_asset_id(identity: &serde_json::Value, source_id: &str) -> Result<St
         }
         Ok(label)
     };
-    let cycle = identity
-        .get("cycle_utc")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| invalid("missing forecast cycle"))?;
+    let cycle = &identity.cycle_utc;
     let cycle = DateTime::parse_from_rfc3339(cycle)
         .map_err(|e| invalid(e.to_string()))?
         .with_timezone(&Utc)
@@ -147,9 +149,19 @@ fn logical_identity(
     product: &str,
     cycle: &str,
     native: &GridSeries,
-) -> serde_json::Value {
-    let grid = &native.grid;
-    serde_json::json!({"provider": provider, "model": model, "product": product, "cycle_utc": cycle, "grid": {"resolution_degrees": grid.resolution_degrees, "latitudes": grid.latitudes, "longitudes": grid.longitudes}, "operation_timezone": native.timeline.time_zone})
+) -> ForecastIdentity {
+    ForecastIdentity {
+        provider: provider.into(),
+        model: model.into(),
+        product: product.into(),
+        cycle_utc: cycle.into(),
+        grid: ForecastGridIdentity {
+            resolution_degrees: native.grid.resolution_degrees,
+            latitudes: native.grid.latitudes.clone(),
+            longitudes: native.grid.longitudes.clone(),
+        },
+        operation_timezone: native.timeline.time_zone.clone(),
+    }
 }
 fn same_physical_grid(left: &super::RegularGridSpec, right: &super::RegularGridSpec) -> bool {
     left.resolution_degrees == right.resolution_degrees
@@ -328,31 +340,45 @@ pub fn check_correction(c: &ForecastCorrection) -> Result<(), StoreError> {
     }
     Ok(())
 }
-// Keep the original JSON representation for identities supplied by adapters.
-// TOML table ordering is not stable and would otherwise change their digest.
-mod json_string {
-    use serde::{Deserialize, Deserializer, Serializer};
-    pub fn serialize<S: Serializer>(
-        value: &serde_json::Value,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let text = serde_json::to_string(value).map_err(serde::ser::Error::custom)?;
-        serializer.serialize_str(&text)
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<serde_json::Value, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        serde_json::from_str(&text).map_err(serde::de::Error::custom)
-    }
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForecastIdentity {
+    provider: String,
+    model: String,
+    product: String,
+    cycle_utc: String,
+    grid: ForecastGridIdentity,
+    operation_timezone: String,
+}
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForecastGridIdentity {
+    resolution_degrees: f64,
+    latitudes: Vec<f64>,
+    longitudes: Vec<f64>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum ForecastNormalization {
+    Canonical(CanonicalForecastMetadata),
+    Grib(GribNormalization),
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GribNormalization {
+    provider: super::ForecastProvider,
+    model: String,
+    product: String,
+    cycle_utc: DateTime<Utc>,
+    operation_timezone: chrono_tz::Tz,
+    crop_bbox: [f64; 4],
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AssetRecord {
     asset_id: String,
     source_id: String,
-    #[serde(with = "json_string")]
-    logical_identity: serde_json::Value,
+    logical_identity: ForecastIdentity,
     registered_at: String,
     provider: String,
     model: String,
@@ -365,8 +391,7 @@ struct AssetRecord {
     source_format: String,
     source_sha256: String,
     source_byte_length: u64,
-    #[serde(with = "json_string")]
-    normalization: serde_json::Value,
+    normalization: ForecastNormalization,
     operation_timezone: String,
     valid_from: String,
     valid_to: String,
@@ -414,6 +439,12 @@ impl ForecastCatalog {
         Ok(record)
     }
     fn records(&self) -> Result<Vec<AssetRecord>, StoreError> {
+        let _objects =
+            super::input_sets::input_read_lock(&self.workspace).map_err(StoreError::Integrity)?;
+        let _guard = self.access_lock(false)?;
+        self.records_unlocked()
+    }
+    fn records_unlocked(&self) -> Result<Vec<AssetRecord>, StoreError> {
         let mut records = Vec::new();
         for entry in fs::read_dir(self.workspace.join(&self.root))? {
             let entry = entry?;
@@ -441,7 +472,13 @@ impl ForecastCatalog {
         }
     }
     pub fn asset_choices(&self) -> Result<Vec<ForecastAssetChoice>, StoreError> {
-        let mut result: Vec<_> = self.records()?.iter().map(Self::choice).collect();
+        let _objects =
+            super::input_sets::input_read_lock(&self.workspace).map_err(StoreError::Integrity)?;
+        let _guard = self.access_lock(false)?;
+        self.asset_choices_unlocked()
+    }
+    pub(super) fn asset_choices_unlocked(&self) -> Result<Vec<ForecastAssetChoice>, StoreError> {
+        let mut result: Vec<_> = self.records_unlocked()?.iter().map(Self::choice).collect();
         result.sort_by(|a, b| {
             b.cycle_utc
                 .cmp(&a.cycle_utc)
@@ -543,6 +580,9 @@ impl ForecastCatalog {
     }
     pub(crate) fn check_native_available(&self, id: &str) -> Result<(), StoreError> {
         let _guard = self.access_lock(false)?;
+        self.check_native_available_unlocked(id)
+    }
+    pub(super) fn check_native_available_unlocked(&self, id: &str) -> Result<(), StoreError> {
         let record = self.record(id)?;
         let path = resolve(&self.workspace, &record.native_artifact)?;
         if digest(&path)? != (record.native_sha256, record.native_byte_length) {
@@ -561,6 +601,8 @@ impl ForecastCatalog {
         if !self.writable {
             return Err(invalid("forecast catalog is read-only"));
         }
+        let _objects =
+            super::input_sets::input_read_lock(&self.workspace).map_err(StoreError::Integrity)?;
         let _guard = self.access_lock(true)?;
         let root = resolve(&self.workspace, &self.root)?;
         let dir = root.join(&record.asset_id);
@@ -685,7 +727,7 @@ impl ForecastCatalog {
             source_format: "netcdf".into(),
             source_sha256: sha,
             source_byte_length: len,
-            normalization: settings,
+            normalization: serde_json::from_value(settings).map_err(|e| invalid(e.to_string()))?,
             operation_timezone: series.timeline.time_zone.clone(),
             valid_from: start,
             valid_to: end,
@@ -749,7 +791,8 @@ impl ForecastCatalog {
             source_format: "grib2".into(),
             source_sha256: source.sha256.clone(),
             source_byte_length: source.byte_length,
-            normalization: source.normalization_json.clone(),
+            normalization: serde_json::from_value(source.normalization_json.clone())
+                .map_err(|e| invalid(e.to_string()))?,
             operation_timezone: native.timeline.time_zone.clone(),
             valid_from: start,
             valid_to: end,
@@ -764,6 +807,8 @@ impl ForecastCatalog {
         Ok((record.native_sha256, record.native_byte_length))
     }
     pub fn load_native(&self, asset_id: &str) -> Result<(ForecastAsset, GridSeries), StoreError> {
+        let _objects =
+            super::input_sets::input_read_lock(&self.workspace).map_err(StoreError::Integrity)?;
         let _guard = self.access_lock(false)?;
         self.load_native_unlocked(asset_id)
     }
@@ -803,9 +848,10 @@ impl ForecastCatalog {
             return Err(StoreError::Integrity("forecast metadata mismatch".into()));
         }
         if r.source_format == "netcdf" {
-            let metadata: CanonicalForecastMetadata =
-                serde_json::from_value(r.normalization.clone())
-                    .map_err(|e| StoreError::Integrity(e.to_string()))?;
+            let metadata: CanonicalForecastMetadata = serde_json::from_value(
+                serde_json::to_value(&r.normalization).map_err(|e| invalid(e.to_string()))?,
+            )
+            .map_err(|e| StoreError::Integrity(e.to_string()))?;
             let encoded = serde_json::to_string(&metadata).map_err(|e| invalid(e.to_string()))?;
             if canonical_source_id(&r.source_sha256, &encoded) != r.source_id
                 || metadata.provider != r.provider
@@ -834,7 +880,8 @@ impl ForecastCatalog {
                     .to_utc(),
                 sha256: r.source_sha256.clone(),
                 byte_length: r.source_byte_length,
-                normalization_json: r.normalization.clone(),
+                normalization_json: serde_json::to_value(&r.normalization)
+                    .map_err(|e| invalid(e.to_string()))?,
             };
             check_source(&source, &series)?;
         } else {

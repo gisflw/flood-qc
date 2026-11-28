@@ -1,10 +1,10 @@
-use crate::analysis::{
-    ObservedPreparation, PrecipitationQcPolicy, prepare_observed_forcing, select_observation_series,
-};
+use crate::analysis::{ObservedPreparation, prepare_observed_forcing, select_observation_series};
 use crate::store::{
     BasinGeometry, IdwSettings, IntervalAxis, ObservationError, ObservationInputs,
     ObservationSelection, ObservationStore, RegularGridSpec, StationOffset,
 };
+use crate::store::{PrecipitationQcPolicy, PreparationDocument};
+use serde::Serialize;
 use std::path::Path;
 
 pub struct ObservedRequest<'a> {
@@ -69,10 +69,9 @@ pub fn prepare_observations(
     })
 }
 
-use super::operation::{ExecutionRecipe, OperationError, PreparationReport, PreparationRequest};
-use super::request::{
-    PreparationDocument, ValidatedRequest, read_request, resolve_request, validate_document,
-};
+use super::operation::{OperationError, PreparationReport, PreparationRequest};
+use super::request::{ValidatedRequest, read_request, resolve_request, validate_document};
+use crate::store::ExecutionRecipe;
 use crate::store::ObservationReplacement;
 use crate::store::{
     BasinForcing, ForecastCatalog, ForecastSnapshotSelection, OperationManifest, ScenarioRecord,
@@ -133,10 +132,8 @@ pub struct TypedPreparationRequest {
     pub replacements: Option<Vec<ObservationReplacement>>,
 }
 
-fn resolved_from_document(
-    document: &PreparationDocument,
-) -> super::operational_run::ResolvedScenarios {
-    let mut result: super::operational_run::ResolvedScenarios = Vec::new();
+fn resolved_from_document(document: &PreparationDocument) -> crate::store::ResolvedScenarios {
+    let mut result: crate::store::ResolvedScenarios = Vec::new();
     for scenario in &document.scenarios {
         let forecast = scenario.asset_id.clone().or_else(|| {
             scenario.base.as_ref().and_then(|id| {
@@ -148,7 +145,7 @@ fn resolved_from_document(
                     .and_then(|item| item.forecast.clone())
             })
         });
-        result.push(super::operational_run::ResolvedScenario {
+        result.push(crate::store::ResolvedScenario {
             forecast,
             base: scenario.base.clone(),
             edits: scenario.edits.clone(),
@@ -165,7 +162,7 @@ pub fn prepare_typed(
 
 pub(super) fn prepare_workspace(
     request: TypedPreparationRequest,
-    scenarios: super::operational_run::ResolvedScenarios,
+    scenarios: crate::store::ResolvedScenarios,
     control: &super::OperationControl,
 ) -> Result<PreparationReport, OperationError> {
     prepare_typed_internal(request, Some(scenarios), control)
@@ -173,7 +170,7 @@ pub(super) fn prepare_workspace(
 
 pub(super) fn capture_workspace(
     mut request: TypedPreparationRequest,
-    scenarios: super::operational_run::ResolvedScenarios,
+    scenarios: crate::store::ResolvedScenarios,
     control: &super::OperationControl,
 ) -> Result<PreparationReport, OperationError> {
     if scenarios.len() != request.document.scenarios.len() {
@@ -241,7 +238,7 @@ pub(super) fn capture_workspace(
             id,
             created_at: chrono::Utc::now().to_rfc3339(),
             engine: captured.recipe.engine_identity.clone(),
-            recipe: serde_json::to_value(&captured.recipe).map_err(|e| source_error(&output, e))?,
+            recipe: captured.recipe.clone(),
             files,
         };
         crate::store::write_cache_json(&output.join("input-set.toml"), &manifest)
@@ -273,7 +270,7 @@ pub(super) fn capture_workspace(
 
 fn prepare_typed_internal(
     mut request: TypedPreparationRequest,
-    workspace_scenarios: Option<super::operational_run::ResolvedScenarios>,
+    workspace_scenarios: Option<crate::store::ResolvedScenarios>,
     control: &super::OperationControl,
 ) -> Result<PreparationReport, OperationError> {
     if workspace_scenarios
@@ -382,7 +379,7 @@ fn capture_sources(
     accepted: &ValidatedRequest,
     replacements: Option<Vec<ObservationReplacement>>,
     request_path: &Path,
-    workspace_scenarios: Option<super::operational_run::ResolvedScenarios>,
+    workspace_scenarios: Option<crate::store::ResolvedScenarios>,
     control: &super::OperationControl,
 ) -> Result<CapturedSources, OperationError> {
     let doc = &accepted.document;
@@ -671,24 +668,8 @@ fn capture_sources(
         ));
     }
     let imerg = capture_imerg(workspace, stage, accepted)?;
-    let mut document = serde_json::to_value(doc).map_err(|e| source_error(request_path, e))?;
-    document["observed"]["revision"] = observation_revision.into();
-    document["observed"]["path"] = doc.observed.path.to_string_lossy().to_string().into();
-    let object = document
-        .as_object_mut()
-        .ok_or_else(|| source_error(request_path, "invalid request object"))?;
-    object.insert(
-        "selected_series".into(),
-        serde_json::to_value(&inputs.series).map_err(|e| source_error(request_path, e))?,
-    );
-    object.insert(
-        "selected_stations".into(),
-        serde_json::to_value(&inputs.stations).map_err(|e| source_error(request_path, e))?,
-    );
-    object.insert(
-        "replacement_values".into(),
-        serde_json::to_value(&inputs.replacements).map_err(|e| source_error(request_path, e))?,
-    );
+    let mut document = doc.clone();
+    document.observed.revision = Some(observation_revision);
     let (engine_sha256, engine_size) =
         digest_file(&doc.engine.executable).map_err(|e| source_error(&doc.engine.executable, e))?;
     let engine_reference = crate::store::InputReference {
@@ -706,6 +687,9 @@ fn capture_sources(
         engine_identity: engine_reference,
         input_set_id: None,
         document,
+        selected_series: inputs.series.clone(),
+        selected_stations: inputs.stations.clone(),
+        replacement_values: inputs.replacements.clone(),
         workspace_scenarios,
         historical_count: accepted.historical.bounds.len(),
         forecast_count: accepted.forecast.bounds.len(),
@@ -775,11 +759,26 @@ fn materialize_sources(
         )
         .map_err(|e| source_error(&doc.observed.path, e))?
     };
+    #[derive(Serialize)]
+    struct EffectiveCheckpoint<'a> {
+        samples: &'a [crate::analysis::EffectiveObservation],
+    }
+    #[derive(Serialize)]
+    struct QcCheckpoint<'a> {
+        findings: &'a [crate::analysis::PrecipitationQcFinding],
+    }
     write_json(
         &stage.join("checkpoints/effective.toml"),
-        &observed.effective,
+        &EffectiveCheckpoint {
+            samples: &observed.effective,
+        },
     )?;
-    write_json(&stage.join("checkpoints/qc.toml"), &observed.qc)?;
+    write_json(
+        &stage.join("checkpoints/qc.toml"),
+        &QcCheckpoint {
+            findings: &observed.qc,
+        },
+    )?;
     write_grid_series(
         &stage.join("checkpoints/observed-grid.nc"),
         &observed.working,
@@ -898,7 +897,7 @@ fn materialize_sources(
     let manifest = OperationManifest {
         preparation_sha256: None,
         state: "prepared".into(),
-        recipe: serde_json::to_value(recipe).map_err(|e| source_error(stage, e))?,
+        recipe: recipe.clone(),
         inputs,
         scenarios,
         created_at: chrono::Utc::now()
@@ -994,11 +993,8 @@ pub(super) fn materialize_input_root(
             .map_err(|e| source_error(&doc.observed.path, e))?
     };
     let source_replacements = recipe.registered_replacements.clone();
-    inputs.replacements = serde_json::from_value(recipe.document["replacement_values"].clone())
-        .map_err(|e| source_error(root, e))?;
-    let selected: Vec<crate::store::ObservationSeries> =
-        serde_json::from_value(recipe.document["selected_series"].clone())
-            .map_err(|e| source_error(root, e))?;
+    inputs.replacements = recipe.replacement_values.clone();
+    let selected = recipe.selected_series.clone();
     inputs.series.retain(|series| {
         selected
             .iter()
@@ -1056,7 +1052,7 @@ fn prepare_accepted(
     accepted: ValidatedRequest,
     replacements: Option<Vec<ObservationReplacement>>,
     request_path: PathBuf,
-    workspace_scenarios: Option<super::operational_run::ResolvedScenarios>,
+    workspace_scenarios: Option<crate::store::ResolvedScenarios>,
     control: &super::OperationControl,
 ) -> Result<PreparationReport, OperationError> {
     control.set_progress(super::OperationStage::Preparation, None, None);

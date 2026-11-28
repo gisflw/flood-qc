@@ -68,3 +68,9 @@ of the source rasters. Both NetCDF files are included in a shared bundle when
 present at export.
 When the workspace replaces the active run, it retires its old masks and flood
 sources. The attempt manifest retains the input paths and digests for reprocessing.
+
+Readers validate required variables, dimensions, types, coordinate and time units,
+mask ranges, CRS and provenance relationships directly. No application
+schema-version field is emitted or required. Pixel validation remains lazy and
+bounded to requested windows; timeline and coordinate buffers must have exact
+lengths. Mask provenance binds to the authoritative run record.
