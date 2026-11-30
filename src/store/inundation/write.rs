@@ -214,7 +214,9 @@ fn build_file(
         mask.set_chunking(&level.chunk(width, height))?;
         mask.set_compression(1, false)?;
         mask.put_attribute("grid_mapping", "crs")?;
-        mask.put_attribute("coordinates", "forecast_reference_time")?;
+        if meta.historical_count < meta.timeline.bounds.len() {
+            mask.put_attribute("coordinates", "forecast_reference_time")?;
+        }
         mask.put_attribute("valid_range", vec![0_u8, level.maximum()])?;
         if level == InundationLevel::Full {
             mask.put_attribute("long_name", "inundation extent")?;
@@ -275,10 +277,12 @@ fn write_time(
     time.put_values(&values, ..)?;
     let mut time_bounds = file.add_variable::<i64>("time_bounds", &["time", "bounds"])?;
     time_bounds.put_values(&bounds, ..)?;
-    let mut reference = file.add_variable::<i64>("forecast_reference_time", &[])?;
-    reference.put_attribute("standard_name", "forecast_reference_time")?;
-    reference.put_attribute("units", TIME_UNITS)?;
-    reference.put_attribute("calendar", CALENDAR)?;
-    reference.put_value(values[meta.historical_count - 1], ())?;
+    if meta.historical_count < meta.timeline.bounds.len() {
+        let mut reference = file.add_variable::<i64>("forecast_reference_time", &[])?;
+        reference.put_attribute("standard_name", "forecast_reference_time")?;
+        reference.put_attribute("units", TIME_UNITS)?;
+        reference.put_attribute("calendar", CALENDAR)?;
+        reference.put_value(values[meta.historical_count - 1], ())?;
+    }
     Ok(())
 }

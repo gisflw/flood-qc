@@ -11,8 +11,8 @@ cycle_utc = "2026-07-20T00:00:00Z"
 operation_timezone = "America/Sao_Paulo"
 source = "missing.grib2"
 crop_bbox = [-60.0,-35.0,-50.0,-25.0]
-catalog = "assets/objects/forecasts"
-artifact_root = "assets/objects/forecasts"
+catalog = "assets/registry.sqlite"
+artifact_root = "assets/objects/forecast"
 "#
     .into()
 }
@@ -111,9 +111,11 @@ fn library_and_cli_normalize_the_same_canonical_values() {
     ))
     .unwrap();
     assert_eq!(a, b);
-    assert_eq!(
-        std::fs::read(&report.retained_source).unwrap(),
-        std::fs::read(&fixture).unwrap()
+    assert!(
+        report
+            .native_artifact
+            .extension()
+            .is_some_and(|e| e == "nc")
     );
     let source_path = dir.path().join("library/sources/noaa.grib2");
     std::fs::write(&source_path, b"changed external source").unwrap();
@@ -121,9 +123,11 @@ fn library_and_cli_normalize_the_same_canonical_values() {
         mgb_ops::store::read_grid_series(&report.native_artifact).unwrap(),
         a
     );
-    assert_eq!(
-        std::fs::read(&report.retained_source).unwrap(),
-        std::fs::read(&fixture).unwrap()
+    assert!(
+        report
+            .native_artifact
+            .extension()
+            .is_some_and(|e| e == "nc")
     );
-    assert!(dir.path().join("library/assets/objects/forecasts").is_dir());
+    assert!(dir.path().join("library/assets/objects/forecast").is_dir());
 }

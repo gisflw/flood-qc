@@ -8,10 +8,7 @@ use std::{
     path::Path,
 };
 
-const QOBS_FILE: &str = "QOBS_hora.PRN";
-const RESERVOIR_FILE: &str = "QSUBST_hora.PRN";
-
-fn columns(par: &[u8], file: &str) -> Result<Vec<i64>, ModelError> {
+fn columns(par: &[u8], file: &str, observed: bool) -> Result<Vec<i64>, ModelError> {
     let invalid = || ModelError::InvalidForcing(format!("invalid {file} columns in PARHIG.hig"));
     let mut rows = par.split(|byte| *byte == b'\n').filter_map(|line| {
         let data = line.split(|byte| *byte == b'!').next()?.trim_ascii();
@@ -40,7 +37,7 @@ fn columns(par: &[u8], file: &str) -> Result<Vec<i64>, ModelError> {
             .ok_or_else(invalid)
     };
     let mut slots = Vec::with_capacity(count);
-    if file == QOBS_FILE {
+    if observed {
         let row = rows.next().ok_or_else(invalid)?;
         for field in row
             .split(|byte| byte.is_ascii_whitespace())
@@ -125,6 +122,7 @@ fn replace_file(
 }
 
 pub(crate) fn write_additional_forcing(
+    files: &super::EngineDefinition,
     input: &Path,
     forcing: &PreparedAdditionalForcing,
 ) -> Result<(), ModelError> {
@@ -143,22 +141,22 @@ pub(crate) fn write_additional_forcing(
     }
     let tables = [
         (
-            QOBS_FILE,
+            files.observed_flow.as_str(),
             &forcing.qobs,
             forcing.missing_qobs || !forcing.qobs.is_empty(),
         ),
         (
-            RESERVOIR_FILE,
+            files.reservoir_flow.as_str(),
             &forcing.reservoirs,
             forcing.disable_reservoirs || !forcing.reservoirs.is_empty(),
         ),
     ];
     if tables.iter().any(|table| table.2) {
-        let path = input.join("PARHIG.hig");
+        let path = input.join(&files.controls);
         let par = fs::read(&path).map_err(|e| io_at(&path, e))?;
         let mut layouts = Vec::new();
         for (name, flows, _) in tables.into_iter().filter(|table| table.2) {
-            let slots = columns(&par, name)?;
+            let slots = columns(&par, name, name == files.observed_flow)?;
             if let Some(mini) = flows.keys().find(|mini| !slots.contains(mini)) {
                 return Err(ModelError::InvalidForcing(format!(
                     "{name} has no column for mini-basin {mini}"
@@ -173,7 +171,7 @@ pub(crate) fn write_additional_forcing(
         }
     }
     if let Some(wind) = &forcing.wind {
-        replace_file(&input.join("vento.txt"), |file| {
+        replace_file(&input.join(&files.wind), |file| {
             for value in wind {
                 match value {
                     Some(value) => {
@@ -216,8 +214,11 @@ mod tests {
             disable_reservoirs: true,
             missing_qobs: true,
         };
-        write_additional_forcing(input, &forcing).unwrap();
-        for (name, columns) in [(QOBS_FILE, 2), (RESERVOIR_FILE, 13)] {
+        write_additional_forcing(crate::model::regional(), input, &forcing).unwrap();
+        for (name, columns) in [
+            (crate::model::regional().observed_flow.as_str(), 2),
+            (crate::model::regional().reservoir_flow.as_str(), 13),
+        ] {
             let table = fs::read_to_string(input.join(name)).unwrap();
             let rows: Vec<_> = table.lines().collect();
             assert_eq!(rows.len(), 4);
@@ -233,7 +234,7 @@ mod tests {
         );
         let mut conflicting = forcing;
         conflicting.qobs.insert(43, vec![Some(0.0); 3]);
-        assert!(write_additional_forcing(input, &conflicting).is_err());
+        assert!(write_additional_forcing(crate::model::regional(), input, &conflicting).is_err());
     }
 
     #[test]
@@ -245,7 +246,11 @@ mod tests {
             b"2 QOBS_hora.PRN\r\n! Cells\r\n43 12\r\n",
         )
         .unwrap();
-        fs::write(path.join(RESERVOIR_FILE), b"baseline").unwrap();
+        fs::write(
+            path.join(&crate::model::regional().reservoir_flow),
+            b"baseline",
+        )
+        .unwrap();
         let first: chrono::NaiveDateTime = "2026-07-31T23:00:00".parse().unwrap();
         let mut prepared = PreparedAdditionalForcing {
             timeline: IntervalAxis {
@@ -269,8 +274,8 @@ mod tests {
             disable_reservoirs: false,
             missing_qobs: false,
         };
-        write_additional_forcing(path, &prepared).unwrap();
-        let qobs = fs::read_to_string(path.join(QOBS_FILE)).unwrap();
+        write_additional_forcing(crate::model::regional(), path, &prepared).unwrap();
+        let qobs = fs::read_to_string(path.join(&crate::model::regional().observed_flow)).unwrap();
         let mut rows = qobs
             .lines()
             .map(|row| row.split_whitespace().collect::<Vec<_>>());
@@ -284,8 +289,11 @@ mod tests {
             fs::read_to_string(path.join("vento.txt")).unwrap(),
             "0 90\n-1 -1\n"
         );
-        assert_eq!(fs::read(path.join(RESERVOIR_FILE)).unwrap(), b"baseline");
+        assert_eq!(
+            fs::read(path.join(&crate::model::regional().reservoir_flow)).unwrap(),
+            b"baseline"
+        );
         prepared.qobs.insert(100, vec![None, None]);
-        assert!(write_additional_forcing(path, &prepared).is_err());
+        assert!(write_additional_forcing(crate::model::regional(), path, &prepared).is_err());
     }
 }

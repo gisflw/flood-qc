@@ -1,4 +1,4 @@
-# MGB Ops Rust successor
+# MGB Ops
 
 MGB Ops inspects regional workspaces, prepares forcing from saved observations
 and forecasts, and runs the external MGB numerical engine in isolation. The CLI
@@ -42,7 +42,7 @@ provider access, or MGB. The architecture gate also runs under `cargo test`.
 | --- | --- | --- |
 | Inspect a regional workspace | `workspace inspect` | [Configuration and checks](docs/contracts/workspace.md) |
 | Acquire ANA observations and ECMWF/NOAA forecasts | `observation acquire`, `forecast acquire`, or Desktop **Processing → Operation → Acquire inputs** | [Acquisition and Run All](docs/contracts/acquisition.md) |
-| Acquire standalone IMERG, BNDMET rain and wind, or ONS hourly flow files | `acquisition` | [Standalone acquisition](docs/contracts/acquisition.md#standalone-source-acquisition) |
+| Acquire and register IMERG, BNDMET rain/wind or ONS hourly flow | `acquisition` | [Provider registration](docs/contracts/acquisition.md#additional-source-acquisition) |
 | Normalize a saved forecast | `forecast normalize` | [Forecast inputs and catalog](docs/contracts/forecasts.md) |
 | Capture or replay registered inputs | `inputs capture`, `inputs execute` | [Registered inputs](docs/contracts/inputs.md) |
 | Prepare and execute a workspace operation | `operation prepare`, then `operation execute` | [Execution paths and retained artifacts](docs/contracts/operations.md#run-from-a-workspace) |
@@ -92,8 +92,9 @@ registers the selected data and settings, executes MGB and publishes the results
 cargo run -- operation run-all --workspace "$workspace"
 ```
 
-Registered versions and attempt manifests remain available for later replay.
-Keep or export a completed run to retain its full results. For independent
+Each attempt has one run record. Before replacing active results, explicitly
+retain or discard its recipe and required inputs. Retention preserves replay;
+export a bundle when the current result files must also remain available. For independent
 input export and replay with a matching engine, see [registered inputs](docs/contracts/inputs.md).
 For one-run changes, see [scenario selection](docs/contracts/operations.md#scenarios).
 
@@ -149,14 +150,15 @@ workspace. The [HGE emblem](assets/branding/README.md) and
 - [Architecture](docs/architecture.md): product scope, ownership, lifecycle, and enforcement.
 - [Series and CSV](docs/contracts/series.md): rainfall summaries, chart queries and selected-series exports.
 - [Local geometry](docs/contracts/spatial.md): mini topology, map coordinates and station links.
-- [Canonical observations](docs/contracts/observations.md): SQLite revisions, review selection, and observed forcing APIs.
-- [Migration summary](docs/migration/summary.md): temporary capability tracking, validation status, and next work.
+- [Canonical observations](docs/contracts/observations.md): station NetCDF datasets, registry revisions, review selection, and observed forcing APIs.
+- [Workspace data implementation](.dev/changes/workspace-data-and-model-contract.md): delivered scope, remaining requirements and acceptance evidence for the [full plan](.dev/plans/workspace-data-and-model-contract.md).
 - [Agent guidance](AGENTS.md): change and documentation rules.
 - [Legacy worktree record](references/retirement_record.md), [Python map](references/python_map.md),
   and [VB.NET/plugin map](references/vbnet_map.md): retained source references.
 - [RS regression case](references/regression/rs-hourly/README.md): frozen evidence and reproduction.
 
-Temporary migration tracking lives under `docs/migration/`. Plans, specifications,
-and implementation results live under `.dev/`. Current behavior lives in
-contracts, lasting decisions in architecture, and scientific evidence/provenance
-in references.
+This is an independent Rust implementation. Legacy source maps provide useful
+references, while the current contracts define supported behavior. Plans and
+implementation specifications live under `.dev/`; current progress belongs to
+the active specification. Lasting decisions live in architecture and scientific
+evidence and provenance in references.

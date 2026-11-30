@@ -98,7 +98,8 @@ Enable **Inundation** under **Map → Layers** to see the displayed run's scenar
 mask and controls. Step through available frames with the previous/next buttons,
 slider, or arrow keys while the slider has focus. The calendar and time selector
 jump to an available local timestamp; unavailable dates are disabled. The control
-starts at the first forecast hour. Double and Swipe use the same frame on both
+starts at the first forecast hour when present, or the last frame for a
+historical-only run. Double and Swipe use the same frame on both
 sides. Refresh/F5 reloads generated masks and retains a valid scenario and frame. See
 [inundation processing](inundation.md) for the command and regional inputs.
 

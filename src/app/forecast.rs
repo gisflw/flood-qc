@@ -27,7 +27,6 @@ pub fn import_canonical_forecast(
     Ok(NormalizeForecastReport {
         source_id: asset.source_id,
         asset_id: asset.asset_id,
-        retained_source: workspace.join(asset.retained_source),
         native_artifact: workspace.join(asset.native_artifact),
         native_shape: [
             grid.timeline.bounds.len(),
@@ -65,7 +64,7 @@ pub fn import_workspace_forecast(
         &workspace,
         CanonicalForecastDocument {
             catalog: super::forecast_assets(&workspace),
-            artifact_root: super::workspace::FORECASTS_PATH.into(),
+            artifact_root: super::workspace::FORECAST_OBJECTS_PATH.into(),
             source,
             metadata,
         },
@@ -99,7 +98,6 @@ pub struct NormalizeForecastRequest {
 pub struct NormalizeForecastReport {
     pub source_id: String,
     pub asset_id: String,
-    pub retained_source: PathBuf,
     pub native_artifact: PathBuf,
     pub timeline: IntervalAxis,
     pub native_shape: [usize; 3],
@@ -156,7 +154,7 @@ pub fn normalize_workspace_forecast(
             source,
             crop_bbox,
             catalog: super::workspace::FORECASTS_PATH.into(),
-            artifact_root: super::workspace::FORECASTS_PATH.into(),
+            artifact_root: super::workspace::FORECAST_OBJECTS_PATH.into(),
         },
     )
 }
@@ -232,7 +230,6 @@ pub fn normalize_forecast_document(
     Ok(NormalizeForecastReport {
         source_id: asset.source_id,
         asset_id: asset.asset_id,
-        retained_source: workspace.join(asset.retained_source),
         native_artifact: workspace.join(asset.native_artifact),
         native_shape: [
             normalized.native.timeline.bounds.len(),

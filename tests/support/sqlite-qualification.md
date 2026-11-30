@@ -18,7 +18,8 @@ The child test is a subprocess fixture, inactive without its parent's
 environment. Databases and logs use `runs/sqlite-qualification/`. Child waits
 are bounded and guards reap children on failure. The earlier Parquet comparison
 was a historical experiment; its benchmark is no longer part of this harness.
-The migration checklist records measured results and their limits.
+The [storage qualification](../../references/regression/registry-storage.md)
+records measured results and their limits.
 
 ## Pinned dependency audit
 
@@ -56,5 +57,7 @@ write interleaving or physical power loss. A commit-boundary kill accepts either
 complete revision; an acknowledged commit must survive. The exclusive-open
 protocol does not qualify experimental multiprocess WAL. Source scanning and
 linkage are bounded evidence, not proof about every runtime path.
-The [migration checklist](../../docs/migration/summary.md) owns results and
-current evidence and remaining qualification gaps.
+The [storage qualification](../../references/regression/registry-storage.md)
+owns measured evidence. The active
+[implementation specification](../../.dev/changes/workspace-data-and-model-contract.md)
+records remaining delivery and acceptance requirements.

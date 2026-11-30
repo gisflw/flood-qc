@@ -1344,7 +1344,7 @@ mod tests {
             scenario: "test".into(),
         };
         std::fs::create_dir(source.root.join("runs")).unwrap();
-        std::fs::write(source.root.join("manifest.toml"), b"run_id = 'test'\n").unwrap();
+        std::fs::write(source.root.join("active.toml"), b"run_id = 'test'\n").unwrap();
         let manifest = source.root.join("runs/test.toml");
         std::fs::write(&manifest, b"first manifest").unwrap();
         let mut provenance = grid(4326).meta.provenance;

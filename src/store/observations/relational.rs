@@ -299,12 +299,15 @@ pub(super) async fn write_metadata(
             optional(source.request_end),
             text(&source.reference_time),
             text(&source.source_kind),
-            text(source.source_path.to_string_lossy()),
             text(&source.sha256),
             Value::Integer(i64::try_from(source.byte_length).map_err(io_error)?),
         ]);
-        conn.execute("INSERT INTO acquisition_source VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)", values)
-            .await.map_err(io_error)?;
+        conn.execute(
+            "INSERT INTO acquisition_source VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            values,
+        )
+        .await
+        .map_err(io_error)?;
     }
     Ok(())
 }
@@ -511,7 +514,7 @@ pub(super) async fn read_metadata(
             .map_err(io_error)?;
     }
     let mut rows = conn.query(
-        "SELECT provider,station_id,rain,flow,level,request_start,request_end,reference_time,source_kind,source_path,sha256,byte_length
+        "SELECT provider,station_id,rain,flow,level,request_start,request_end,reference_time,source_kind,sha256,byte_length
          FROM acquisition_source WHERE revision<=?1 ORDER BY source_id", [revision],
     ).await.map_err(io_error)?;
     while let Some(row) = rows.next().await.map_err(io_error)? {
@@ -527,62 +530,72 @@ pub(super) async fn read_metadata(
                 .transpose()?,
             reference_time: string(&row, 7)?,
             source_kind: string(&row, 8)?,
-            source_path: string(&row, 9)?.into(),
-            sha256: string(&row, 10)?,
-            byte_length: u64::try_from(integer(&row, 11)?).map_err(io_error)?,
+            sha256: string(&row, 9)?,
+            byte_length: u64::try_from(integer(&row, 10)?).map_err(io_error)?,
         });
     }
     meta.normalize();
     Ok(meta)
 }
 
-pub(super) async fn write_sample(
+pub(super) struct DatasetRecord {
+    pub object_id: String,
+    pub series_id: String,
+    pub variable: String,
+    pub first: NaiveDateTime,
+    pub last: NaiveDateTime,
+    pub revision: i64,
+    pub sha256: String,
+    pub byte_length: u64,
+}
+pub(super) async fn write_dataset(
     conn: &turso::Connection,
-    sample: &ObservationSample,
-    revision: i64,
+    record: &DatasetRecord,
 ) -> Result<(), ObservationError> {
-    let value = match sample.value {
-        Some(ObservationValue::RainMm(value) | ObservationValue::FlowM3s(value)) => {
-            Value::Real(value)
-        }
-        Some(ObservationValue::LevelCm(value)) => Value::Integer(i64::from(value)),
-        None => Value::Null,
-    };
     conn.execute(
-        "INSERT INTO observation_sample VALUES (?1,?2,?3,?4)",
+        "INSERT INTO observation_dataset VALUES (?1,?2,?3,?4,?5,?6,?7)",
         vec![
-            text(&sample.series_id),
-            text(sample.observed_at.format("%Y-%m-%dT%H:%M:%S")),
-            Value::Integer(revision),
-            value,
+            text(&record.object_id),
+            text(&record.series_id),
+            Value::Integer(record.revision),
+            text(record.first.format("%Y-%m-%dT%H:%M:%S")),
+            text(record.last.format("%Y-%m-%dT%H:%M:%S")),
+            text(&record.sha256),
+            Value::Integer(i64::try_from(record.byte_length).map_err(io_error)?),
         ],
     )
     .await
     .map_err(io_error)?;
     Ok(())
 }
-
-pub(super) fn read_sample(row: &Row, series: &str) -> Result<ObservationSample, ObservationError> {
-    let variable = string(row, 1)?;
-    let value = opt_float(row, 2)?
-        .map(|value| match variable.as_str() {
-            "rain" => Ok(ObservationValue::RainMm(value)),
-            "flow" => Ok(ObservationValue::FlowM3s(value)),
-            "level"
-                if value.fract() == 0.0
-                    && value >= f64::from(i32::MIN)
-                    && value <= f64::from(i32::MAX) =>
-            {
-                Ok(ObservationValue::LevelCm(value as i32))
-            }
-            _ => Err(error("invalid canonical observation value")),
-        })
-        .transpose()?;
-    let sample = ObservationSample {
-        series_id: series.to_owned(),
-        observed_at: timestamp(&string(row, 0)?)?,
-        value,
-    };
-    validate_sample(&sample, &variable)?;
-    Ok(sample)
+pub(super) async fn datasets(
+    conn: &turso::Connection,
+    series: &str,
+    start: NaiveDateTime,
+    end: NaiveDateTime,
+    revision: i64,
+) -> Result<Vec<DatasetRecord>, ObservationError> {
+    let mut rows = conn.query("SELECT d.object_id,d.first_at,d.last_at,d.revision,d.sha256,d.byte_length,s.variable FROM observation_dataset d JOIN observation_series s ON d.series_id=s.series_id WHERE d.series_id=?1 AND d.first_at<=?2 AND d.last_at>=?3 AND d.revision<=?4 ORDER BY d.revision,d.object_id", (series.to_owned(),end.format("%Y-%m-%dT%H:%M:%S").to_string(),start.format("%Y-%m-%dT%H:%M:%S").to_string(),revision)).await.map_err(io_error)?;
+    let mut records = Vec::new();
+    while let Some(row) = rows.next().await.map_err(io_error)? {
+        let object_id = string(&row, 0)?;
+        if object_id.is_empty()
+            || !object_id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return Err(error("invalid observation object identity"));
+        }
+        records.push(DatasetRecord {
+            object_id,
+            series_id: series.into(),
+            first: timestamp(&string(&row, 1)?)?,
+            last: timestamp(&string(&row, 2)?)?,
+            revision: integer(&row, 3)?,
+            sha256: string(&row, 4)?,
+            byte_length: u64::try_from(integer(&row, 5)?).map_err(io_error)?,
+            variable: string(&row, 6)?,
+        });
+    }
+    Ok(records)
 }

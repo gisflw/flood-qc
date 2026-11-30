@@ -43,6 +43,7 @@ pub struct AutomationJob {
 pub struct AutomationStep {
     pub kind: AutomationStepKind,
     pub prepared: Option<PathBuf>,
+    pub replacement: Option<crate::store::RetentionDecision>,
     pub report: Option<AutomationReportConfiguration>,
     #[serde(default)]
     pub export: bool,
@@ -187,9 +188,15 @@ impl AutomationConfig {
             for (index, step) in job.steps.iter().enumerate() {
                 let post = step.report.is_some() || step.export || step.email;
                 let valid = match step.kind {
-                    AutomationStepKind::Prepare => step.prepared.is_none() && !post,
-                    AutomationStepKind::RunAll => step.prepared.is_none(),
-                    AutomationStepKind::Execute => step.prepared.is_some(),
+                    AutomationStepKind::Prepare => {
+                        step.prepared.is_none() && step.replacement.is_none() && !post
+                    }
+                    AutomationStepKind::RunAll => {
+                        step.prepared.is_none() && step.replacement.is_some()
+                    }
+                    AutomationStepKind::Execute => {
+                        step.prepared.is_some() && step.replacement.is_some()
+                    }
                 };
                 if !valid || (step.email && self.smtp.is_none()) {
                     return Err(format!("invalid job {} step {}", job.id, index + 1));
@@ -463,6 +470,22 @@ fn execute_step(
     lock: &File,
     acquisition: &mut Option<super::AcquisitionReport>,
 ) -> Result<StepOutput, OperationError> {
+    let configured = if let Some(decision) = step.replacement {
+        control
+            .clone()
+            .with_replacement(crate::store::CacheReplacement {
+                expected_active: crate::store::active_experiment_id(workspace).map_err(
+                    |message| OperationError::Store {
+                        run_root: workspace.into(),
+                        message,
+                    },
+                )?,
+                decision,
+            })
+    } else {
+        control.clone()
+    };
+    let control = &configured;
     let run = || {
         let mut operation = OperationalRun::open_workspace(workspace.to_path_buf(), reference)
             .map_err(|message| OperationError::InvalidRequest {
@@ -1233,6 +1256,7 @@ hour = 7
 minute = 30
 [[jobs.steps]]
 kind = "execute"
+replacement = "discard"
 prepared = "prepared"
 [jobs.steps.report]
 profile = "profile.toml"

@@ -6,8 +6,6 @@ use tempfile::TempDir;
 
 const INPUTS: &[&str] = &[
     "PARHIG.hig",
-    "Previsao.meta",
-    "MINI.gtp",
     "albiaf.hig",
     "paruso.hig",
     "Cell.hig",
@@ -110,18 +108,18 @@ fn aggregates_failures_and_suppresses_children() {
     let t = fixture();
     let w = t.path();
     fs::remove_file(w.join("geometry.gpkg")).unwrap();
-    put(&w.join("model/Input/MINI.gtp"), b"");
+    put(&w.join("model/Input/albiaf.hig"), b"");
     fs::remove_file(w.join("model/Input/Cell.hig")).unwrap();
     fs::create_dir(w.join("model/Input/Cell.hig")).unwrap();
     let r = inspect(request(w));
     assert!(!r.ok);
     assert_eq!(code(&r, "geometry"), mgb_ops::FindingCode::Missing);
     assert_eq!(
-        code(&r, "engine.input.MINI.gtp"),
+        code(&r, "engine.input.albiaf.hig"),
         mgb_ops::FindingCode::Empty
     );
     assert_eq!(
-        code(&r, "engine.input.Cell.hig"),
+        code(&r, "engine.input.geometry"),
         mgb_ops::FindingCode::WrongKind
     );
     assert_eq!(code(&r, "optional.database"), mgb_ops::FindingCode::Absent);
@@ -139,7 +137,7 @@ fn aggregates_failures_and_suppresses_children() {
     assert!(
         !r.findings
             .iter()
-            .any(|f| f.check == "engine.input.MINI.gtp")
+            .any(|f| f.check == "engine.input.albiaf.hig")
     );
 }
 #[cfg(unix)]
@@ -165,11 +163,11 @@ fn permissions_and_symlinks() {
         code(&inspect(request(w)), "geometry"),
         mgb_ops::FindingCode::Missing
     );
-    let input = w.join("model/Input/MINI.gtp");
+    let input = w.join("model/Input/albiaf.hig");
     fs::set_permissions(&input, fs::Permissions::from_mode(0o000)).unwrap();
     if fs::File::open(&input).is_err() {
         assert_eq!(
-            code(&inspect(request(w)), "engine.input.MINI.gtp"),
+            code(&inspect(request(w)), "engine.input.albiaf.hig"),
             mgb_ops::FindingCode::Unreadable
         );
     }

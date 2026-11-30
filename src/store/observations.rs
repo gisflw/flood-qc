@@ -1,3 +1,4 @@
+mod files;
 mod relational;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -168,7 +169,7 @@ pub struct ObservationInputs {
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub excluded_rain: std::collections::BTreeSet<(String, NaiveDateTime)>,
 }
-/// Retained source evidence associated with an observation registration.
+/// Source identity and request provenance associated with an observation registration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservationProvenance {
     pub provider: String,
@@ -178,7 +179,6 @@ pub struct ObservationProvenance {
     pub request_end: Option<chrono::NaiveDate>,
     pub reference_time: String,
     pub source_kind: String,
-    pub source_path: PathBuf,
     pub sha256: String,
     pub byte_length: u64,
 }
@@ -442,19 +442,68 @@ impl Db {
     }
 }
 impl ObservationStore {
+    pub(super) fn checkpoint_catalog(path: &Path) -> Result<(), String> {
+        Self::with_catalog(path, true, |connection| {
+            pollster::block_on(async {
+                let mut rows = connection
+                    .query("PRAGMA wal_checkpoint(TRUNCATE)", ())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let row = rows
+                    .next()
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or("checkpoint returned no status")?;
+                if row.get_value(0).map_err(|error| error.to_string())? != turso::Value::Integer(0)
+                {
+                    return Err("portable catalog checkpoint was busy".into());
+                }
+                Ok(())
+            })
+        })
+    }
+    pub(super) fn with_catalog<T>(
+        path: &Path,
+        writable: bool,
+        operation: impl FnOnce(&turso::Connection) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let store = Self {
+            path: path.canonicalize().map_err(|error| error.to_string())?,
+            writable,
+            selected_revision: None,
+        };
+        let _guard = if writable {
+            store.lock()
+        } else {
+            store.read_lock()
+        }
+        .map_err(|error| error.to_string())?;
+        let database = Db::open(&store.path, writable).map_err(|error| error.to_string())?;
+        let result = operation(&database.conn);
+        if writable {
+            // Checkpoint maintenance cannot invalidate an acknowledged commit.
+            let _ = pollster::block_on(database.checkpoint());
+        }
+        result
+    }
+
     fn lock_path(&self) -> PathBuf {
         let mut name = self.path.as_os_str().to_os_string();
         name.push(".lock");
         name.into()
     }
     fn read_lock(&self) -> Result<RegistryLock, ObservationError> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.lock_path())
-            .map_err(io_error)?;
+        let file = if self.writable {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(self.lock_path())
+        } else {
+            File::open(self.lock_path())
+        }
+        .map_err(io_error)?;
         file.lock().map_err(io_error)?;
         Ok(RegistryLock(file))
     }
@@ -462,7 +511,10 @@ impl ObservationStore {
         if !self.writable || self.selected_revision.is_some() {
             return Err(error("observation store is read-only"));
         }
-        self.read_lock()
+        let guard = self.read_lock()?;
+        files::recover_snapshot(&self.path)?;
+        files::recover(&self.path, &self.observed_objects())?;
+        Ok(guard)
     }
     pub fn create(path: &Path, time_zone: &str) -> Result<Self, ObservationError> {
         time_zone.parse::<chrono_tz::Tz>().map_err(io_error)?;
@@ -530,6 +582,12 @@ impl ObservationStore {
         let guard = store.read_lock()?;
         let m = store.manifest()?;
         store.metadata(&m)?;
+        let db = Db::open(&store.path, false)?;
+        pollster::block_on(db.conn.query("SELECT object_id,series_id,revision,first_at,last_at,sha256,byte_length FROM observation_dataset LIMIT 0", ())).map_err(io_error)?;
+        if writable {
+            files::recover_snapshot(&store.path)?;
+            files::recover(&store.path, &store.observed_objects())?;
+        }
         drop(guard);
         Ok(store)
     }
@@ -614,16 +672,131 @@ impl ObservationStore {
         end: NaiveDateTime,
     ) -> Result<Vec<ObservationSample>, ObservationError> {
         let db = Db::open(&self.path, false)?;
-        pollster::block_on(async {
-            let mut rows = db.conn.query("SELECT s.observed_at,v.variable,s.value FROM observation_sample s JOIN observation_series v ON s.series_id=v.series_id WHERE s.series_id=?1 AND s.observed_at>=?2 AND s.observed_at<=?3 AND s.revision<=?4 ORDER BY s.observed_at,s.revision",(key.to_owned(),start.format("%Y-%m-%dT%H:%M:%S").to_string(),end.format("%Y-%m-%dT%H:%M:%S").to_string(),m.revision)).await.map_err(io_error)?;
-            let mut result = BTreeMap::new();
-            while let Some(row) = rows.next().await.map_err(io_error)? {
-                let sample = relational::read_sample(&row, key)?;
-                result.insert(sample.observed_at, sample);
+        let datasets =
+            pollster::block_on(relational::datasets(&db.conn, key, start, end, m.revision))?;
+        let mut result = BTreeMap::new();
+        for dataset in datasets {
+            let path = self
+                .observed_objects()
+                .join(format!("{}.nc", dataset.object_id));
+            if super::digest_file(&path).map_err(io_error)? != (dataset.sha256, dataset.byte_length)
+            {
+                return Err(error("canonical observation object checksum mismatch"));
             }
-            Ok(result.into_values().collect())
-        })
+            let samples = super::station_netcdf::read_station_samples(
+                &path,
+                key,
+                &dataset.variable,
+                &m.time_zone,
+            )
+            .map_err(io_error)?;
+            if samples.first().map(|s| s.observed_at) != Some(dataset.first)
+                || samples.last().map(|s| s.observed_at) != Some(dataset.last)
+            {
+                return Err(error("station object bounds differ from catalog"));
+            }
+            let zone = m.time_zone.parse::<chrono_tz::Tz>().map_err(io_error)?;
+            for sample in samples {
+                validate_sample(&sample, &dataset.variable)?;
+                local_time(zone, sample.observed_at, key)?;
+                if sample.observed_at >= start && sample.observed_at <= end {
+                    result.insert(sample.observed_at, sample);
+                }
+            }
+        }
+        Ok(result.into_values().collect())
     }
+    fn observed_objects(&self) -> PathBuf {
+        self.path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("objects/observed")
+    }
+    fn stage_samples(
+        &self,
+        meta: &Metadata,
+        revision: i64,
+        rows: BTreeMap<String, Vec<ObservationSample>>,
+        timezone: &str,
+    ) -> Result<(Vec<relational::DatasetRecord>, Option<files::Installation>), ObservationError>
+    {
+        let mut installation = if rows.values().any(|samples| !samples.is_empty()) {
+            Some(files::Installation::new(
+                &self.path,
+                &self.observed_objects(),
+            )?)
+        } else {
+            None
+        };
+        let mut records = Vec::new();
+        for (series_id, mut samples) in rows {
+            samples.sort_by_key(|s| s.observed_at);
+            let series = meta
+                .series
+                .iter()
+                .find(|s| s.series_id == series_id)
+                .ok_or_else(|| error("unknown object series"))?;
+            for batch in samples.chunks(super::station_netcdf::STATION_BATCH_ROWS) {
+                let directory = self.observed_objects();
+                fs::create_dir_all(&directory).map_err(io_error)?;
+                let label: String = series_id
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .take(80)
+                    .collect();
+                let mut random = [0u8; 8];
+                getrandom::fill(&mut random).map_err(io_error)?;
+                let suffix: String = random.iter().map(|v| format!("{v:02x}")).collect();
+                let object_id = format!("{label}-r{revision}-{suffix}");
+                let staging = installation
+                    .as_ref()
+                    .expect("nonempty sample installation")
+                    .staging_path(&object_id);
+                super::station_netcdf::write_station_samples(
+                    &staging,
+                    &series_id,
+                    &series.variable,
+                    timezone,
+                    batch,
+                )
+                .map_err(io_error)?;
+                let (sha256, byte_length) = super::digest_file(&staging).map_err(io_error)?;
+                File::open(&staging)
+                    .and_then(|f| f.sync_all())
+                    .map_err(io_error)?;
+                let installed = directory.join(format!("{object_id}.nc"));
+                if installed.exists() {
+                    return Err(error("observation object identity collision"));
+                }
+                installation
+                    .as_mut()
+                    .expect("nonempty sample installation")
+                    .before_install(&object_id)?;
+                fs::rename(&staging, &installed).map_err(io_error)?;
+                super::sync_directory(&directory).map_err(io_error)?;
+                #[cfg(test)]
+                crash_at_revision(revision, "file");
+                records.push(relational::DatasetRecord {
+                    object_id,
+                    series_id: series_id.clone(),
+                    variable: series.variable.clone(),
+                    first: batch[0].observed_at,
+                    last: batch[batch.len() - 1].observed_at,
+                    revision,
+                    sha256,
+                    byte_length,
+                });
+            }
+        }
+        Ok((records, installation))
+    }
+
     fn samples(&self, m: &Manifest, key: &str) -> Result<Vec<ObservationSample>, ObservationError> {
         let start = chrono::NaiveDate::from_ymd_opt(0, 1, 1)
             .expect("valid")
@@ -647,6 +820,22 @@ impl ObservationStore {
             .revision
             .checked_add(1)
             .ok_or_else(|| error("revision overflow"))?;
+        let mut rows = deltas;
+        for (key, pending) in changed {
+            let prior: BTreeMap<_, _> = pending
+                .original
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| (s.observed_at, s))
+                .collect();
+            rows.entry(key).or_default().extend(
+                pending
+                    .rows
+                    .into_iter()
+                    .filter(|s| prior.get(&s.observed_at) != Some(s)),
+            );
+        }
+        let (objects, _installation) = self.stage_samples(meta, revision, rows, &m.time_zone)?;
         let db = Db::open(&self.path, true)?;
         pollster::block_on(async {
             db.conn
@@ -661,22 +850,8 @@ impl ObservationStore {
                 relational::write_metadata(&db.conn, meta, old, revision).await?;
                 #[cfg(test)]
                 crash_at_revision(revision, "metadata");
-                for pending in changed.into_values() {
-                    let prior: BTreeMap<_, _> = pending
-                        .original
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|s| (s.observed_at, s))
-                        .collect();
-                    for sample in pending.rows {
-                        if prior.get(&sample.observed_at).is_some_and(|p| *p == sample) {
-                            continue;
-                        }
-                        relational::write_sample(&db.conn, &sample, revision).await?;
-                    }
-                }
-                for sample in deltas.into_values().flatten() {
-                    relational::write_sample(&db.conn, &sample, revision).await?;
+                for object in &objects {
+                    relational::write_dataset(&db.conn, object).await?;
                 }
                 #[cfg(test)]
                 crash_at_revision(revision, "samples");
@@ -735,10 +910,11 @@ impl ObservationStore {
         m: &Manifest,
         changed: &'a mut BTreeMap<String, PendingSeries>,
         id: &str,
+        range: (NaiveDateTime, NaiveDateTime),
     ) -> Result<&'a mut Vec<ObservationSample>, ObservationError> {
         let key = id.to_owned();
         if !changed.contains_key(&key) {
-            let rows = self.samples(m, &key)?;
+            let rows = self.samples_range(m, &key, range.0, range.1)?;
             changed.insert(
                 key.clone(),
                 PendingSeries {
@@ -767,6 +943,21 @@ fn insert_unique<T: Clone + PartialEq>(
     items.push(item.clone());
     Ok(())
 }
+fn register_value<T: Clone + PartialEq>(
+    items: &mut Vec<T>,
+    item: &T,
+    idempotent: bool,
+    revise: bool,
+    key: impl Fn(&T) -> bool,
+    label: &str,
+) -> Result<(), ObservationError> {
+    if revise && let Some(previous) = items.iter_mut().find(|value| key(value)) {
+        *previous = item.clone();
+        return Ok(());
+    }
+    insert_unique(items, item, idempotent, key, label)
+}
+
 fn local_time(
     zone: chrono_tz::Tz,
     at: NaiveDateTime,
@@ -802,10 +993,10 @@ fn selected_replacements(
 }
 impl ObservationStore {
     pub fn write_batch(&mut self, batch: &ObservationBatch) -> Result<(), ObservationError> {
-        self.write_batch_inner(batch, false, false)
+        self.write_batch_inner(batch, false, false, false, &[])
     }
     pub fn ingest_batch(&mut self, batch: &ObservationBatch) -> Result<(), ObservationError> {
-        self.write_batch_inner(batch, true, false)
+        self.write_batch_inner(batch, true, false, false, &[])
     }
     pub fn register_replacements(
         &mut self,
@@ -818,6 +1009,8 @@ impl ObservationStore {
             },
             true,
             false,
+            false,
+            &[],
         )
     }
     pub(crate) fn replace_replacements(
@@ -831,13 +1024,35 @@ impl ObservationStore {
             },
             false,
             true,
+            false,
+            &[],
         )
+    }
+    /// Register a new scientific revision from canonical normalized values.
+    /// Ordinary JSON intake retains its conflict-rejection semantics.
+    pub fn register_canonical_batch(
+        &mut self,
+        batch: &ObservationBatch,
+        sources: &[ObservationProvenance],
+    ) -> Result<i64, ObservationError> {
+        let mut keys = HashSet::new();
+        if batch
+            .samples
+            .iter()
+            .any(|sample| !keys.insert((&sample.series_id, sample.observed_at)))
+        {
+            return Err(error("duplicate normalized observation sample"));
+        }
+        self.write_batch_inner(batch, true, false, true, sources)?;
+        self.revision()
     }
     fn write_batch_inner(
         &mut self,
         batch: &ObservationBatch,
         idempotent: bool,
         replace: bool,
+        revise: bool,
+        sources: &[ObservationProvenance],
     ) -> Result<(), ObservationError> {
         self.mutate(|store, m, meta, changed| {
             let zone = m.time_zone.parse::<chrono_tz::Tz>().map_err(io_error)?;
@@ -846,6 +1061,13 @@ impl ObservationStore {
             }
             for s in &batch.stations {
                 validate_station(s)?;
+                if meta.stations.iter().any(|old| {
+                    old.station_id == s.station_id
+                        && (old.provider_code != s.provider_code
+                            || old.station_code != s.station_code)
+                }) {
+                    return Err(error("station identity cannot be revised"));
+                }
                 if meta.stations.iter().any(|v| {
                     v.provider_code == s.provider_code
                         && v.station_code == s.station_code
@@ -853,26 +1075,43 @@ impl ObservationStore {
                 }) {
                     return Err(error("duplicate provider station"));
                 }
-                insert_unique(
+                register_value(
                     &mut meta.stations,
                     s,
                     idempotent,
+                    revise,
                     |v| v.station_id == s.station_id,
                     "station",
                 )?;
             }
             for s in &batch.series {
                 validate_series(s)?;
+                if meta
+                    .series
+                    .iter()
+                    .any(|old| old.series_id == s.series_id && old != s)
+                {
+                    return Err(error("series identity and declaration cannot be revised"));
+                }
                 if !meta.stations.iter().any(|v| v.station_id == s.station_id) {
                     return Err(error("unknown series station"));
                 }
-                insert_unique(
+                register_value(
                     &mut meta.series,
                     s,
                     idempotent,
+                    revise,
                     |v| v.series_id == s.series_id,
                     "series",
                 )?;
+            }
+            let mut ranges = BTreeMap::new();
+            for sample in &batch.samples {
+                let bounds = ranges
+                    .entry(&sample.series_id)
+                    .or_insert((sample.observed_at, sample.observed_at));
+                bounds.0 = bounds.0.min(sample.observed_at);
+                bounds.1 = bounds.1.max(sample.observed_at);
             }
             for s in &batch.samples {
                 let series = meta
@@ -882,9 +1121,10 @@ impl ObservationStore {
                     .ok_or_else(|| error("unknown sample series"))?;
                 validate_sample(s, &series.variable)?;
                 local_time(zone, s.observed_at, &s.series_id)?;
-                let part = store.pending_samples(m, changed, &s.series_id)?;
+                let part = store.pending_samples(m, changed, &s.series_id, ranges[&s.series_id])?;
                 match part.binary_search_by_key(&s.observed_at, |v| v.observed_at) {
                     Ok(i) if idempotent && part[i] == *s => {}
+                    Ok(index) if revise => part[index] = s.clone(),
                     Ok(_) => return Err(error("conflicting sample")),
                     Err(i) => part.insert(i, s.clone()),
                 }
@@ -898,10 +1138,11 @@ impl ObservationStore {
                 if !meta.stations.iter().any(|s| s.station_id == r.station_id) {
                     return Err(error("unknown replacement station"));
                 }
-                insert_unique(
+                register_value(
                     &mut meta.replacements,
                     r,
                     idempotent,
+                    revise,
                     |v| v.replacement_id == r.replacement_id,
                     "replacement",
                 )?;
@@ -911,13 +1152,46 @@ impl ObservationStore {
                 if !meta.stations.iter().any(|s| s.station_id == o.station_id) {
                     return Err(error("unknown offset station"));
                 }
-                insert_unique(
+                register_value(
                     &mut meta.offsets,
                     o,
                     idempotent,
+                    revise,
                     |v| v.station_id == o.station_id,
                     "offset",
                 )?;
+            }
+            for source in sources {
+                let station = meta
+                    .stations
+                    .iter()
+                    .find(|station| station.station_id == source.station_id)
+                    .ok_or_else(|| error("unknown provenance station"))?;
+                if source.provider != station.provider_code
+                    || source.variables.is_empty()
+                    || source
+                        .variables
+                        .iter()
+                        .any(|variable| !matches!(variable.as_str(), "rain" | "flow" | "level"))
+                    || source.request_start.is_some() != source.request_end.is_some()
+                    || source
+                        .request_start
+                        .zip(source.request_end)
+                        .is_some_and(|(a, b)| a > b)
+                    || source.source_kind.trim().is_empty()
+                    || source.byte_length == 0
+                    || source.sha256.len() != 64
+                    || source
+                        .sha256
+                        .bytes()
+                        .any(|byte| !byte.is_ascii_hexdigit() || byte.is_ascii_uppercase())
+                    || chrono::DateTime::parse_from_rfc3339(&source.reference_time).is_err()
+                {
+                    return Err(error("invalid canonical observation provenance"));
+                }
+                if !meta.provenance.contains(source) {
+                    meta.provenance.push(source.clone());
+                }
             }
             Ok(())
         })
@@ -1179,6 +1453,100 @@ fn raw_series(
     Ok(matches.first().map(|s| s.series_id.clone()))
 }
 impl ObservationStore {
+    pub(crate) fn register_provider_observations(
+        &mut self,
+        provider: &str,
+        code: &str,
+        variable: &str,
+        rows: &[(NaiveDateTime, Option<ObservationValue>)],
+        sources: &[super::DatasetSource],
+    ) -> Result<i64, ObservationError> {
+        let meta = {
+            let _guard = self.read_lock()?;
+            self.metadata(self.manifest()?.as_ref())?
+        };
+        let station = meta
+            .stations
+            .iter()
+            .find(|s| s.provider_code == provider && s.station_code == code)
+            .cloned()
+            .unwrap_or_else(|| Station {
+                station_id: format!("{provider}:{code}"),
+                provider_code: provider.into(),
+                station_code: code.into(),
+                name: code.into(),
+                latitude: None,
+                longitude: None,
+            });
+        let id = raw_series(&meta, &station.station_id, variable)?;
+        let series = match id {
+            Some(id) => meta
+                .series
+                .iter()
+                .find(|s| s.series_id == id)
+                .expect("selected series")
+                .clone(),
+            None => ObservationSeries {
+                series_id: format!("{}.{variable}.raw", station.station_id),
+                station_id: station.station_id.clone(),
+                variable: variable.into(),
+                state: "raw".into(),
+                unit: match variable {
+                    "rain" => "mm",
+                    "flow" => "m3/s",
+                    "level" => "cm",
+                    _ => return Err(error("unsupported provider observation variable")),
+                }
+                .into(),
+                interval_seconds: (variable == "rain").then_some(3600),
+                created_at: chrono::Utc::now()
+                    .naive_utc()
+                    .with_nanosecond(0)
+                    .ok_or_else(|| error("invalid creation time"))?,
+            },
+        };
+        let provenance = sources
+            .iter()
+            .map(|source| {
+                Ok(ObservationProvenance {
+                    provider: provider.into(),
+                    station_id: station.station_id.clone(),
+                    variables: vec![variable.into()],
+                    request_start: source
+                        .request_start
+                        .as_deref()
+                        .map(str::parse)
+                        .transpose()
+                        .map_err(io_error)?,
+                    request_end: source
+                        .request_end
+                        .as_deref()
+                        .map(str::parse)
+                        .transpose()
+                        .map_err(io_error)?,
+                    reference_time: chrono::Utc::now().to_rfc3339(),
+                    source_kind: source.source_id.clone(),
+                    sha256: source.sha256.clone(),
+                    byte_length: source.byte_length,
+                })
+            })
+            .collect::<Result<Vec<_>, ObservationError>>()?;
+        let batch = ObservationBatch {
+            stations: vec![station],
+            samples: rows
+                .iter()
+                .map(|(observed_at, value)| ObservationSample {
+                    series_id: series.series_id.clone(),
+                    observed_at: *observed_at,
+                    value: *value,
+                })
+                .collect(),
+            series: vec![series],
+            ..ObservationBatch::default()
+        };
+        self.register_canonical_batch(&batch, &provenance)
+    }
+
     pub(crate) fn station_inventory(
         &self,
     ) -> Result<Vec<(Station, Vec<String>)>, ObservationError> {
@@ -1411,11 +1779,6 @@ impl ObservationStore {
                 || source.variables.is_empty()
                 || coverage_key(&source.variables).is_err()
                 || !matches!(source.source_kind.as_str(), "ana_xml" | "ana_csv")
-                || !source.source_path.starts_with("downloads/ana")
-                || source
-                    .source_path
-                    .components()
-                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
                 || source.sha256.len() != 64
                 || !source
                     .sha256
@@ -1667,6 +2030,14 @@ impl ObservationStore {
         identity: Option<&str>,
     ) -> Result<(), ObservationError> {
         let _guard = self.lock()?;
+        let mut rows: BTreeMap<String, Vec<ObservationSample>> = BTreeMap::new();
+        for sample in samples {
+            rows.entry(sample.series_id.clone())
+                .or_default()
+                .push(sample.clone());
+        }
+        let timezone = self.manifest()?.time_zone.clone();
+        let (objects, _installation) = self.stage_samples(meta, revision, rows, &timezone)?;
         let db = Db::open(&self.path, true)?;
         pollster::block_on(async {
             db.conn
@@ -1689,8 +2060,8 @@ impl ObservationStore {
                     .await
                     .map_err(io_error)?;
                 relational::write_metadata(&db.conn, meta, None, revision).await?;
-                for sample in samples {
-                    relational::write_sample(&db.conn, sample, revision).await?;
+                for object in &objects {
+                    relational::write_dataset(&db.conn, object).await?;
                 }
                 db.conn.execute("COMMIT", ()).await.map_err(io_error)?;
                 Ok::<_, ObservationError>(())
@@ -1724,31 +2095,123 @@ impl ObservationStore {
             super::sync_directory(parent).map_err(io_error)?;
         }
         drop(guard);
-        fs::remove_file(self.lock_path()).map_err(io_error)?;
         Ok(())
     }
-    /// Export all values visible at a pinned revision into an independent database.
+    fn independent_export(&self, destination: &Path) -> Result<(), ObservationError> {
+        let parent = destination
+            .parent()
+            .ok_or_else(|| error("snapshot needs a parent directory"))?;
+        fs::create_dir_all(parent).map_err(io_error)?;
+        let parent = parent.canonicalize().map_err(io_error)?;
+        let source = self.path.canonicalize().map_err(io_error)?;
+        if source.parent() == Some(parent.as_path()) || parent.join("objects").exists() {
+            return Err(error(
+                "export to a dedicated directory without an existing objects directory; move the complete directory together",
+            ));
+        }
+        Ok(())
+    }
+    fn publish_snapshot(
+        &self,
+        destination: &Path,
+        build: impl FnOnce(&Path) -> Result<(), ObservationError>,
+    ) -> Result<(), ObservationError> {
+        let parent = destination
+            .parent()
+            .ok_or_else(|| error("snapshot needs a parent"))?;
+        fs::create_dir_all(parent).map_err(io_error)?;
+        let parent = parent.canonicalize().map_err(io_error)?;
+        let destination = parent.join(
+            destination
+                .file_name()
+                .ok_or_else(|| error("snapshot needs a filename"))?,
+        );
+        let reservation = Self {
+            path: destination.clone(),
+            writable: true,
+            selected_revision: None,
+        };
+        let _guard = reservation.read_lock()?;
+        files::recover_snapshot(&destination)?;
+        self.independent_export(&destination)?;
+        if destination.exists() {
+            return Err(error("snapshot destination already exists"));
+        }
+        let stage = tempfile::Builder::new()
+            .prefix(".observation-snapshot-")
+            .tempdir_in(&parent)
+            .map_err(io_error)?;
+        let database = stage.path().join("registry.sqlite");
+        build(&database)?;
+        let objects = stage.path().join("objects");
+        fs::create_dir_all(&objects).map_err(io_error)?;
+        super::sync_tree(stage.path()).map_err(io_error)?;
+        let published_objects = parent.join("objects");
+        if published_objects.exists() {
+            return Err(error("snapshot object directory already exists"));
+        }
+        let _publication = files::SnapshotPublication::new(&destination, stage.path())?;
+        fs::rename(&objects, &published_objects).map_err(io_error)?;
+        super::sync_directory(&parent).map_err(io_error)?;
+        #[cfg(test)]
+        crash_at_revision(self.selected_revision.unwrap_or(0), "snapshot_objects");
+        if let Err(e) = fs::hard_link(&database, &destination) {
+            return Err(io_error(e));
+        }
+        #[cfg(test)]
+        crash_at_revision(self.selected_revision.unwrap_or(0), "snapshot_catalog");
+        super::sync_directory(&parent).map_err(io_error)?;
+        #[cfg(test)]
+        crash_at_revision(self.selected_revision.unwrap_or(0), "snapshot_synced");
+        Ok(())
+    }
+    /// Export a pinned catalog and adjacent objects into a dedicated directory.
     pub fn export_revision(&self, destination: &Path) -> Result<(), ObservationError> {
+        self.publish_snapshot(destination, |path| self.export_revision_into(path))
+    }
+    fn export_revision_into(&self, destination: &Path) -> Result<(), ObservationError> {
         let revision = self
             .selected_revision
             .ok_or_else(|| error("export requires a pinned revision"))?;
         let guard = self.read_lock()?;
         let manifest = self.manifest()?;
         let metadata = self.metadata(&manifest)?;
-        let mut samples = Vec::new();
-        for series in &metadata.series {
-            samples.extend(self.samples(&manifest, &series.series_id)?);
-        }
         let time_zone = manifest.time_zone.clone();
         let identity = self.registry_id_locked()?;
-        drop(manifest);
-        drop(guard);
         let target = Self::create(destination, &time_zone)?;
-        target.replace_initial(&metadata, &samples, revision, Some(&identity))?;
+        target.replace_initial(&metadata, &[], revision, Some(&identity))?;
+        for series in &metadata.series {
+            let rows = BTreeMap::from([(
+                series.series_id.clone(),
+                self.samples(&manifest, &series.series_id)?,
+            )]);
+            let (objects, _installation) =
+                target.stage_samples(&metadata, revision, rows, &time_zone)?;
+            let db = Db::open(&target.path, true)?;
+            pollster::block_on(async {
+                for object in &objects {
+                    relational::write_dataset(&db.conn, object).await?;
+                }
+                Ok::<_, ObservationError>(())
+            })?;
+        }
+        drop(guard);
         target.finish_export()
     }
     /// Materialize a pinned revision's selected values for a portable input set.
     pub fn snapshot_revision(
+        &self,
+        destination: &Path,
+        selection: &ObservationSelection,
+        interval: &super::IntervalAxis,
+        replacement_ids: &[String],
+        extra_stations: &[String],
+    ) -> Result<(), ObservationError> {
+        self.publish_snapshot(destination, |path| {
+            self.snapshot_revision_into(path, selection, interval, replacement_ids, extra_stations)
+        })
+    }
+    fn snapshot_revision_into(
         &self,
         destination: &Path,
         selection: &ObservationSelection,
@@ -1847,6 +2310,93 @@ fn crash_at_revision(revision: i64, phase: &str) {
 mod sqlite_tests {
     use super::*;
     #[test]
+    fn snapshot_crash_child() {
+        let Ok(path) = std::env::var("MGB_REGISTRY_TEST_EXPORT_SOURCE") else {
+            return;
+        };
+        let destination = std::env::var("MGB_REGISTRY_TEST_EXPORT_DESTINATION").unwrap();
+        ObservationStore::open_revision(Path::new(&path), 2)
+            .unwrap()
+            .export_revision(Path::new(&destination))
+            .unwrap();
+    }
+    #[test]
+    fn interrupted_snapshot_publication_can_retry_and_preserves_committed_data() {
+        for phase in ["snapshot_objects", "snapshot_catalog", "snapshot_synced"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("source/registry.sqlite");
+            let mut store = ObservationStore::create(&path, "UTC").unwrap();
+            let at = "2026-01-01T01:00:00".parse().unwrap();
+            store
+                .write_batch(&ObservationBatch {
+                    stations: vec![Station {
+                        station_id: "s".into(),
+                        provider_code: "ana".into(),
+                        station_code: "1".into(),
+                        name: "Station".into(),
+                        latitude: None,
+                        longitude: None,
+                    }],
+                    series: vec![ObservationSeries {
+                        series_id: "rain".into(),
+                        station_id: "s".into(),
+                        variable: "rain".into(),
+                        state: "raw".into(),
+                        unit: "mm".into(),
+                        interval_seconds: Some(3600),
+                        created_at: at,
+                    }],
+                    samples: vec![ObservationSample {
+                        series_id: "rain".into(),
+                        observed_at: at,
+                        value: Some(ObservationValue::RainMm(1.0)),
+                    }],
+                    ..Default::default()
+                })
+                .unwrap();
+            let destination = dir.path().join("snapshot/registry.sqlite");
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "store::observations::sqlite_tests::snapshot_crash_child",
+                    "--nocapture",
+                ])
+                .env("MGB_REGISTRY_TEST_EXPORT_SOURCE", &path)
+                .env("MGB_REGISTRY_TEST_EXPORT_DESTINATION", &destination)
+                .env("MGB_REGISTRY_TEST_CRASH", format!("2:{phase}"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(73));
+            let pinned = ObservationStore::open_revision(&path, 2).unwrap();
+            let retry = pinned.export_revision(&destination);
+            if phase == "snapshot_objects" {
+                retry.unwrap();
+            } else {
+                assert!(retry.is_err());
+            }
+            let exported = ObservationStore::open_revision(&destination, 2).unwrap();
+            let guard = exported.read_lock().unwrap();
+            assert_eq!(
+                exported
+                    .samples(&exported.manifest().unwrap(), "rain")
+                    .unwrap()[0]
+                    .value,
+                Some(ObservationValue::RainMm(1.0))
+            );
+            drop(guard);
+            let remaining: Vec<_> = fs::read_dir(destination.parent().unwrap())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            let cleaned = remaining.iter().all(|name| {
+                !name.starts_with(".observation-snapshot-") && !name.ends_with(".publication.toml")
+            });
+            assert!(cleaned);
+        }
+    }
+    #[test]
     fn transaction_crash_child() {
         let Ok(path) = std::env::var("MGB_REGISTRY_TEST_PATH") else {
             return;
@@ -1861,7 +2411,6 @@ mod sqlite_tests {
             request_end: Some(chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()),
             reference_time: "2026-01-01T01:00:00Z".into(),
             source_kind: "ana_csv".into(),
-            source_path: "downloads/ana/test/data.csv".into(),
             sha256: "0".repeat(64),
             byte_length: 1,
         };
@@ -1879,9 +2428,9 @@ mod sqlite_tests {
     }
     #[test]
     fn real_registry_process_crashes_preserve_atomic_data_coverage_and_provenance() {
-        for phase in ["metadata", "samples", "committed"] {
+        for phase in ["file", "metadata", "samples", "committed"] {
             let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("registry.sqlite");
+            let mut path = dir.path().join("workspace/registry.sqlite");
             let mut store = ObservationStore::create(&path, "UTC").unwrap();
             let at = "2026-01-01T01:00:00".parse().unwrap();
             store
@@ -1947,6 +2496,24 @@ mod sqlite_tests {
                 Some(ObservationValue::RainMm(if committed { -0.0 } else { 1.0 }))
             );
             drop(guard);
+            drop(store);
+            if phase == "file" {
+                let relocated = dir.path().join("relocated");
+                fs::rename(path.parent().unwrap(), &relocated).unwrap();
+                path = relocated.join("registry.sqlite");
+            }
+            let recovered = ObservationStore::open_writable(&path).unwrap();
+            assert_eq!(recovered.revision().unwrap(), if committed { 3 } else { 2 });
+            let objects: Vec<_> = fs::read_dir(path.parent().unwrap().join("objects/observed"))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            assert_eq!(objects.len(), if committed { 2 } else { 1 });
+            assert!(
+                objects
+                    .iter()
+                    .all(|p| p.extension().is_some_and(|e| e == "nc"))
+            );
         }
     }
     #[cfg(unix)]
@@ -2140,7 +2707,6 @@ mod sqlite_tests {
                     request_end: Some(at.date()),
                     reference_time: "2026-01-01T00:00:00Z".into(),
                     source_kind: "ana_xml".into(),
-                    source_path: "downloads/ana/a/source.xml".into(),
                     sha256: "a".repeat(64),
                     byte_length: 42,
                 }],
@@ -2184,7 +2750,7 @@ mod sqlite_tests {
             old.samples(&old.manifest().unwrap(), "rain").unwrap(),
             expected_samples
         );
-        let copy = dir.path().join("copy.sqlite");
+        let copy = dir.path().join("copy/registry.sqlite");
         old.export_revision(&copy).unwrap();
         assert_eq!(
             ObservationStore::open_revision(&copy, original)

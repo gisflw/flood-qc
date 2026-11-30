@@ -8,7 +8,7 @@ use std::path::{Component, Path};
 #[serde(deny_unknown_fields)]
 pub(crate) struct BundleManifest {
     pub run_id: String,
-    pub input_set_id: Option<String>,
+    pub has_inputs: bool,
     pub files: Vec<InputReference>,
 }
 

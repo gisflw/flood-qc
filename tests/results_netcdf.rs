@@ -46,7 +46,7 @@ fn basin() -> ResultSeries {
         precipitation_valid: vec![true, true, false, true],
         flow: vec![5., -1., 0., 0.],
         flow_valid: vec![true, true, false, true],
-        raw_level_cm: vec![i32::MIN, i32::MAX, 0, -1],
+        raw_level_m: vec![-21474836.48, 21474836.47, 0., -0.01],
         raw_level_valid: vec![true, true, false, true],
         provenance: provenance(),
     }
@@ -64,7 +64,7 @@ fn stations() -> StationResults {
     }
 }
 #[test]
-fn basin_integer_levels_and_float_masks_roundtrip_without_packing() {
+fn basin_unrounded_levels_and_float_masks_roundtrip_without_packing() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("basin.nc");
     let expected = basin();
@@ -73,7 +73,9 @@ fn basin_integer_levels_and_float_masks_roundtrip_without_packing() {
     assert_eq!(actual.timeline, expected.timeline);
     assert_eq!(actual.basins, expected.basins);
     assert_eq!(actual.time_segment, [0, 1]);
-    assert_eq!(actual.raw_level_cm, expected.raw_level_cm);
+    assert_eq!(actual.raw_level_m[..2], expected.raw_level_m[..2]);
+    assert!(actual.raw_level_m[2].is_nan());
+    assert_eq!(actual.raw_level_m[3], -0.01);
     assert_eq!(actual.raw_level_valid, expected.raw_level_valid);
     assert_eq!(actual.precipitation[1], 1.234567890123);
     assert!(actual.precipitation[2].is_nan());
@@ -83,11 +85,12 @@ fn basin_integer_levels_and_float_masks_roundtrip_without_packing() {
     assert_eq!(actual.flow[3], 0.);
     assert_eq!(actual.flow_valid, expected.flow_valid);
     let ds = terrio::multidim::open(path.to_str().unwrap()).unwrap();
-    assert_eq!(ds.array("raw_level").unwrap().info.data_type, DataType::I32);
+    assert_eq!(ds.array("raw_level").unwrap().info.data_type, DataType::F64);
     assert_eq!(ds.root.attributes["engine_sha256"], "a".repeat(64));
     assert_eq!(ds.root.attributes["snapshot_sha256"], "b".repeat(64));
     let mut bad = expected.clone();
-    bad.raw_level_cm[2] = 1;
+    bad.raw_level_m[2] = f64::NAN;
+    bad.raw_level_valid[2] = true;
     assert!(write_result_series(&dir.path().join("bad.nc"), &bad).is_err());
     let mut ds = ds;
     let index = ds
@@ -99,9 +102,9 @@ fn basin_integer_levels_and_float_masks_roundtrip_without_packing() {
     let info = ds.root.arrays[index].info.clone();
     ds.root.arrays[index] = Array::from_bytes(
         info,
-        [i32::MIN, i32::MAX, 1, -1]
+        [f64::NAN, 21474836.47, f64::NAN, -0.01]
             .into_iter()
-            .flat_map(i32::to_le_bytes)
+            .flat_map(f64::to_le_bytes)
             .collect(),
     )
     .unwrap();

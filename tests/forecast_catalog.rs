@@ -51,8 +51,13 @@ fn revised_forecasts_keep_previous_versions() {
             processing: serde_json::json!({"normalization":settings}),
         },
     };
-    let root = std::path::Path::new("assets/forecasts");
-    let mut c = ForecastCatalog::open(dir.path(), root, root).unwrap();
+    let root = std::path::Path::new("assets/registry.sqlite");
+    let mut c = ForecastCatalog::open(
+        dir.path(),
+        root,
+        std::path::Path::new("assets/objects/forecast"),
+    )
+    .unwrap();
     let mut bad_source = source.clone();
     bad_source.byte_length = 7;
     assert!(c.register_native(&src, &bad_source, &native).is_err());
@@ -83,7 +88,13 @@ fn revised_forecasts_keep_previous_versions() {
     assert_eq!(c.load_native(&first.asset_id).unwrap().1.values, [3.]);
     assert_eq!(c.load_native(&second.asset_id).unwrap().1.values, [4.]);
     assert!(dir.path().join(&first.native_artifact).exists());
-    assert!(dir.path().join(&first.retained_source).exists());
+    assert!(
+        dir.path()
+            .join("assets/objects/forecast")
+            .read_dir()
+            .unwrap()
+            .all(|e| e.unwrap().path().extension().is_some_and(|e| e == "nc"))
+    );
     assert_eq!(
         c.register_native_force(&src, &revised, &updated)
             .unwrap()
@@ -122,8 +133,13 @@ fn canonical_snapshot_contains_native_and_inline_selection() {
         },
     };
     write_grid_series(&input, &native).unwrap();
-    let root = std::path::Path::new("assets/forecasts");
-    let mut catalog = ForecastCatalog::open(dir.path(), root, root).unwrap();
+    let root = std::path::Path::new("assets/registry.sqlite");
+    let mut catalog = ForecastCatalog::open(
+        dir.path(),
+        root,
+        std::path::Path::new("assets/objects/forecast"),
+    )
+    .unwrap();
     let metadata = CanonicalForecastMetadata {
         provider: "local".into(),
         model: "model".into(),
@@ -158,24 +174,26 @@ fn canonical_snapshot_contains_native_and_inline_selection() {
         )
         .unwrap();
     assert_eq!(selected[0].0.asset_id, asset.asset_id);
-    std::fs::copy(
-        dir.path().join(&asset.native_artifact),
-        snapshot_catalog.join(&asset.asset_id).join("native.nc"),
+    let reopened = ForecastCatalog::open_read_only(
+        &snapshot,
+        std::path::Path::new("sources/forecasts/registry.sqlite"),
     )
     .unwrap();
-    let reopened =
-        ForecastCatalog::open_read_only(&snapshot, std::path::Path::new("sources/forecasts"))
-            .unwrap();
     assert_eq!(reopened.load_native(&asset.asset_id).unwrap().1, native);
 }
 
 #[test]
-fn pruning_keeps_all_registrations_in_the_latest_forecast_cycle() {
+fn explicit_pruning_reclaims_only_unselected_forecasts() {
     use mgb_ops::store::{CanonicalForecastMetadata, write_grid_series};
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("config.toml"), "[run]\ntime_zone='UTC'\n").unwrap();
-    let root = std::path::Path::new("assets/objects/forecasts");
-    let mut catalog = ForecastCatalog::open(dir.path(), root, root).unwrap();
+    let root = std::path::Path::new("assets/registry.sqlite");
+    let mut catalog = ForecastCatalog::open(
+        dir.path(),
+        root,
+        std::path::Path::new("assets/objects/forecast"),
+    )
+    .unwrap();
     let mut assets = Vec::new();
     for (day, value) in [(1, 1.0), (2, 2.0), (2, 3.0)] {
         let cycle = Utc.with_ymd_and_hms(2026, 1, day, 0, 0, 0).unwrap();
@@ -219,12 +237,17 @@ fn pruning_keeps_all_registrations_in_the_latest_forecast_cycle() {
     }
     let before = "2099-01-01T00:00:00Z";
     let preview = mgb_ops::app::prune_workspace_history(dir.path(), before, false).unwrap();
-    assert_eq!(preview.members, [root.join(&assets[0].asset_id)]);
-    assert!(dir.path().join(&assets[0].native_artifact).is_file());
+    assert_eq!(preview.members.len(), 3);
+    assert!(
+        assets
+            .iter()
+            .all(|a| dir.path().join(&a.native_artifact).is_file())
+    );
     mgb_ops::app::prune_workspace_history(dir.path(), before, true).unwrap();
-    assert!(!dir.path().join(&assets[0].native_artifact).exists());
-    assert_eq!(catalog.asset_choices().unwrap().len(), 2);
-    for asset in &assets[1..] {
-        assert!(catalog.load_native(&asset.asset_id).is_ok());
-    }
+    assert!(
+        assets
+            .iter()
+            .all(|a| !dir.path().join(&a.native_artifact).exists())
+    );
+    assert!(catalog.asset_choices().unwrap().is_empty());
 }

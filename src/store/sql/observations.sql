@@ -39,14 +39,17 @@ CREATE TABLE observation_series (
            (variable='level' AND unit='cm' AND interval_seconds IS NULL))
 );
 CREATE INDEX observation_series_selection ON observation_series(station_id, variable, state, created_at);
-CREATE TABLE observation_sample (
+CREATE TABLE observation_dataset (
+    object_id TEXT PRIMARY KEY,
     series_id TEXT NOT NULL REFERENCES observation_series(series_id),
-    observed_at TEXT NOT NULL,
     revision INTEGER NOT NULL REFERENCES observation_revision(id),
-    value NUMERIC CHECK (value IS NULL OR typeof(value) IN ('integer', 'real')),
-    PRIMARY KEY (series_id, observed_at, revision)
+    first_at TEXT NOT NULL,
+    last_at TEXT NOT NULL,
+    sha256 TEXT NOT NULL CHECK (length(sha256)=64),
+    byte_length INTEGER NOT NULL CHECK (byte_length>0),
+    CHECK (first_at<=last_at)
 );
-CREATE INDEX observation_sample_time ON observation_sample(observed_at, series_id, revision);
+CREATE INDEX observation_dataset_selection ON observation_dataset(series_id, first_at, last_at, revision);
 CREATE TABLE observation_replacement (
     replacement_id TEXT NOT NULL,
     revision INTEGER NOT NULL REFERENCES observation_revision(id),
@@ -133,10 +136,78 @@ CREATE TABLE acquisition_source (
     request_end TEXT,
     reference_time TEXT NOT NULL,
     source_kind TEXT NOT NULL,
-    source_path TEXT NOT NULL,
     sha256 TEXT NOT NULL,
     byte_length INTEGER NOT NULL CHECK (byte_length >= 0),
     CHECK (rain+flow+level > 0),
     CHECK ((request_start IS NULL AND request_end IS NULL) OR
            (request_start IS NOT NULL AND request_end IS NOT NULL AND request_start<=request_end))
+);
+CREATE TABLE forecast_asset (
+    asset_id TEXT PRIMARY KEY,
+    source_id TEXT NOT NULL,
+    registered_at TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    product TEXT NOT NULL,
+    cycle_utc TEXT NOT NULL,
+    file_name TEXT NOT NULL UNIQUE,
+    native_sha256 TEXT NOT NULL CHECK(length(native_sha256)=64),
+    native_byte_length INTEGER NOT NULL CHECK(native_byte_length>0),
+    source_format TEXT NOT NULL CHECK(source_format IN ('grib2','netcdf')),
+    source_sha256 TEXT NOT NULL CHECK(length(source_sha256)=64),
+    source_byte_length INTEGER NOT NULL CHECK(source_byte_length>0),
+    operation_timezone TEXT NOT NULL,
+    valid_from TEXT NOT NULL,
+    valid_to TEXT NOT NULL,
+    crop_west REAL NOT NULL,
+    crop_south REAL NOT NULL,
+    crop_east REAL NOT NULL,
+    crop_north REAL NOT NULL,
+    grid_resolution REAL NOT NULL CHECK(grid_resolution>0),
+    CHECK(valid_from<valid_to),
+    CHECK(crop_west<crop_east AND crop_south<crop_north)
+);
+CREATE INDEX forecast_product_cycle ON forecast_asset(provider,model,product,cycle_utc,registered_at);
+CREATE TABLE forecast_coordinate (
+    asset_id TEXT NOT NULL REFERENCES forecast_asset(asset_id),
+    axis TEXT NOT NULL CHECK(axis IN ('latitude','longitude')),
+    position INTEGER NOT NULL CHECK(position>=0),
+    value REAL NOT NULL,
+    PRIMARY KEY(asset_id,axis,position)
+);
+
+CREATE TABLE registered_object (
+    object_id TEXT PRIMARY KEY,
+    collection TEXT NOT NULL CHECK(collection IN ('observed','model')),
+    file_name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    provider TEXT,
+    variable TEXT,
+    units TEXT,
+    operation_timezone TEXT,
+    first_at TEXT,
+    last_at TEXT,
+    sha256 TEXT NOT NULL CHECK(length(sha256)=64),
+    byte_length INTEGER NOT NULL CHECK(byte_length>0),
+    registered_at TEXT NOT NULL,
+    UNIQUE(collection,file_name),
+    CHECK((first_at IS NULL AND last_at IS NULL) OR first_at<=last_at)
+);
+CREATE INDEX registered_object_kind ON registered_object(collection,kind,provider,variable,first_at,last_at);
+CREATE TABLE registered_object_source (
+    object_id TEXT NOT NULL REFERENCES registered_object(object_id),
+    position INTEGER NOT NULL CHECK(position>=0),
+    provider TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    sha256 TEXT NOT NULL CHECK(length(sha256)=64),
+    byte_length INTEGER NOT NULL CHECK(byte_length>0),
+    request_start TEXT,
+    request_end TEXT,
+    PRIMARY KEY(object_id,position)
+);
+-- Populated only in independent portable metadata catalogs. The run record
+-- selects and checksums each payload; these rows preserve its dataset identity.
+CREATE TABLE dataset_member (
+    path TEXT PRIMARY KEY,
+    object_id TEXT NOT NULL REFERENCES registered_object(object_id)
 );

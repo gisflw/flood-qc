@@ -23,11 +23,8 @@ fn acquisition_text(
             if let Some(error) = &station.error {
                 writeln!(out, "  {error}")?;
             }
-            if let Some(path) = &station.csv {
-                writeln!(out, "  {}", path.display())?;
-            }
-            for path in &station.raw_xml {
-                writeln!(out, "  {}", path.display())?;
+            if let Some(revision) = station.canonical_revision {
+                writeln!(out, "  Registered observation revision: {revision}")?;
             }
         }
     }
@@ -46,10 +43,7 @@ fn acquisition_text(
                 "registered"
             };
             writeln!(out, "{:?} {action} {cycle}", forecast.provider)?;
-            for path in [&forecast.retained_source, &forecast.native_artifact]
-                .into_iter()
-                .flatten()
-            {
+            for path in [&forecast.native_artifact].into_iter().flatten() {
                 writeln!(out, "  {}", path.display())?;
             }
         }

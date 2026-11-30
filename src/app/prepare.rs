@@ -232,15 +232,17 @@ pub(super) fn capture_workspace(
             control,
         )?;
         let files = collect_inputs(&output).map_err(|e| source_error(&output, e))?;
-        let manifest = crate::store::InputSetManifest {
+        let mut manifest = crate::store::InputSetManifest {
             objects: Vec::new(),
             observation_snapshot: None,
+            metadata_snapshots: Vec::new(),
             id,
             created_at: chrono::Utc::now().to_rfc3339(),
             engine: captured.recipe.engine_identity.clone(),
             recipe: captured.recipe.clone(),
             files,
         };
+        manifest.split_metadata();
         crate::store::write_cache_json(&output.join("input-set.toml"), &manifest)
             .map_err(|e| source_error(&output, e))?;
         let manifest_sha256 = digest_file(&output.join("input-set.toml"))
@@ -364,6 +366,7 @@ pub fn prepare_controlled(
 }
 
 struct CapturedSources {
+    children: Vec<(String, ValidatedRequest, CapturedSources)>,
     geometry: BasinGeometry,
     inputs: ObservationInputs,
     source_replacements: Vec<ObservationReplacement>,
@@ -403,6 +406,14 @@ fn capture_sources(
     }
     let soil_identity = super::additional::soil_identity(doc.calibration.as_ref())
         .map_err(|e| source_error(request_path, e))?;
+    if accepted
+        .document
+        .scenarios
+        .iter()
+        .any(|s| s.inputs.is_some())
+    {
+        return capture_independent(stage, workspace, accepted, request_path, control);
+    }
     control.check()?;
     let selection = ObservationSelection {
         provider_codes: doc.observed.provider_codes.clone(),
@@ -560,13 +571,56 @@ fn capture_sources(
             ));
         }
     }
-    // Retain the exact canonical revision; values are resolved only through this pin.
+    let origin = (!workspace_selection).then(|| crate::store::ObservationOrigin {
+        registry_id: store
+            .registry_id()
+            .expect("registry identity was validated"),
+        revision: observation_revision,
+    });
+    let mut registry_id = store
+        .registry_id()
+        .map_err(|error| source_error(&doc.observed.path, error))?;
     if !workspace_selection {
-        let pinned = ObservationStore::open_revision(&doc.observed.path, observation_revision)
-            .map_err(|e| source_error(&doc.observed.path, e))?;
-        pinned
-            .export_revision(&stage.join("sources/observations.sqlite"))
-            .map_err(|e| source_error(stage, e))?;
+        super::workspace::initialize_assets(
+            workspace,
+            accepted
+                .document
+                .time_zone
+                .parse()
+                .map_err(|error| source_error(stage, error))?,
+        )
+        .map_err(|error| source_error(workspace, error))?;
+        let target = super::observation_assets(workspace);
+        let mut registered = ObservationStore::open_writable(&target)
+            .map_err(|error| source_error(&target, error))?;
+        observation_revision = registered
+            .register_canonical_batch(
+                &crate::store::ObservationBatch {
+                    stations: inputs.stations.clone(),
+                    series: inputs.series.clone(),
+                    samples: inputs.samples.clone(),
+                    replacements: Vec::new(),
+                    offsets: offsets.clone(),
+                },
+                &[],
+            )
+            .map_err(|error| source_error(&target, error))?;
+        if !precipitation_flags.is_empty() {
+            let (excluded, revision) = registered
+                .replace_precipitation_flags_for_revision(
+                    observation_revision,
+                    &selected_ids,
+                    &accepted.historical,
+                    &precipitation_flags,
+                    &inputs.samples,
+                )
+                .map_err(|error| source_error(&target, error))?;
+            inputs.excluded_rain = excluded;
+            observation_revision = revision;
+        }
+        registry_id = registered
+            .registry_id()
+            .map_err(|error| source_error(&target, error))?;
     }
     control.check()?;
     let selections: Vec<_> = doc
@@ -588,9 +642,8 @@ fn capture_sources(
         let origin = doc
             .forecasts
             .catalog
-            .parent()
-            .and_then(Path::parent)
-            .filter(|root| root.join("input-set.toml").is_file())
+            .ancestors()
+            .find(|root| root.join("input-set.toml").is_file())
             .unwrap_or(workspace);
         let catalog = ForecastCatalog::open_read_only(origin, &doc.forecasts.catalog)
             .map_err(|e| source_error(&doc.forecasts.catalog, e))?;
@@ -598,29 +651,15 @@ fn capture_sources(
         let selected = catalog
             .snapshot_selected_values(&destination, &selections)
             .map_err(|e| source_error(&doc.forecasts.catalog, e))?;
-        for (asset, _) in &selected {
-            let target = destination.join(&asset.asset_id).join("native.nc");
-            if !target.exists() {
-                let source = origin.join(&asset.native_artifact);
-                copy_staged_tree(&source, &target).map_err(|e| source_error(&source, e))?;
-                if digest_file(&target).map_err(|e| source_error(&target, e))?
-                    != catalog
-                        .native_identity(&asset.asset_id)
-                        .map_err(|e| source_error(&source, e))?
-                    || digest_file(&source).map_err(|e| source_error(&source, e))?
-                        != digest_file(&target).map_err(|e| source_error(&target, e))?
-                {
-                    return Err(source_error(
-                        &source,
-                        "native forecast changed while copied",
-                    ));
-                }
-            }
-        }
         selected.into_iter()
     };
-    copy_staged_tree(&doc.engine.input_dir, &stage.join("baseline/Input"))
-        .map_err(|e| source_error(&doc.engine.input_dir, e))?;
+    crate::model::stage_baseline(
+        crate::model::definition(&doc.engine.definition).map_err(|e| source_error(stage, e))?,
+        &doc.engine.input_dir,
+        &doc.geometry.mini_gtp,
+        &stage.join("baseline/Input"),
+    )
+    .map_err(|e| source_error(&doc.engine.input_dir, e))?;
     let stage_input = stage.join("baseline/Input");
     let soil = doc
         .calibration
@@ -628,14 +667,21 @@ fn capture_sources(
         .and_then(|selection| selection.soil.as_deref());
     if edited_geometry || soil.is_some() {
         crate::model::install_calibration(
+            crate::model::definition(&doc.engine.definition).map_err(|e| source_error(stage, e))?,
             &stage_input,
             edited_geometry.then_some(doc.geometry.mini_gtp.as_path()),
             soil,
         )
         .map_err(|e| source_error(&stage_input, e))?;
         if edited_geometry
-            && digest_file(&stage_input.join("Cell.hig"))
-                .map_err(|e| source_error(&stage_input, e))?
+            && digest_file(
+                &stage_input.join(
+                    &crate::model::definition(&doc.engine.definition)
+                        .map_err(|e| source_error(stage, e))?
+                        .geometry,
+                ),
+            )
+            .map_err(|e| source_error(&stage_input, e))?
                 != geometry_digest
         {
             return Err(source_error(
@@ -644,8 +690,14 @@ fn capture_sources(
             ));
         }
         if let Some(expected) = soil_identity {
-            let actual = digest_file(&stage_input.join("paruso.hig"))
-                .map_err(|e| source_error(&stage_input, e))?;
+            let actual = digest_file(
+                &stage_input.join(
+                    &crate::model::definition(&doc.engine.definition)
+                        .map_err(|e| source_error(stage, e))?
+                        .soil,
+                ),
+            )
+            .map_err(|e| source_error(&stage_input, e))?;
             if actual != expected {
                 return Err(source_error(
                     &stage_input,
@@ -655,9 +707,14 @@ fn capture_sources(
         }
     }
     control.check()?;
-    let baseline_geometry =
-        crate::model::read_basin_geometry(&stage.join("baseline/Input/MINI.gtp"))
-            .map_err(|e| source_error(stage, e))?;
+    let baseline_geometry = crate::model::read_basin_geometry(
+        &stage_input.join(
+            &crate::model::definition(&doc.engine.definition)
+                .map_err(|e| source_error(stage, e))?
+                .geometry,
+        ),
+    )
+    .map_err(|e| source_error(stage, e))?;
     if geometry.mini_ids != baseline_geometry.mini_ids
         || geometry.longitudes != baseline_geometry.longitudes
         || geometry.latitudes != baseline_geometry.latitudes
@@ -670,6 +727,7 @@ fn capture_sources(
     let imerg = capture_imerg(workspace, stage, accepted)?;
     let mut document = doc.clone();
     document.observed.revision = Some(observation_revision);
+    document.observed.path = super::observation_assets(workspace);
     let (engine_sha256, engine_size) =
         digest_file(&doc.engine.executable).map_err(|e| source_error(&doc.engine.executable, e))?;
     let engine_reference = crate::store::InputReference {
@@ -679,13 +737,11 @@ fn capture_sources(
         size: engine_size,
     };
     let recipe = ExecutionRecipe {
-        observation_registry_id: Some(
-            store
-                .registry_id()
-                .map_err(|e| source_error(&doc.observed.path, e))?,
-        ),
+        scenario_inputs: std::collections::BTreeMap::new(),
+        observation_registry_id: Some(registry_id),
         engine_identity: engine_reference,
-        input_set_id: None,
+        registered_inputs: Vec::new(),
+        observed_origin: origin,
         document,
         selected_series: inputs.series.clone(),
         selected_stations: inputs.stations.clone(),
@@ -698,14 +754,132 @@ fn capture_sources(
         registered_replacements: source_replacements.clone(),
         omp_threads: doc.engine.omp_threads,
     };
-    write_json(&stage.join("sources/recipe.toml"), &recipe)?;
+    let children = Vec::new();
     Ok(CapturedSources {
+        children,
         geometry,
         inputs,
         source_replacements,
         forecasts: selected_forecasts.collect(),
         recipe,
         imerg,
+    })
+}
+
+fn capture_independent(
+    stage: &Path,
+    workspace: &Path,
+    accepted: &ValidatedRequest,
+    request_path: &Path,
+    control: &super::OperationControl,
+) -> Result<CapturedSources, OperationError> {
+    let doc = &accepted.document;
+    let mut children = Vec::new();
+    let mut recipes = std::collections::BTreeMap::new();
+    for scenario in &doc.scenarios {
+        control.check()?;
+        let overrides = scenario
+            .inputs
+            .as_ref()
+            .ok_or_else(|| source_error(stage, "unresolved scenario inputs"))?;
+        let mut child_doc = doc.clone();
+        overrides.apply(&mut child_doc);
+        let mut chosen = scenario.clone();
+        chosen.inputs = None;
+        let mut chain = Vec::new();
+        let mut current = scenario;
+        loop {
+            chain.push(current);
+            if let Some(base) = &current.base {
+                current = doc
+                    .scenarios
+                    .iter()
+                    .find(|s| &s.id == base)
+                    .ok_or_else(|| source_error(stage, "missing scenario ancestor"))?;
+            } else {
+                break;
+            }
+        }
+        chosen.asset_id = current.asset_id.clone();
+        chosen.base = None;
+        chosen.edits = chain.iter().rev().flat_map(|s| s.edits.clone()).collect();
+        child_doc.scenarios = vec![chosen.clone()];
+        let bytes = toml::to_string(&child_doc)
+            .map_err(|e| source_error(stage, e))?
+            .into_bytes();
+        let child = resolve_request(
+            workspace,
+            validate_document(child_doc, bytes).map_err(|e| source_error(stage, e))?,
+        )
+        .map_err(|e| source_error(stage, e))?;
+        let child_root = stage.join("scenario-inputs").join(&scenario.id);
+        fs::create_dir_all(child_root.join("sources")).map_err(|e| source_error(stage, e))?;
+        fs::create_dir(child_root.join("baseline")).map_err(|e| source_error(stage, e))?;
+        let frozen = capture_sources(
+            &child_root,
+            workspace,
+            &child,
+            overrides.replacements.clone(),
+            request_path,
+            Some(vec![crate::store::ResolvedScenario {
+                forecast: chosen.asset_id.clone(),
+                base: None,
+                edits: chosen.edits.clone(),
+            }]),
+            control,
+        )?;
+        if digest_file(&doc.engine.executable).map_err(|e| source_error(stage, e))?
+            != (
+                frozen.recipe.engine_identity.sha256.clone(),
+                frozen.recipe.engine_identity.size,
+            )
+        {
+            return Err(source_error(
+                stage,
+                "scenarios in one experiment must use the same installed engine",
+            ));
+        }
+        recipes.insert(scenario.id.clone(), Box::new(frozen.recipe.clone()));
+        children.push((scenario.id.clone(), child, frozen));
+    }
+    let mut recipe = children
+        .first()
+        .ok_or_else(|| source_error(stage, "no scenarios"))?
+        .2
+        .recipe
+        .clone();
+    let geometry = children[0].2.geometry.clone();
+    recipe.document = doc.clone();
+    for scenario in &mut recipe.document.scenarios {
+        scenario.inputs = None;
+    }
+    recipe.scenario_inputs = recipes;
+    recipe.observation_registry_id = None;
+    recipe.observed_origin = None;
+    recipe.selected_series.clear();
+    recipe.selected_stations.clear();
+    recipe.selected_station_ids.clear();
+    recipe.offsets.clear();
+    recipe.registered_replacements.clear();
+    recipe.replacement_values.clear();
+    recipe.workspace_scenarios = Some(
+        doc.scenarios
+            .iter()
+            .map(|s| crate::store::ResolvedScenario {
+                forecast: s.asset_id.clone(),
+                base: s.base.clone(),
+                edits: s.edits.clone(),
+            })
+            .collect(),
+    );
+    Ok(CapturedSources {
+        children,
+        geometry,
+        inputs: ObservationInputs::default(),
+        source_replacements: Vec::new(),
+        forecasts: Vec::new(),
+        recipe,
+        imerg: None,
     })
 }
 
@@ -719,7 +893,28 @@ fn materialize_sources(
     durable: bool,
 ) -> Result<PreparationReport, OperationError> {
     let doc = &accepted.document;
+    if captured.recipe.observation_registry_id.is_none()
+        && !captured.recipe.scenario_inputs.is_empty()
+    {
+        let CapturedSources {
+            children, recipe, ..
+        } = captured;
+        for (id, child, frozen) in children {
+            let root = stage.join("scenario-inputs").join(id);
+            for path in ["forcing", "checkpoints", "checkpoints/forecast"] {
+                fs::create_dir_all(root.join(path)).map_err(|e| source_error(stage, e))?;
+            }
+            materialize_sources(&root, &child, frozen, request_path, control, false)?;
+        }
+        copy_staged_tree(
+            &accepted.document.engine.executable,
+            &stage.join(crate::store::PREPARED_ENGINE),
+        )
+        .map_err(|e| source_error(stage, e))?;
+        return finish_preparation(stage, accepted, recipe, request_path, control, durable);
+    }
     let CapturedSources {
+        children,
         geometry,
         inputs,
         source_replacements,
@@ -791,6 +986,20 @@ fn materialize_sources(
     let mut working_scenarios = std::collections::HashMap::new();
     control.check()?;
     for (index, scenario) in doc.scenarios.iter().enumerate() {
+        if accepted.forecast.bounds.is_empty() {
+            if scenario.asset_id.is_some() || !scenario.edits.is_empty() {
+                return Err(source_error(
+                    request_path,
+                    "forecast inputs require a forecast interpretation interval",
+                ));
+            }
+            write_basin_forcing(
+                &stage.join("forcing").join(format!("{}.nc", scenario.id)),
+                &observed.basin,
+            )
+            .map_err(|error| source_error(stage, error))?;
+            continue;
+        }
         let selected = if scenario.asset_id.is_some() {
             Some(
                 selected_forecasts
@@ -875,6 +1084,25 @@ fn materialize_sources(
     }
     super::additional::check_engine(doc, &staged_engine)
         .map_err(|e| source_error(&doc.engine.executable, e))?;
+    for (id, child, frozen) in children {
+        let child_root = stage.join("scenario-inputs").join(id);
+        for path in ["forcing", "checkpoints", "checkpoints/forecast"] {
+            fs::create_dir_all(child_root.join(path)).map_err(|e| source_error(stage, e))?;
+        }
+        materialize_sources(&child_root, &child, frozen, request_path, control, false)?;
+    }
+    finish_preparation(stage, accepted, recipe, request_path, control, durable)
+}
+
+fn finish_preparation(
+    stage: &Path,
+    accepted: &ValidatedRequest,
+    recipe: ExecutionRecipe,
+    request_path: &Path,
+    control: &super::OperationControl,
+    durable: bool,
+) -> Result<PreparationReport, OperationError> {
+    let doc = &accepted.document;
     let mut inputs = collect_inputs(stage).map_err(|e| source_error(stage, e))?;
     inputs.retain(|file| file.path != Path::new("input-set.toml"));
     let scenarios = doc
@@ -890,8 +1118,7 @@ fn materialize_sources(
             error: None,
             stdout: None,
             stderr: None,
-            basin_result: None,
-            station_result: None,
+            simulation_result: None,
         })
         .collect();
     let manifest = OperationManifest {
@@ -954,6 +1181,15 @@ pub(super) fn materialize_input_root(
             field: e.field,
             message: e.message,
         })?;
+    if recipe.observation_registry_id.is_none() && !recipe.scenario_inputs.is_empty() {
+        fs::create_dir_all(root.join("baseline")).map_err(|e| source_error(root, e))?;
+        copy_staged_tree(
+            &accepted.document.engine.executable,
+            &root.join(crate::store::PREPARED_ENGINE),
+        )
+        .map_err(|e| source_error(root, e))?;
+        return finish_preparation(root, &accepted, recipe, root, control, false);
+    }
     let doc = &accepted.document;
     let geometry = crate::model::read_basin_geometry(&doc.geometry.mini_gtp)
         .map_err(|e| source_error(&doc.geometry.mini_gtp, e))?;
@@ -1021,6 +1257,7 @@ pub(super) fn materialize_input_root(
         }
     }
     let captured = CapturedSources {
+        children: Vec::new(),
         geometry,
         inputs,
         source_replacements,

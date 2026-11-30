@@ -142,30 +142,28 @@ fn edit_line(bytes: &[u8], headers: &[&[u8]], fields: &[String]) -> Result<Vec<u
 }
 
 fn write_metadata_inner(
+    files: &super::EngineDefinition,
     input: &Path,
     first: NaiveDateTime,
-    forecast_first: NaiveDateTime,
     total: usize,
-    horizon: usize,
     basins: &BasinGeometry,
 ) -> Result<(), InputFailure> {
-    if first.minute() != 0
-        || first.second() != 0
-        || forecast_first.minute() != 0
-        || forecast_first.second() != 0
-        || total == 0
-        || horizon >= total
-    {
+    if first.minute() != 0 || first.second() != 0 || first.nanosecond() != 0 || total == 0 {
         return Err("invalid engine timing".into());
     }
-    let mini = read_basin_geometry_inner(&input.join("MINI.gtp"))?;
+    let startup = first
+        .checked_add_signed(chrono::Duration::hours(
+            i64::try_from(total).map_err(|_| "simulation interval overflow")?,
+        ))
+        .ok_or("simulation interval exceeds the supported calendar")?;
+    let mini = read_basin_geometry_inner(&input.join(&files.geometry))?;
     if mini.mini_ids != basins.mini_ids
         || mini.longitudes != basins.longitudes
         || mini.latitudes != basins.latitudes
     {
         return Err("MINI geometry mismatch".into());
     }
-    let par_path = input.join("PARHIG.hig");
+    let par_path = input.join(&files.controls);
     let par = fs::read(&par_path).map_err(|error| InputFailure::Io(error.to_string()))?;
     let par = edit_line(
         &par,
@@ -178,49 +176,30 @@ fn write_metadata_inner(
         ],
     )?;
     let par = edit_line(&par, &[b"NT", b"DT"], &[total.to_string(), "3600.".into()])?;
-    let meta_path = input.join("Previsao.meta");
-    let meta = fs::read(&meta_path).map_err(|error| InputFailure::Io(error.to_string()))?;
-    let lines: Vec<_> = meta.split(|byte| *byte == b'\n').collect();
-    let matches: Vec<_> = lines
+    // This build always parses its startup file, regardless of ICALIB. Keep the
+    // engine's forecast branch empty by placing its zero horizon after the axis.
+    let mut startup_control = format!(
+        "!Metadados de Arquivo de Previsao de Chuva\n!Projeto\nOrdinary simulation\n\n!Nome do Arquivo Binario\nunused.mgb\n\n!Data de Inicio\n!ANO   MES   DIA  HORA   HORIZ(NT)\n{:4} {:5} {:5} {:5} {:7}\n\n!Numero de Mini-Bacias\n{}\n\n!Lista de coordenadas dos centroides\n! IC LAT_dg LONG_dg\n",
+        startup.year(),
+        startup.month(),
+        startup.day(),
+        startup.hour(),
+        0,
+        basins.mini_ids.len(),
+    );
+    use std::fmt::Write as _;
+    for ((mini, lat), lon) in basins
+        .mini_ids
         .iter()
-        .enumerate()
-        .filter(|(_, line)| {
-            line.windows(b"NUMERO DE MINI-BACIAS".len())
-                .any(|word| word.eq_ignore_ascii_case(b"NUMERO DE MINI-BACIAS"))
-        })
-        .map(|(index, _)| index)
-        .collect();
-    if matches.len() != 1 {
-        return Err("invalid forecast basin header".into());
+        .zip(&basins.latitudes)
+        .zip(&basins.longitudes)
+    {
+        writeln!(&mut startup_control, "{mini} {lat:.8} {lon:.8}")
+            .map_err(|error| error.to_string())?;
     }
-    let basin_line = lines
-        .iter()
-        .skip(matches[0] + 1)
-        .find(|line| {
-            let value = line.trim_ascii();
-            !value.is_empty() && value[0] != b'!'
-        })
-        .ok_or("missing forecast basin count")?;
-    let basin_count = std::str::from_utf8(basin_line.trim_ascii())
-        .map_err(|_| "invalid forecast basin count")?
-        .parse::<usize>()
-        .map_err(|_| "invalid forecast basin count")?;
-    if basin_count != basins.mini_ids.len() {
-        return Err("forecast basin count mismatch".into());
-    }
-    let meta = edit_line(
-        &meta,
-        &[b"HORIZ(NT)"],
-        &[
-            forecast_first.year().to_string(),
-            forecast_first.month().to_string(),
-            forecast_first.day().to_string(),
-            forecast_first.hour().to_string(),
-            horizon.to_string(),
-        ],
-    )?;
     fs::write(par_path, par).map_err(|error| InputFailure::Io(error.to_string()))?;
-    fs::write(meta_path, meta).map_err(|error| InputFailure::Io(error.to_string()))?;
+    fs::write(input.join(&files.startup_controls), startup_control)
+        .map_err(|error| InputFailure::Io(error.to_string()))?;
     Ok(())
 }
 
@@ -233,14 +212,13 @@ pub(crate) fn write_rainfall(path: &Path, forcing: &BasinForcing) -> Result<(), 
         .map_err(|error| error.classify(super::ModelError::InvalidForcing))
 }
 pub(crate) fn write_metadata(
+    files: &super::EngineDefinition,
     input: &Path,
     first: NaiveDateTime,
-    forecast_first: NaiveDateTime,
     total: usize,
-    horizon: usize,
     basins: &BasinGeometry,
 ) -> Result<(), super::ModelError> {
-    write_metadata_inner(input, first, forecast_first, total, horizon, basins)
+    write_metadata_inner(files, input, first, total, basins)
         .map_err(|error| error.classify(super::ModelError::InvalidTiming))
 }
 

@@ -82,8 +82,10 @@ pub struct PreparationDocument {
     pub step_seconds: u32,
     pub historical_first_end: String,
     pub historical_last_end: String,
-    pub forecast_first_end: String,
-    pub forecast_last_end: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast_first_end: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast_last_end: Option<String>,
     pub observed: ObservedDocument,
     pub geometry: GeometryDocument,
     pub grid: GridDocument,
@@ -192,10 +194,16 @@ pub struct LevelsDocument {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineDocument {
+    #[serde(default = "default_engine_definition")]
+    pub definition: String,
     pub executable: PathBuf,
     pub input_dir: PathBuf,
     pub omp_threads: usize,
 }
+fn default_engine_definition() -> String {
+    "regional-rsh".into()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForecastsDocument {
@@ -211,6 +219,103 @@ pub struct ScenarioDocument {
     pub base: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edits: Vec<ScenarioGridEdit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<ScenarioInputs>,
+}
+
+/// Explicit overrides of experiment defaults. Forecast ancestry only composes
+/// grid edits; scientific input selections belong to the named scenario.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScenarioInputs {
+    pub observed: Option<ObservedDocument>,
+    pub geometry: Option<GeometryDocument>,
+    pub grid: Option<GridDocument>,
+    pub interpolation: Option<InterpolationDocument>,
+    pub qc: Option<PrecipitationQcPolicy>,
+    pub levels: Option<LevelsDocument>,
+    pub engine: Option<EngineDocument>,
+    pub forcing: Option<ForcingDocument>,
+    pub calibration: Option<CalibrationDocument>,
+    pub hot_start: Option<HotStartDocument>,
+    pub replacements: Option<Vec<crate::store::ObservationReplacement>>,
+    pub disable_forcing: bool,
+    pub disable_calibration: bool,
+    pub disable_hot_start: bool,
+}
+impl ScenarioInputs {
+    pub fn resolved(
+        document: &PreparationDocument,
+        replacements: Option<Vec<crate::store::ObservationReplacement>>,
+    ) -> Self {
+        Self {
+            observed: Some(document.observed.clone()),
+            geometry: Some(document.geometry.clone()),
+            grid: Some(document.grid.clone()),
+            interpolation: Some(document.interpolation.clone()),
+            qc: Some(document.qc.clone()),
+            levels: Some(document.levels.clone()),
+            engine: Some(document.engine.clone()),
+            forcing: document.forcing.clone(),
+            calibration: document.calibration.clone(),
+            hot_start: document.hot_start.clone(),
+            replacements,
+            disable_forcing: document.forcing.is_none(),
+            disable_calibration: document.calibration.is_none(),
+            disable_hot_start: document.hot_start.is_none(),
+        }
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if (self.disable_forcing && self.forcing.is_some())
+            || (self.disable_calibration && self.calibration.is_some())
+            || (self.disable_hot_start && self.hot_start.is_some())
+        {
+            Err("scenario input cannot be both disabled and selected".into())
+        } else {
+            Ok(())
+        }
+    }
+    pub fn apply(&self, document: &mut PreparationDocument) {
+        if self.disable_forcing {
+            document.forcing = None;
+        }
+        if self.disable_calibration {
+            document.calibration = None;
+        }
+        if self.disable_hot_start {
+            document.hot_start = None;
+        }
+        if let Some(v) = &self.observed {
+            document.observed = v.clone();
+        }
+        if let Some(v) = &self.geometry {
+            document.geometry = v.clone();
+        }
+        if let Some(v) = &self.grid {
+            document.grid = v.clone();
+        }
+        if let Some(v) = &self.interpolation {
+            document.interpolation = v.clone();
+        }
+        if let Some(v) = &self.qc {
+            document.qc = v.clone();
+        }
+        if let Some(v) = &self.levels {
+            document.levels = v.clone();
+        }
+        if let Some(v) = &self.engine {
+            document.engine = v.clone();
+        }
+        if let Some(v) = &self.forcing {
+            document.forcing = Some(v.clone());
+        }
+        if let Some(v) = &self.calibration {
+            document.calibration = Some(v.clone());
+        }
+        if let Some(v) = &self.hot_start {
+            document.hot_start = Some(v.clone());
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -226,9 +331,14 @@ pub type ResolvedScenarios = Vec<ResolvedScenario>;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionRecipe {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub scenario_inputs: std::collections::BTreeMap<String, Box<ExecutionRecipe>>,
     pub engine_identity: crate::store::InputReference,
     pub observation_registry_id: Option<String>,
-    pub input_set_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub registered_inputs: Vec<crate::store::RegisteredFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_origin: Option<ObservationOrigin>,
     pub document: PreparationDocument,
     pub selected_series: Vec<crate::store::ObservationSeries>,
     pub selected_stations: Vec<crate::store::Station>,
@@ -242,9 +352,31 @@ pub struct ExecutionRecipe {
     pub omp_threads: usize,
     pub workspace_scenarios: Option<ResolvedScenarios>,
 }
+impl ExecutionRecipe {
+    pub fn for_scenario(&self, id: &str) -> &ExecutionRecipe {
+        self.scenario_inputs
+            .get(id)
+            .map(Box::as_ref)
+            .unwrap_or(self)
+    }
+    pub fn scenario_source(&self, root: &std::path::Path, id: &str) -> PathBuf {
+        if self.scenario_inputs.contains_key(id) {
+            root.join("scenario-inputs").join(id)
+        } else {
+            root.into()
+        }
+    }
+}
 
 #[cfg(test)]
 pub(crate) fn test_recipe() -> ExecutionRecipe {
     toml::from_str(&std::fs::read_to_string("tests/fixtures/recipe.toml").expect("recipe fixture"))
         .expect("valid recipe fixture")
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservationOrigin {
+    pub registry_id: String,
+    pub revision: i64,
 }

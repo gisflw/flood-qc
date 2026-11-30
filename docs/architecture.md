@@ -10,9 +10,10 @@ inspection, saved-forcing and execution capabilities.
 
 The intended application targets Linux and Windows. Core operations remain
 available through the CLI and shared library workflows.
-Operational capabilities belong in Rust, including station-inventory updates and
-bulletin generation currently supplied by regional Python scripts. Regional data
-and settings remain in independently selected workspaces.
+Operational capabilities belong in Rust. This application has its own ownership
+and execution design; regional Python and VB.NET sources inform scientific and
+operational requirements without prescribing its structure. Regional data and
+settings remain in independently selected workspaces.
 
 The intended scope includes acquisition, QC/corrections, forcing preparation,
 scenario execution and hot starts, geometry/calibration editors, analysis,
@@ -114,9 +115,9 @@ sequence in [operations](contracts/operations.md#run-from-a-workspace).
 
 App owns the process-local session for an explicitly selected workspace. It
 holds the configuration selection, the viewed run, and the current run
-parameters. Reads that follow the active generation acquire a per-generation lease through
-artifact access. Publication switches the active pointer under a short metadata
-lock; retirement waits for that generation's readers. Run parameter proposals apply to the same
+parameters. Reads of active artifacts hold a shared cache lease for their full
+duration. Publication waits for those readers, replaces the flat cache under an
+exclusive lease and commits its active reference. Run parameter proposals apply to the same
 session and revision, with updates serialized against job admission.
 
 Saved assistant conversations are local application state, separate from regional
@@ -131,10 +132,11 @@ form. See the [assistant contract](contracts/assistant.md).
 
 ## Operational data decisions
 
-Canonical observations and their metadata occupy typed relational tables in SQLite.
-Immutable per-entity and sample revisions preserve scientific history; metadata
-updates do not retain complete serialized documents. Shared
-file objects retain canonical NetCDF grids and other input files. Store owns
+Canonical station samples occupy immutable NetCDF files. Typed relational tables
+in SQLite own their catalog, scientific revisions, metadata and acquisition
+coverage. Metadata updates preserve changed entities without rewriting sample
+files or retaining serialized documents. Shared file objects also retain
+canonical NetCDF grids and other input files. Store owns
 registration, immutable input identities and atomic publication. Acquisition
 and review publish new revisions; retained runs select the original values.
 The pure Rust GeoPackage reader remains a spatial capability. Independent exports
@@ -170,18 +172,17 @@ are keyed by station and identify the supplying model mini-basin, signed offset
 in metres, and provenance. Different stations may share a mini-basin and have
 different offsets. Missing offsets remain unknown; explicit zero is valid.
 
-Model applies supplied fixed offsets as station level = engine level minus
-offset. Canonical level observations and results use signed integer centimetres;
-offsets retain their supplied precision in metres. Subtract from the unquantized
-engine level before converting once to centimetres, using nearest rounding with
-ties to even and checked integer range. Preserve original engine streams, raw
-canonical levels by basin, and referenced levels by station. App supplies and
-snapshots the offset records; model does not query catalogs or estimate offsets
-from recent observations.
+App resolves each scenario's fixed references at chart loading: station level
+is unrounded engine level minus signed offset, converted to centimetres for the
+consumer. Model preserves ordinary engine levels in metres in the single
+simulation dataset. Station observations retain signed integer centimetres;
+result values and offsets retain their full floating precision. Missing mappings
+remain unknown and explicit zero remains valid. Raw streams are temporary
+conversion inputs, not permanent duplicate results.
 
-Fixed reference conversion belongs to the model pipeline. Analysis can apply
-observation-based AR(1) to retained flow or level series for comparison and
-reporting. It uses the raw and referenced model results without rewriting them.
+Fixed reference conversion belongs to result loading. Analysis may separately
+apply observation-based AR(1) to flow or level series for comparisons and reports;
+it does not rewrite canonical simulations or the frozen reference metadata.
 See [analysis and bulletins](contracts/saved-data.md#analysis-and-bulletins).
 
 ## Dependency and Rust safety policy
@@ -241,17 +242,27 @@ Saved preparation and execution follow these rules:
   rainfall from the same validated execution. Inundation products extend that
   generation. Store owns atomic publication and file retirement. App decides
   when to commit based on all requested scenarios and required outputs.
-- `runs/<id>.toml` is the sole authoritative operation record. Results and
-  bundles reference its ID; publication bookkeeping is temporary.
-- Explicit history pruning traverses retained run/input roots before reclaiming
-  unreferenced registered file versions. Canonical observation history is archival.
-- Superseded and failed attempts retain their manifests. Operators explicitly
-  keep or export full results for long-term retention.
-  See the [operation contract](contracts/operations.md#active-run-and-rainfall-cache).
+- `runs/<id>.toml` alone owns recipes, selected dependencies and outcomes.
+  Independent scenario recipes pin their own scientific selections. Temporary
+  preparations and portable metadata catalogs are checked projections, never
+  permanent alternative recipe authorities.
+- The working experiment is flat `cache/<scenario>/`. App requires an explicit
+  retain/discard decision for the reviewed active ID before replacement; store
+  waits for whole-read leases and coordinates durable publication/recovery.
+- Retention pins recipes and necessary shared inputs. Results/reports remain
+  disposable; independent bundles retain results when requested. Explicit
+  pruning follows active and retained graphs, protects archival observed data,
+  and journals admitted deletions for interrupted cleanup.
+- Model uses bundled engine-role definitions consistently. One selected geometry
+  produces engine aliases; each scenario executes once over ordinary complete
+  forcing. App interprets historical/future segments. Canonical unrounded
+  simulation data feeds chart-time station offsets, maps and reports; engine
+  output streams are temporary conversion inputs.
 
 The [operation contract](contracts/operations.md) defines prepared snapshots,
 isolated execution and the active cache. App owns cancellation
 and progress. Model stops and reaps its owned child processes using an explicit
 cancellation signal. CLI uses `ctrlc` for portable SIGINT delivery to that shared
-control, rather than asynchronous signal handling inside the engine layer. Baseline state travels with the selected engine inputs. State capture and the
+control, rather than asynchronous signal handling inside the engine layer.
+State capture and the
 limits of restart support are described in [forcing and state](contracts/saved-data.md#forcing-state-and-calibration).

@@ -51,9 +51,36 @@ pub struct InputSetManifest {
     pub objects: Vec<RegisteredFile>,
     #[serde(default)]
     pub observation_snapshot: Option<InputReference>,
+    #[serde(default)]
+    pub metadata_snapshots: Vec<InputReference>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+impl InputSetManifest {
+    pub(crate) fn split_metadata(&mut self) {
+        let mut metadata = Vec::new();
+        self.files.retain(|file| {
+            if portable_metadata_member(&file.path) {
+                metadata.push(file.clone());
+                false
+            } else {
+                !transient_metadata(&file.path)
+            }
+        });
+        for file in metadata {
+            if !self.metadata_snapshots.iter().any(|m| m.path == file.path) {
+                self.metadata_snapshots.push(file);
+            }
+        }
+        self.metadata_snapshots.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+}
+fn portable_metadata_member(path: &Path) -> bool {
+    let local = local_member(path);
+    local == Path::new("sources/datasets.sqlite")
+        || local == Path::new("sources/forecasts/registry.sqlite")
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegisteredFile {
     pub path: PathBuf,
@@ -75,12 +102,23 @@ fn object_root(root: &Path) -> Result<PathBuf, String> {
         .map(|p| p.join("assets/objects"))
         .ok_or_else(|| "registered input objects are unavailable".into())
 }
+fn input_payload_root(root: &Path) -> Result<PathBuf, String> {
+    if root.join("bundle.toml").is_file() {
+        let bundle: super::BundleManifest = read_draft(&root.join("bundle.toml"))?;
+        if !bundle.has_inputs {
+            return Err("bundle has no retained scientific inputs".into());
+        }
+        Ok(root.join("inputs"))
+    } else {
+        Ok(root.to_path_buf())
+    }
+}
 pub(crate) fn input_member(
     root: &Path,
     manifest: &InputSetManifest,
     member: &InputReference,
 ) -> Result<PathBuf, String> {
-    let direct = root.join(&member.path);
+    let direct = input_payload_root(root)?.join(&member.path);
     if direct.is_file() {
         return Ok(direct);
     }
@@ -116,122 +154,365 @@ pub(crate) fn input_member(
     }
     Ok(path)
 }
+fn local_member(path: &Path) -> PathBuf {
+    if path.starts_with("scenario-inputs") {
+        path.components().skip(2).collect()
+    } else {
+        path.into()
+    }
+}
+pub(super) fn scientific_member(path: &Path) -> bool {
+    let local = local_member(path);
+    local.starts_with("sources") || local.starts_with("baseline/Input")
+}
+pub(super) fn transient_metadata(path: &Path) -> bool {
+    let local = local_member(path);
+    let path = local.as_path();
+    portable_metadata_member(path)
+        || path
+            .extension()
+            .is_some_and(|extension| extension == "lock")
+        || path.starts_with("sources/forecasts")
+            && path
+                .extension()
+                .is_some_and(|extension| extension == "sqlite" || extension == "lock")
+        || path.file_name().is_some_and(|name| {
+            name.to_string_lossy().ends_with(".sqlite-wal")
+                || name.to_string_lossy().ends_with(".sqlite-shm")
+        })
+}
+pub(crate) fn register_input_members(
+    workspace: &Path,
+    source: &Path,
+    manifest: &mut InputSetManifest,
+) -> Result<(), String> {
+    register_files(workspace, source, manifest)
+}
 fn register_files(
     workspace: &Path,
     source: &Path,
     manifest: &mut InputSetManifest,
 ) -> Result<(), String> {
-    let base = workspace.join("assets/objects");
-    fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+    let snapshot = source.join("sources/datasets.sqlite");
+    let portable = if snapshot.is_file() {
+        super::file_catalog::snapshot_members(&snapshot)?
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    let mut imported = std::collections::BTreeMap::new();
+    for (path, object) in &portable {
+        let member = manifest
+            .files
+            .iter()
+            .find(|f| &f.path == path)
+            .ok_or("portable catalog selects an unreferenced payload")?;
+        if member.sha256 != object.file.sha256
+            || member.size != object.file.size
+            || super::digest_file(&input_member(source, manifest, member)?)?
+                != (member.sha256.clone(), member.size)
+        {
+            return Err("portable dataset payload failed selected input verification".into());
+        }
+    }
+    for (path, object) in portable {
+        let member = manifest
+            .files
+            .iter()
+            .find(|f| f.path == path)
+            .ok_or("portable catalog selects an unreferenced payload")?;
+        if member.sha256 != object.file.sha256 || member.size != object.file.size {
+            return Err("portable dataset differs from selected input".into());
+        }
+        let extension = object
+            .file
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .ok_or("missing dataset extension")?;
+        let installed = super::file_catalog::register_expected(
+            workspace,
+            &input_member(source, manifest, member)?,
+            &object.collection,
+            &object.object_id,
+            extension,
+            object.metadata,
+            Some((&member.sha256, member.size)),
+        )?;
+        imported.insert(path, installed);
+    }
+    if source.join("sources/forecasts/registry.sqlite").is_file() {
+        let origin = super::ForecastCatalog::open_read_only(
+            source,
+            Path::new("sources/forecasts/registry.sqlite"),
+        )
+        .map_err(|error| error.to_string())?;
+        let target = super::ForecastCatalog::open(
+            workspace,
+            Path::new("assets/registry.sqlite"),
+            Path::new("assets/objects/forecast"),
+        )
+        .map_err(|error| error.to_string())?;
+        let ids: Vec<_> = manifest
+            .recipe
+            .document
+            .scenarios
+            .iter()
+            .filter_map(|scenario| scenario.asset_id.clone())
+            .collect();
+        target
+            .import_selected(&origin, &ids)
+            .map_err(|error| error.to_string())?;
+    }
+    for (id, child) in &manifest.recipe.scenario_inputs {
+        let child_root = source.join("scenario-inputs").join(id);
+        if child_root
+            .join("sources/forecasts/registry.sqlite")
+            .is_file()
+        {
+            let origin = super::ForecastCatalog::open_read_only(
+                &child_root,
+                Path::new("sources/forecasts/registry.sqlite"),
+            )
+            .map_err(|e| e.to_string())?;
+            let target = super::ForecastCatalog::open(
+                workspace,
+                Path::new("assets/registry.sqlite"),
+                Path::new("assets/objects/forecast"),
+            )
+            .map_err(|e| e.to_string())?;
+            target
+                .import_selected(
+                    &origin,
+                    &child
+                        .document
+                        .scenarios
+                        .iter()
+                        .filter_map(|s| s.asset_id.clone())
+                        .collect::<Vec<_>>(),
+                )
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    manifest
+        .files
+        .retain(|file| !transient_metadata(&file.path));
     let mut objects = Vec::new();
     for file in &manifest.files {
         let src = input_member(source, manifest, file)?;
         if super::digest_file(&src)? != (file.sha256.clone(), file.size) {
             return Err("input changed before registration".into());
         }
-        let canonical = if let Ok(relative) = file.path.strip_prefix("sources/forecasts") {
-            Some(("forecasts".to_owned(), relative.to_path_buf()))
-        } else if let Ok(relative) = file.path.strip_prefix("sources/imerg") {
-            relative
-                .file_stem()
-                .and_then(|n| n.to_str())
-                .map(|id| (id.to_owned(), PathBuf::from("grid.nc")))
-        } else {
-            None
-        };
-        if let Some((object, member)) = canonical {
-            let mut member = member;
-            if object == "forecasts"
-                && !base.join(&object).join(&member).is_file()
-                && let Some(parent) = member.parent()
-            {
-                let candidate = parent.join("native.nc");
-                if base.join(&object).join(&candidate).is_file() {
-                    member = candidate;
-                }
-            }
-            let existing = base.join(&object).join(&member);
-            if existing.is_file()
-                && (existing == src
-                    || super::digest_file(&existing)? == (file.sha256.clone(), file.size))
-            {
-                objects.push(RegisteredFile {
-                    path: file.path.clone(),
-                    object,
-                    member: Some(member),
-                });
-                continue;
-            }
+        if let Some(existing) = imported.get(&file.path) {
+            objects.push(RegisteredFile {
+                path: file.path.clone(),
+                object: existing.collection.clone(),
+                member: Some(
+                    existing
+                        .file
+                        .path
+                        .file_name()
+                        .ok_or("missing imported dataset filename")?
+                        .into(),
+                ),
+            });
+            continue;
         }
-        let label: String = file
-            .path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_lowercase()
-                } else {
-                    '-'
-                }
-            })
-            .take(28)
-            .collect();
-        let id = format!("input-{label}-{}", &file.sha256[..24]);
-        let destination = base.join(&id);
-        let recorded = if !destination.exists() {
-            super::publish_directory(&destination, |stage| {
-                super::copy_staged_tree(&src, &stage.join(object_filename(file)))?;
-                if super::digest_file(&stage.join(object_filename(file)))?
-                    != (file.sha256.clone(), file.size)
-                {
-                    return Err("input changed while registering".into());
-                }
-                write_draft(&stage.join("object.toml"), file)
-            })?;
-            file.clone()
-        } else {
-            let recorded: InputReference = read_draft(&destination.join("object.toml"))?;
-            if recorded.sha256 != file.sha256
-                || recorded.size != file.size
-                || super::digest_file(&destination.join(object_filename(&recorded)))?
-                    != (file.sha256.clone(), file.size)
-            {
-                return Err("registered object failed integrity verification".into());
+        let local = local_member(&file.path);
+        if let Ok(relative) = local.strip_prefix("sources/forecasts/objects/forecast") {
+            let existing = workspace.join("assets/objects/forecast").join(relative);
+            if super::digest_file(&existing)? != (file.sha256.clone(), file.size) {
+                return Err("forecast input differs from canonical registration".into());
             }
-            recorded
+            objects.push(RegisteredFile {
+                path: file.path.clone(),
+                object: "forecast".into(),
+                member: Some(relative.to_path_buf()),
+            });
+            continue;
+        }
+        if let Ok(relative) = local.strip_prefix("sources/imerg") {
+            let id = relative
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .ok_or("invalid observed grid identity")?;
+            let existing = super::registered_imerg_path(workspace, id)?;
+            if super::digest_file(&existing)? != (file.sha256.clone(), file.size) {
+                return Err("observed grid differs from registration".into());
+            }
+            objects.push(RegisteredFile {
+                path: file.path.clone(),
+                object: "observed".into(),
+                member: Some(
+                    existing
+                        .file_name()
+                        .ok_or("missing observed object filename")?
+                        .into(),
+                ),
+            });
+            continue;
+        }
+        if let Some(existing) = super::file_catalog::registered_dataset_objects(workspace)?
+            .into_iter()
+            .find(|o| {
+                o.collection == "observed"
+                    && o.file.sha256 == file.sha256
+                    && o.file.size == file.size
+            })
+        {
+            objects.push(RegisteredFile {
+                path: file.path.clone(),
+                object: "observed".into(),
+                member: Some(
+                    existing
+                        .file
+                        .path
+                        .file_name()
+                        .ok_or("missing canonical observed filename")?
+                        .into(),
+                ),
+            });
+            continue;
+        }
+        let geometry = manifest.files.iter().any(|source| {
+            local_member(&source.path) == Path::new("sources/geometry.gtp")
+                && source.sha256 == file.sha256
+                && source.size == file.size
+        });
+        let label = if geometry {
+            "geometry".into()
+        } else {
+            file.path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .chars()
+                .map(|character| {
+                    if character.is_ascii_alphanumeric() {
+                        character.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
+                .take(36)
+                .collect::<String>()
         };
+        let id = format!("{label}-{}", &file.sha256[..24]);
+        let extension = if geometry {
+            "gtp"
+        } else {
+            file.path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or("dat")
+        };
+        let stored = super::file_catalog::register(
+            workspace,
+            &src,
+            "model",
+            &id,
+            extension,
+            super::DatasetMetadata {
+                kind: "model_input".into(),
+                provider: None,
+                variable: None,
+                units: None,
+                operation_timezone: None,
+                first_at: None,
+                last_at: None,
+                sources: Vec::new(),
+            },
+        )?;
         objects.push(RegisteredFile {
             path: file.path.clone(),
-            object: id,
-            member: Some(object_filename(&recorded).into()),
+            object: "model".into(),
+            member: Some(
+                stored
+                    .file
+                    .path
+                    .file_name()
+                    .ok_or("missing model filename")?
+                    .into(),
+            ),
         });
     }
-    manifest.objects = objects;
+    manifest.objects = objects.clone();
+    manifest.recipe.registered_inputs = objects;
     Ok(())
+}
+fn operation_from_selection(manifest: &InputSetManifest) -> super::OperationManifest {
+    super::OperationManifest {
+        preparation_sha256: None,
+        state: "captured".into(),
+        recipe: manifest.recipe.clone(),
+        inputs: manifest.files.clone(),
+        scenarios: manifest
+            .recipe
+            .document
+            .scenarios
+            .iter()
+            .map(|scenario| super::ScenarioRecord {
+                id: scenario.id.clone(),
+                state: "pending".into(),
+                started_at: None,
+                finished_at: None,
+                exit_code: None,
+                signal: None,
+                error: None,
+                stdout: None,
+                stderr: None,
+                simulation_result: None,
+            })
+            .collect(),
+        created_at: manifest.created_at.clone(),
+        finished_at: None,
+        error: None,
+    }
+}
+fn from_run(id: String, operation: super::OperationManifest) -> InputSetManifest {
+    InputSetManifest {
+        id,
+        created_at: operation.created_at,
+        engine: operation.recipe.engine_identity.clone(),
+        objects: operation.recipe.registered_inputs.clone(),
+        metadata_snapshots: operation
+            .inputs
+            .iter()
+            .filter(|f| portable_metadata_member(&f.path))
+            .cloned()
+            .collect(),
+        observation_snapshot: operation
+            .inputs
+            .iter()
+            .find(|file| file.path == Path::new("sources/observations.sqlite"))
+            .cloned(),
+        recipe: operation.recipe,
+        files: operation
+            .inputs
+            .into_iter()
+            .filter(|file| {
+                file.path != Path::new("sources/observations.sqlite")
+                    && !portable_metadata_member(&file.path)
+            })
+            .collect(),
+    }
 }
 pub(crate) fn register_imported_selection(
     workspace: &Path,
     source: &Path,
     mut manifest: InputSetManifest,
+    retain: bool,
 ) -> Result<PathBuf, String> {
     register_files(workspace, source, &mut manifest)?;
-    let base = input_cache(workspace);
-    fs::create_dir_all(&base).map_err(|e| e.to_string())?;
-    let destination = base.join(&manifest.id);
-    super::publish_directory(&destination, |stage| {
-        write_draft(&stage.join("input-set.toml"), &manifest)
-    })?;
-    read_input_set(&destination)?;
-    write_draft(
-        &base.join("current.toml"),
-        &CurrentInputSet {
-            id: manifest.id,
-            saved_to: None,
-        },
-    )?;
-    Ok(destination)
+    let path = workspace.join("runs").join(format!("{}.toml", manifest.id));
+    let mut run = if path.is_file() {
+        super::run_cache::read_run_attempt(&path)?
+    } else {
+        super::RunAttemptManifest::new(manifest.id.clone())
+    };
+    run.state = "captured".into();
+    run.retained |= retain;
+    run.operation = Some(operation_from_selection(&manifest));
+    super::write_run_attempt(workspace, &run)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -251,28 +532,19 @@ pub(super) fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
 }
 
-pub(crate) fn input_cache(workspace: &Path) -> PathBuf {
-    workspace.join("assets/selections")
-}
 pub fn current_input_set(workspace: &Path) -> Result<Option<CurrentInputSet>, String> {
-    let path = input_cache(workspace).join("current.toml");
-    if !path.try_exists().map_err(|e| e.to_string())? {
-        return Ok(None);
-    }
-    let current: CurrentInputSet = read_draft(&path)?;
-    if !valid_id(&current.id) {
-        return Err("invalid current input-set identity".into());
-    }
-    Ok(Some(current))
+    super::active_experiment_id(workspace)
+        .map(|id| id.map(|id| CurrentInputSet { id, saved_to: None }))
 }
 pub fn current_input_root(workspace: &Path) -> Result<Option<PathBuf>, String> {
-    Ok(current_input_set(workspace)?.map(|set| input_cache(workspace).join(set.id)))
+    Ok(current_input_set(workspace)?
+        .map(|set| workspace.join("runs").join(format!("{}.toml", set.id))))
 }
 pub(super) fn input_read_lock(root: &Path) -> Result<Option<fs::File>, String> {
     let Some(objects) = root
         .ancestors()
-        .map(|p| p.join("assets/objects"))
-        .find(|p| p.is_dir())
+        .map(|p| p.join("assets"))
+        .find(|p| p.join("objects").is_dir())
     else {
         return Ok(None);
     };
@@ -281,7 +553,7 @@ pub(super) fn input_read_lock(root: &Path) -> Result<Option<fs::File>, String> {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(objects.join("access.lock"))
+        .open(objects.join(".objects.lock"))
         .map_err(|e| e.to_string())?;
     file.lock_shared().map_err(|e| e.to_string())?;
     Ok(Some(file))
@@ -291,15 +563,30 @@ pub fn read_input_set(root: &Path) -> Result<InputSetManifest, String> {
     read_input_set_unlocked(root)
 }
 pub(super) fn read_input_set_unlocked(root: &Path) -> Result<InputSetManifest, String> {
-    let manifest: InputSetManifest = read_draft(&root.join("input-set.toml"))?;
+    let manifest = if root.is_file() {
+        let run = super::run_cache::read_run_attempt(root)?;
+        from_run(
+            run.attempt_id,
+            run.operation.ok_or("run has no retained recipe")?,
+        )
+    } else if root.join("active.toml").is_file() {
+        let run = super::run_cache::read_run_attempt(&super::run_manifest_path(root)?)?;
+        from_run(
+            run.attempt_id,
+            run.operation.ok_or("run has no retained recipe")?,
+        )
+    } else if root
+        .ancestors()
+        .any(|path| path.file_name().is_some_and(|name| name == "work"))
+    {
+        read_draft::<InputSetManifest>(&root.join("input-set.toml"))?
+    } else {
+        return Err("select an authoritative run record or a portable input export".into());
+    };
     if !valid_id(&manifest.id) {
         return Err("unsupported input set".into());
     }
-    if manifest
-        .files
-        .iter()
-        .any(|f| !(f.path.starts_with("sources") || f.path.starts_with("baseline/Input")))
-    {
+    if manifest.files.iter().any(|f| !scientific_member(&f.path)) {
         return Err("input set contains a generated artifact or invalid path".into());
     }
     if manifest.files.is_empty() {
@@ -321,17 +608,47 @@ pub(super) fn read_input_set_unlocked(root: &Path) -> Result<InputSetManifest, S
     {
         return Err("invalid portable observation snapshot".into());
     }
-    if root.join("sources").is_dir() || root.join("baseline/Input").is_dir() {
+    let payload = input_payload_root(root)?;
+    for metadata in &manifest.metadata_snapshots {
+        if !portable_metadata_member(&metadata.path)
+            || super::digest_file(&payload.join(&metadata.path))?
+                != (metadata.sha256.clone(), metadata.size)
+        {
+            return Err("portable dataset catalog failed integrity verification".into());
+        }
+    }
+    if payload.join("sources").is_dir()
+        || payload.join("baseline/Input").is_dir()
+        || payload.join("scenario-inputs").is_dir()
+    {
         let mut actual = super::operation::collect_selected_inputs(
-            root,
-            &[Path::new("baseline/Input"), Path::new("sources")],
+            &payload,
+            &[
+                Path::new("baseline/Input"),
+                Path::new("sources"),
+                Path::new("scenario-inputs"),
+            ],
         )?;
+        let present = actual
+            .iter()
+            .filter(|f| portable_metadata_member(&f.path))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut expected = manifest.metadata_snapshots.clone();
+        expected.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut present = present;
+        present.sort_by(|a, b| a.path.cmp(&b.path));
+        if present != expected {
+            return Err("portable metadata index has unexpected or missing catalogs".into());
+        }
         if let Some(snapshot) = &manifest.observation_snapshot {
             if !actual.contains(snapshot) {
                 return Err("invalid portable observation snapshot".into());
             }
             actual.retain(|m| m.path != snapshot.path);
         }
+        actual.retain(|file| scientific_member(&file.path) && !transient_metadata(&file.path));
+        actual.sort_by(|a, b| a.path.cmp(&b.path));
         if actual != manifest.files {
             return Err("input-set payload has unexpected or missing members".into());
         }
@@ -346,23 +663,6 @@ pub(super) fn read_input_set_unlocked(root: &Path) -> Result<InputSetManifest, S
                 return Err("input-set payload does not match its complete index".into());
             }
         }
-    }
-    if !manifest
-        .files
-        .iter()
-        .any(|file| file.path == Path::new("sources/recipe.toml"))
-    {
-        return Err("missing indexed input-set recipe".into());
-    }
-    let recipe_member = manifest
-        .files
-        .iter()
-        .find(|m| m.path == Path::new("sources/recipe.toml"))
-        .ok_or("missing recipe")?;
-    let recorded_recipe: super::ExecutionRecipe =
-        read_draft(&input_member(root, &manifest, recipe_member)?)?;
-    if recorded_recipe != manifest.recipe {
-        return Err("input-set recipe differs from indexed recipe".into());
     }
     let recipe = &manifest.recipe;
     if recipe.engine_identity != manifest.engine {
@@ -394,7 +694,7 @@ pub(super) fn read_input_set_unlocked(root: &Path) -> Result<InputSetManifest, S
 /// A checked private copy. Dropping it before publication removes the stage.
 pub(crate) struct StagedPreparation {
     path: PathBuf,
-    base: PathBuf,
+    workspace: PathBuf,
     manifest: InputSetManifest,
     published: bool,
 }
@@ -405,12 +705,11 @@ impl StagedPreparation {
     }
 
     pub(crate) fn publish(mut self) -> Result<PathBuf, String> {
-        let workspace = self
-            .base
-            .parent()
-            .and_then(Path::parent)
-            .ok_or("invalid selections root")?;
-        register_imported_selection(workspace, &self.path, self.manifest.clone())?;
+        let record =
+            register_imported_selection(&self.workspace, &self.path, self.manifest.clone(), false)?;
+        let metadata = self.manifest.metadata_snapshots.clone();
+        self.manifest = read_input_set(&record)?;
+        self.manifest.metadata_snapshots = metadata;
         write_cache_json(&self.path.join("input-set.toml"), &self.manifest)?;
         self.published = true;
         Ok(self.path.clone())
@@ -437,8 +736,6 @@ pub(crate) fn stage_preparation(
     if !valid_id(id) {
         return Err("invalid input-set identity".into());
     }
-    let base = input_cache(workspace);
-    fs::create_dir_all(&base).map_err(|e| e.to_string())?;
     let work = workspace.join("work");
     fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let staged = work.join(format!(".inputs-{id}"));
@@ -464,23 +761,25 @@ pub(crate) fn stage_preparation(
         let _ = fs::remove_dir_all(&staged);
         return Err(error);
     }
-    let manifest = InputSetManifest {
+    let mut manifest = InputSetManifest {
         id: id.into(),
         created_at: operation.created_at.clone(),
         engine,
         recipe: operation.recipe.clone(),
         objects: Vec::new(),
         observation_snapshot: None,
+        metadata_snapshots: Vec::new(),
         files: operation
             .inputs
             .iter()
-            .filter(|f| f.path.starts_with("sources") || f.path.starts_with("baseline/Input"))
+            .filter(|f| scientific_member(&f.path))
             .cloned()
             .collect(),
     };
+    manifest.split_metadata();
     Ok(StagedPreparation {
         path: staged,
-        base,
+        workspace: workspace.to_path_buf(),
         manifest,
         published: false,
     })
@@ -490,12 +789,13 @@ pub(crate) fn publish_captured_input_set(
     workspace: &Path,
     staged: &Path,
     id: &str,
+    retain: bool,
 ) -> Result<PathBuf, String> {
     let manifest = read_input_set(staged)?;
     if manifest.id != id {
         return Err("input-set identity mismatch".into());
     }
-    let destination = register_imported_selection(workspace, staged, manifest)?;
+    let destination = register_imported_selection(workspace, staged, manifest, retain)?;
     fs::remove_dir_all(staged).map_err(|e| e.to_string())?;
     Ok(destination)
 }
@@ -505,15 +805,138 @@ pub(crate) fn validate_run_inputs(
     run: &super::OperationManifest,
     inputs: &InputSetManifest,
 ) -> Result<(), String> {
-    let mut recipe = run.recipe.clone();
-    recipe.input_set_id = None;
-    if inputs.files != run.inputs || inputs.recipe != recipe {
+    fn scientific_files(files: &[InputReference]) -> Vec<InputReference> {
+        let mut result: Vec<_> = files
+            .iter()
+            .filter(|file| {
+                let local = local_member(&file.path);
+                !transient_metadata(&file.path)
+                    && local != Path::new("sources/observations.sqlite")
+                    && !local.starts_with("sources/objects/observed")
+            })
+            .cloned()
+            .collect();
+        result.sort_by(|a, b| a.path.cmp(&b.path));
+        result
+    }
+    fn scientific_recipe(recipe: &mut super::ExecutionRecipe) {
+        recipe.registered_inputs.clear();
+        for child in recipe.scenario_inputs.values_mut() {
+            scientific_recipe(child);
+        }
+    }
+    // Portable observation/catalog snapshots project the same immutable
+    // registry revision into independent files. Their transport indexes and
+    // object locations are not additional scientific choices.
+    let mut expected = inputs.recipe.clone();
+    let mut actual = run.recipe.clone();
+    scientific_recipe(&mut expected);
+    scientific_recipe(&mut actual);
+    if scientific_files(&inputs.files) != scientific_files(&run.inputs) || expected != actual {
         return Err("input values or recipe do not match the run".into());
     }
     Ok(())
 }
 
 /// Resolve shared immutable members into disposable execution storage.
+fn snapshot_forecasts(
+    root: &Path,
+    manifest: &InputSetManifest,
+    destination: &Path,
+) -> Result<(), String> {
+    for (id, child) in &manifest.recipe.scenario_inputs {
+        let mut selected = manifest.clone();
+        selected.recipe = child.as_ref().clone();
+        let payload = input_payload_root(root)?.join("scenario-inputs").join(id);
+        let child_source = if payload.is_dir() {
+            payload
+        } else {
+            root.to_path_buf()
+        };
+        snapshot_forecasts(
+            &child_source,
+            &selected,
+            &destination.join("scenario-inputs").join(id),
+        )?;
+    }
+    if manifest.recipe.observation_registry_id.is_none()
+        && !manifest.recipe.scenario_inputs.is_empty()
+    {
+        return Ok(());
+    }
+    if destination
+        .join("sources/forecasts/registry.sqlite")
+        .is_file()
+    {
+        return Ok(());
+    }
+    let ids: Vec<_> = manifest
+        .recipe
+        .document
+        .scenarios
+        .iter()
+        .filter_map(|scenario| scenario.asset_id.clone())
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let payload = input_payload_root(root)?;
+    let (workspace, catalog) = if payload.join("sources/forecasts/registry.sqlite").is_file() {
+        (
+            payload.clone(),
+            payload.join("sources/forecasts/registry.sqlite"),
+        )
+    } else {
+        let workspace = root
+            .ancestors()
+            .find(|path| path.join("assets/registry.sqlite").is_file())
+            .ok_or("forecast registry is unavailable")?
+            .to_path_buf();
+        let catalog = workspace.join("assets/registry.sqlite");
+        (workspace, catalog)
+    };
+    let source = super::ForecastCatalog::open_read_only(&workspace, &catalog)
+        .map_err(|error| error.to_string())?;
+    source
+        .snapshot_selected_values(
+            &destination.join("sources/forecasts"),
+            &ids.into_iter()
+                .map(|asset_id| super::ForecastSnapshotSelection { asset_id })
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn snapshot_datasets(
+    root: &Path,
+    manifest: &InputSetManifest,
+    destination: &Path,
+) -> Result<(), String> {
+    let target = destination.join("sources/datasets.sqlite");
+    let payload = input_payload_root(root)?.join("sources/datasets.sqlite");
+    if target.is_file() {
+        return Ok(());
+    }
+    if payload.is_file() {
+        super::copy_staged_tree(&payload, &target)?;
+        return Ok(());
+    }
+    if manifest.objects.is_empty() {
+        return Ok(());
+    }
+    let workspace = root
+        .ancestors()
+        .find(|r| r.join("assets/registry.sqlite").is_file())
+        .ok_or("dataset registry is unavailable")?;
+    let members = manifest
+        .objects
+        .iter()
+        .map(|o| (o.path.clone(), o.clone()))
+        .collect::<Vec<_>>();
+    super::file_catalog::snapshot_objects(workspace, &target, &members)
+}
+
 pub(crate) fn materialize_input_set(
     root: &Path,
     destination: &Path,
@@ -528,13 +951,172 @@ pub(crate) fn materialize_input_set(
             super::copy_staged_tree(&input_member(root, &manifest, member)?, &destination)?;
         }
         if let Some(snapshot) = &manifest.observation_snapshot {
-            super::copy_staged_tree(&root.join(&snapshot.path), &stage.join(&snapshot.path))?;
+            super::copy_staged_tree(
+                &input_payload_root(root)?.join(&snapshot.path),
+                &stage.join(&snapshot.path),
+            )?;
         }
+        for metadata in &manifest.metadata_snapshots {
+            let destination = stage.join(&metadata.path);
+            fs::create_dir_all(destination.parent().ok_or("missing metadata parent")?)
+                .map_err(|e| e.to_string())?;
+            super::copy_staged_tree(
+                &input_payload_root(root)?.join(&metadata.path),
+                &destination,
+            )?;
+            if super::digest_file(&destination)? != (metadata.sha256.clone(), metadata.size) {
+                return Err("portable metadata changed while copying".into());
+            }
+        }
+        snapshot_datasets(root, &manifest, stage)?;
+        for file in super::collect_inputs(stage)? {
+            if local_member(&file.path) == Path::new("sources/observations.sqlite")
+                || portable_metadata_member(&file.path)
+            {
+                let mut name = stage.join(&file.path).into_os_string();
+                name.push(".lock");
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(PathBuf::from(name))
+                    .map_err(|e| e.to_string())?;
+                if local_member(&file.path) == Path::new("sources/forecasts/registry.sqlite") {
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(stage.join(&file.path).with_extension("forecast.lock"))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        snapshot_forecasts(root, &manifest, stage)?;
         let mut local = manifest.clone();
+        local.metadata_snapshots = super::collect_inputs(stage)?
+            .into_iter()
+            .filter(|f| portable_metadata_member(&f.path))
+            .collect();
+        local.split_metadata();
         local.objects.clear();
         write_draft(&stage.join("input-set.toml"), &local)?;
         read_input_set_unlocked(stage)
     })
+}
+
+fn snapshot_observations(
+    root: &Path,
+    recipe: &super::ExecutionRecipe,
+    destination: &Path,
+) -> Result<(), String> {
+    for (id, child) in &recipe.scenario_inputs {
+        let payload = input_payload_root(root)?.join("scenario-inputs").join(id);
+        let source = if payload.is_dir() {
+            payload
+        } else {
+            root.to_path_buf()
+        };
+        snapshot_observations(
+            &source,
+            child,
+            &destination.join("scenario-inputs").join(id),
+        )?;
+    }
+    if recipe.observation_registry_id.is_none() && !recipe.scenario_inputs.is_empty() {
+        return Ok(());
+    }
+    let target = destination.join("sources/observations.sqlite");
+    fs::create_dir_all(target.parent().ok_or("missing snapshot parent")?)
+        .map_err(|e| e.to_string())?;
+    if target.is_file() {
+        return Ok(());
+    }
+    let payload = input_payload_root(root)?.join("sources/observations.sqlite");
+    if payload.is_file() {
+        super::copy_staged_tree(&payload, &target)?;
+        let objects = payload
+            .parent()
+            .ok_or("missing source parent")?
+            .join("objects/observed");
+        if objects.is_dir() {
+            let target = destination.join("sources/objects/observed");
+            fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+            for entry in fs::read_dir(objects).map_err(|e| e.to_string())? {
+                let entry = entry.map_err(|e| e.to_string())?;
+                if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
+                    return Err("invalid portable station dataset".into());
+                }
+                let native = target.join(entry.file_name());
+                if native.exists() {
+                    if super::digest_file(&native)? != super::digest_file(&entry.path())? {
+                        return Err("portable station dataset differs from copied input".into());
+                    }
+                } else {
+                    super::copy_staged_tree(&entry.path(), &native)?;
+                }
+            }
+        }
+        return Ok(());
+    }
+    let revision = recipe
+        .document
+        .observed
+        .revision
+        .ok_or("missing observation revision")?;
+    let source = root
+        .ancestors()
+        .find(|p| p.join("assets/registry.sqlite").is_file())
+        .map(|p| p.join("assets/registry.sqlite"))
+        .unwrap_or_else(|| recipe.document.observed.path.clone());
+    let store =
+        super::ObservationStore::open_revision(&source, revision).map_err(|e| e.to_string())?;
+    if recipe.observation_registry_id.as_deref()
+        != Some(store.registry_id().map_err(|e| e.to_string())?.as_str())
+    {
+        return Err("observation registry identity differs from pinned inputs".into());
+    }
+    let doc = &recipe.document;
+    let start = doc
+        .historical_first_end
+        .parse::<chrono::NaiveDateTime>()
+        .map_err(|e| e.to_string())?;
+    let end = doc
+        .historical_last_end
+        .parse::<chrono::NaiveDateTime>()
+        .map_err(|e| e.to_string())?;
+    let mut bounds = Vec::new();
+    let mut at = start;
+    while at <= end {
+        bounds.push(super::TimeInterval {
+            start: at - chrono::Duration::hours(1),
+            end: at,
+        });
+        at += chrono::Duration::hours(1);
+    }
+    let timeline = super::IntervalAxis {
+        time_zone: doc.time_zone.clone(),
+        bounds,
+    };
+    let selection = super::ObservationSelection {
+        provider_codes: Vec::new(),
+        station_ids: recipe
+            .selected_stations
+            .iter()
+            .map(|s| s.station_id.clone())
+            .collect(),
+    };
+    if selection.station_ids.is_empty() {
+        store.export_revision(&target)
+    } else {
+        store.snapshot_revision(
+            &target,
+            &selection,
+            &timeline,
+            &[],
+            &recipe.selected_station_ids,
+        )
+    }
+    .map_err(|e| e.to_string())
 }
 
 pub fn save_input_set(root: &Path, destination: &Path) -> Result<InputSetManifest, String> {
@@ -552,76 +1134,49 @@ pub fn save_input_set(root: &Path, destination: &Path) -> Result<InputSetManifes
                 .map_err(|e| e.to_string())?;
             super::copy_staged_tree(&src, &destination)?;
         }
-        exported.objects.clear();
-        if let Some(existing) = &manifest.observation_snapshot {
-            super::copy_staged_tree(&root.join(&existing.path), &stage.join(&existing.path))?;
-        } else if let Some(revision) = manifest.recipe.document.observed.revision
-            && !stage.join("sources/observations.sqlite").is_file()
-        {
-            let source = &manifest.recipe.document.observed.path;
-            let source = if source.ends_with("assets/registry.sqlite") {
-                root.ancestors()
-                    .find(|p| p.join("assets/registry.sqlite").is_file())
-                    .map(|p| p.join("assets/registry.sqlite"))
-                    .unwrap_or_else(|| source.clone())
-            } else {
-                source.clone()
-            };
-            let store = super::ObservationStore::open_revision(&source, revision)
+        for metadata in &manifest.metadata_snapshots {
+            let target = stage.join(&metadata.path);
+            fs::create_dir_all(target.parent().ok_or("missing metadata parent")?)
                 .map_err(|e| e.to_string())?;
-            if let Some(identity) = manifest.recipe.observation_registry_id.as_deref()
-                && store.registry_id().map_err(|e| e.to_string())? != identity
-            {
-                return Err("observation registry identity differs from pinned inputs".into());
+            super::copy_staged_tree(&input_payload_root(root)?.join(&metadata.path), &target)?;
+            if super::digest_file(&target)? != (metadata.sha256.clone(), metadata.size) {
+                return Err("portable metadata changed during export".into());
             }
-            let target = stage.join("sources/observations.sqlite");
-            let doc = &manifest.recipe.document;
-            let selection = super::ObservationSelection {
-                provider_codes: Vec::new(),
-                station_ids: manifest
-                    .recipe
-                    .selected_stations
-                    .iter()
-                    .map(|s| s.station_id.clone())
-                    .collect(),
-            };
-            let start = doc
-                .historical_first_end
-                .parse::<chrono::NaiveDateTime>()
-                .map_err(|e| e.to_string())?;
-            let end = doc
-                .historical_last_end
-                .parse::<chrono::NaiveDateTime>()
-                .map_err(|e| e.to_string())?;
-            let mut at = start;
-            let mut bounds = Vec::new();
-            while at <= end {
-                bounds.push(super::TimeInterval {
-                    start: at - chrono::Duration::hours(1),
-                    end: at,
-                });
-                at += chrono::Duration::hours(1);
-            }
-            let timeline = super::IntervalAxis {
-                time_zone: doc.time_zone.clone(),
-                bounds,
-            };
-            let extra = &doc.levels.station_ids;
-            if selection.provider_codes.is_empty() && selection.station_ids.is_empty() {
-                store.export_revision(&target)
-            } else {
-                store.snapshot_revision(&target, &selection, &timeline, &[], extra)
-            }
-            .map_err(|e| e.to_string())?;
-            let (sha256, size) = super::digest_file(&target)?;
-            exported.observation_snapshot = Some(InputReference {
-                path: "sources/observations.sqlite".into(),
-                kind: "sources".into(),
-                sha256,
-                size,
-            });
         }
-        write_draft(&stage.join("input-set.toml"), &exported)?;
+        snapshot_datasets(root, &manifest, stage)?;
+        snapshot_forecasts(root, &manifest, stage)?;
+        exported.objects.clear();
+        snapshot_observations(root, &manifest.recipe, stage)?;
+        let mut snapshots = super::collect_inputs(stage)?;
+        snapshots.retain(|f| scientific_member(&f.path) && !transient_metadata(&f.path));
+        exported.observation_snapshot = snapshots
+            .iter()
+            .find(|f| f.path == Path::new("sources/observations.sqlite"))
+            .cloned();
+        snapshots.retain(|f| f.path != Path::new("sources/observations.sqlite"));
+        exported.files = snapshots;
+        exported.metadata_snapshots = super::collect_inputs(stage)?
+            .into_iter()
+            .filter(|f| portable_metadata_member(&f.path))
+            .collect();
+        exported.files.sort_by(|a, b| a.path.cmp(&b.path));
+        exported.recipe.registered_inputs.clear();
+        let mut run = super::RunAttemptManifest::new(exported.id.clone());
+        run.state = "captured".into();
+        run.retained = true;
+        let mut operation = operation_from_selection(&exported);
+        operation.inputs.extend(exported.metadata_snapshots.clone());
+        if let Some(snapshot) = &exported.observation_snapshot {
+            operation.inputs.push(snapshot.clone());
+        }
+        run.operation = Some(operation);
+        super::write_run_attempt(stage, &run)?;
+        write_draft(
+            &stage.join("active.toml"),
+            &CurrentRunReference {
+                run_id: exported.id.clone(),
+            },
+        )?;
         read_input_set_unlocked(stage)?;
         Ok(exported)
     })
@@ -659,44 +1214,54 @@ pub(crate) fn save_current_inputs(
     }
     let workspace = workspace.as_path();
     let current = current_input_set(workspace)?.ok_or("no current inputs")?;
-    let root = input_cache(workspace).join(&current.id);
+    let root = workspace.join("runs").join(format!("{}.toml", current.id));
     let result = save_input_set(&root, &destination)?;
-    write_cache_json(
-        &input_cache(workspace).join("current.toml"),
-        &CurrentInputSet {
-            id: current.id,
-            saved_to: Some(destination.canonicalize().map_err(|e| e.to_string())?),
-        },
-    )?;
     Ok(result)
 }
 pub(crate) fn discard_current_inputs(workspace: &Path) -> Result<(), String> {
-    let pointer = input_cache(workspace).join("current.toml");
-    match fs::remove_file(pointer) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.to_string()),
+    if let Some(id) = super::active_experiment_id(workspace)? {
+        let mut run =
+            super::run_cache::read_run_attempt(&workspace.join("runs").join(format!("{id}.toml")))?;
+        run.retained = false;
+        super::write_run_attempt(workspace, &run)?;
     }
+    Ok(())
+}
+#[derive(Serialize)]
+struct CurrentRunReference {
+    run_id: String,
 }
 
 pub(crate) fn clean_materialized_inputs(root: &Path) -> Result<(), String> {
     if !root.join("input-set.toml").is_file() {
         return Err("missing frozen inputs".into());
     }
-    for dir in ["forcing", "checkpoints"] {
-        let path = root.join(dir);
-        if path.exists() {
-            fs::remove_dir_all(path).map_err(|e| e.to_string())?;
+    fn clean(root: &Path) -> Result<(), String> {
+        let children = root.join("scenario-inputs");
+        if children.is_dir() {
+            for entry in fs::read_dir(children).map_err(|e| e.to_string())? {
+                let entry = entry.map_err(|e| e.to_string())?;
+                if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                    return Err("invalid scenario input directory".into());
+                }
+                clean(&entry.path())?;
+            }
         }
-    }
-    for path in [
-        root.join(super::PREPARED_ENGINE),
-        root.join("manifest.toml"),
-    ] {
-        if path.exists() {
-            fs::remove_file(path).map_err(|e| e.to_string())?;
+        for dir in ["forcing", "checkpoints"] {
+            let path = root.join(dir);
+            if path.is_dir() {
+                fs::remove_dir_all(path).map_err(|e| e.to_string())?;
+            }
         }
+        for name in [super::PREPARED_ENGINE, "manifest.toml"] {
+            let path = root.join(name);
+            if path.is_file() {
+                fs::remove_file(path).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
     }
+    clean(root)?;
     Ok(())
 }
 
@@ -704,13 +1269,56 @@ pub(crate) fn clean_materialized_inputs(root: &Path) -> Result<(), String> {
 mod registry_tests {
     use super::*;
     #[test]
+    fn portable_catalogs_require_an_exact_authenticated_index() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("work/inputs");
+        fs::create_dir_all(root.join("sources")).unwrap();
+        fs::write(root.join("sources/geometry.gtp"), b"geometry").unwrap();
+        let files = super::super::collect_inputs(&root).unwrap();
+        let mut manifest = InputSetManifest {
+            id: "test".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            engine: files[0].clone(),
+            recipe: crate::store::recipe::test_recipe(),
+            files,
+            objects: Vec::new(),
+            observation_snapshot: None,
+            metadata_snapshots: Vec::new(),
+        };
+        let catalog = root.join("sources/datasets.sqlite");
+        fs::write(&catalog, b"portable catalog").unwrap();
+        write_draft(&root.join("input-set.toml"), &manifest).unwrap();
+        assert_eq!(
+            read_input_set(&root).unwrap_err(),
+            "portable metadata index has unexpected or missing catalogs"
+        );
+        manifest.metadata_snapshots = super::super::collect_inputs(&root)
+            .unwrap()
+            .into_iter()
+            .filter(|f| portable_metadata_member(&f.path))
+            .collect();
+        write_draft(&root.join("input-set.toml"), &manifest).unwrap();
+        fs::write(&catalog, b"changed catalog").unwrap();
+        assert_eq!(
+            read_input_set(&root).unwrap_err(),
+            "portable dataset catalog failed integrity verification"
+        );
+        fs::remove_file(catalog).unwrap();
+        assert!(read_input_set(&root).is_err());
+    }
+    #[test]
     fn identical_baseline_members_with_different_extensions_share_one_object() {
         let temporary = tempfile::tempdir().unwrap();
         let workspace = temporary.path();
+        fs::create_dir(workspace.join("assets")).unwrap();
+        super::super::ObservationStore::create(&workspace.join("assets/registry.sqlite"), "UTC")
+            .unwrap();
         let sources = workspace.join("work/source");
         fs::create_dir_all(sources.join("baseline/Input")).unwrap();
         fs::write(sources.join("baseline/Input/MINI.gtp"), b"same geometry").unwrap();
         fs::write(sources.join("baseline/Input/MINI.mgb"), b"same geometry").unwrap();
+        fs::create_dir(sources.join("sources")).unwrap();
+        fs::write(sources.join("sources/geometry.gtp"), b"same geometry").unwrap();
         let files = super::super::collect_inputs(&sources).unwrap();
         let mut manifest = InputSetManifest {
             id: "test".into(),
@@ -720,11 +1328,11 @@ mod registry_tests {
             files,
             objects: Vec::new(),
             observation_snapshot: None,
+            metadata_snapshots: Vec::new(),
         };
         register_files(workspace, &sources, &mut manifest).unwrap();
         assert_eq!(manifest.objects[0].object, manifest.objects[1].object);
-        let selection = workspace.join("assets/selections/test");
-        fs::create_dir_all(&selection).unwrap();
+        let selection = workspace.join("runs/test.toml");
         for file in &manifest.files {
             assert_eq!(
                 fs::read(input_member(&selection, &manifest, file).unwrap()).unwrap(),
@@ -732,7 +1340,7 @@ mod registry_tests {
             );
         }
         assert_eq!(
-            fs::read_dir(workspace.join("assets/objects"))
+            fs::read_dir(workspace.join("assets/objects/model"))
                 .unwrap()
                 .count(),
             1

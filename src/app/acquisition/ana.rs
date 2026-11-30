@@ -131,7 +131,6 @@ fn import_readings(
 }
 
 struct Fetch<'a> {
-    workspace: &'a Path,
     cutoff: DateTime<Utc>,
     config: &'a AnaDocument,
     reference: DateTime<Tz>,
@@ -233,10 +232,6 @@ impl Fetch<'_> {
             if crate::store::digest_file(&path)? != expected {
                 return Err("retained ANA XML checksum mismatch".into());
             }
-            let source_path = path
-                .strip_prefix(self.workspace)
-                .map_err(|e| e.to_string())?
-                .to_path_buf();
             provenance.push(ObservationProvenance {
                 provider: "ana".into(),
                 station_id: station.station.station_id.clone(),
@@ -245,11 +240,10 @@ impl Fetch<'_> {
                 request_end: Some(end),
                 reference_time: self.reference.to_rfc3339(),
                 source_kind: "ana_xml".into(),
-                source_path,
                 sha256: format!("{:x}", Sha256::digest(&body)),
                 byte_length: body.len() as u64,
             });
-            outcome.raw_xml.push(path);
+
             rows.extend(
                 parse_ana_xml(&body, code, &station.variables)?
                     .into_iter()
@@ -266,10 +260,7 @@ impl Fetch<'_> {
         }
         self.control.check().map_err(|e| e.to_string())?;
         rows.sort_by_key(|row| row.time);
-        let path = station_dir.join("observed.csv");
         let csv = ana_csv(code, &rows)?;
-        write_new_atomic(&path, &csv)?;
-        outcome.csv = Some(path);
         outcome.normalized_rows = rows.len();
         self.control.check().map_err(|e| e.to_string())?;
         let replay_rows = read_ana_csv(csv.as_slice())?
@@ -292,6 +283,7 @@ impl Fetch<'_> {
             Some((&variables, &full_days, partial)),
             &provenance,
         )?;
+        outcome.canonical_revision = Some(store.revision().map_err(|e| e.to_string())?);
         Ok(())
     }
 }
@@ -312,11 +304,11 @@ pub(super) fn acquire(
         create_workspace_dir(workspace, root).map_err(|e| e.to_string())?;
         crate::store::sync_directory(workspace)?;
         crate::store::sync_directory(&workspace.join("downloads"))?;
-        let directory = tempfile::Builder::new()
+        let downloads = tempfile::Builder::new()
             .prefix(&format!("{}-", reference.format("%Y%m%dT%H%M%S")))
             .tempdir_in(workspace.join(root))
-            .map_err(|e| e.to_string())?
-            .keep();
+            .map_err(|e| e.to_string())?;
+        let directory = downloads.path().to_path_buf();
         let local_now = Utc::now().with_timezone(&Sao_Paulo);
         let cutoff = local_now
             .with_minute(0)
@@ -326,7 +318,6 @@ pub(super) fn acquire(
             .to_utc();
         crate::store::sync_directory(&workspace.join(root))?;
         let fetch = Fetch {
-            workspace,
             cutoff,
             config,
             reference,
@@ -369,15 +360,14 @@ pub(super) fn acquire(
     report
 }
 
-struct RetainedCsv {
-    path: PathBuf,
+struct SourceCsv {
     sha256: String,
     byte_length: u64,
 }
 #[derive(Default)]
 struct CsvGroup {
     rows: Vec<AnaReading>,
-    sources: Vec<RetainedCsv>,
+    sources: Vec<SourceCsv>,
 }
 
 pub(super) fn replay(
@@ -392,17 +382,7 @@ pub(super) fn replay(
     let mut groups = BTreeMap::<String, CsvGroup>::new();
     let mut files = BTreeSet::new();
     let mut report = AnaAcquisitionReport::default();
-    let root = Path::new("downloads/ana");
-    create_workspace_dir(workspace, root).map_err(|e| e.to_string())?;
-    crate::store::sync_directory(workspace)?;
-    crate::store::sync_directory(&workspace.join("downloads"))?;
-    let directory = tempfile::Builder::new()
-        .prefix("import-")
-        .tempdir_in(workspace.join(root))
-        .map_err(|e| e.to_string())?
-        .keep();
-    crate::store::sync_directory(&workspace.join(root))?;
-    for (index, path) in paths.iter().enumerate() {
+    for path in paths {
         if control.is_cancelled() {
             return Ok(report);
         }
@@ -416,21 +396,11 @@ pub(super) fn replay(
         let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let parsed =
             read_ana_csv(bytes.as_slice()).map_err(|e| format!("{}: {e}", path.display()))?;
-        let retained = directory.join(format!("{:06}.csv", index + 1));
-        write_new_atomic(&retained, &bytes)?;
-        let source_path = retained
-            .strip_prefix(workspace)
-            .map_err(|e| e.to_string())?
-            .to_path_buf();
         let sha256 = format!("{:x}", Sha256::digest(&bytes));
-        if crate::store::digest_file(&retained)? != (sha256.clone(), bytes.len() as u64) {
-            return Err("retained ANA CSV checksum mismatch".into());
-        }
         for (code, rows) in parsed {
             let group = groups.entry(code).or_default();
             group.rows.extend(rows);
-            group.sources.push(RetainedCsv {
-                path: source_path.clone(),
+            group.sources.push(SourceCsv {
                 sha256: sha256.clone(),
                 byte_length: bytes.len() as u64,
             });
@@ -465,8 +435,7 @@ pub(super) fn replay(
                 let provenance = sources
                     .into_iter()
                     .map(
-                        |RetainedCsv {
-                             path: source_path,
+                        |SourceCsv {
                              sha256,
                              byte_length,
                          }| ObservationProvenance {
@@ -477,7 +446,6 @@ pub(super) fn replay(
                             request_end: None,
                             reference_time: reference.to_rfc3339(),
                             source_kind: "ana_csv".into(),
-                            source_path,
                             sha256,
                             byte_length,
                         },
@@ -485,7 +453,10 @@ pub(super) fn replay(
                     .collect::<Vec<_>>();
                 import_readings(&mut store, reference, station, rows, None, &provenance)
             }) {
-            Ok(changed) => outcome.changed_samples = changed,
+            Ok(changed) => {
+                outcome.changed_samples = changed;
+                outcome.canonical_revision = Some(store.revision().map_err(|e| e.to_string())?);
+            }
             Err(error) => outcome.error = Some(error),
         }
         report.stations.push(outcome);
@@ -529,8 +500,8 @@ mod tests {
             .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let body = r#"<NewDataSet><DadosHidrometereologicos><CodEstacao>123</CodEstacao><DataHora>2026-07-20T12:00:00</DataHora><Chuva>1</Chuva></DadosHidrometereologicos><DadosHidrometereologicos><CodEstacao>123</CodEstacao><DataHora>2026-07-20T13:00:00</DataHora><Chuva>2</Chuva></DadosHidrometereologicos></NewDataSet>"#;
         let server = std::thread::spawn(move || {
-            let body = r#"<NewDataSet><DadosHidrometereologicos><CodEstacao>123</CodEstacao><DataHora>2026-07-20T12:00:00</DataHora><Chuva>1</Chuva></DadosHidrometereologicos><DadosHidrometereologicos><CodEstacao>123</CodEstacao><DataHora>2026-07-20T13:00:00</DataHora><Chuva>2</Chuva></DadosHidrometereologicos></NewDataSet>"#;
             for _ in 0..2 {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(&socket);
@@ -561,16 +532,13 @@ mod tests {
         fs::create_dir_all(workspace.join("downloads/ana")).unwrap();
         for (hour, requested) in [(12, 1), (12, 0), (13, 1)] {
             let reference = Sao_Paulo.with_ymd_and_hms(2026, 7, 20, hour, 0, 0).unwrap();
-            let output = tempfile::tempdir_in(workspace.join("downloads/ana"))
-                .unwrap()
-                .keep();
+            let output = tempfile::tempdir_in(workspace.join("downloads/ana")).unwrap();
             let fetch = Fetch {
-                workspace: &workspace,
                 cutoff: reference.to_utc(),
                 config: &options,
                 reference,
                 dates: (day, day),
-                directory: output,
+                directory: output.path().to_path_buf(),
                 client: &client,
                 control: &control,
             };
@@ -601,17 +569,16 @@ mod tests {
         let sources = store.acquisition_provenance().unwrap();
         assert_eq!(sources.len(), 2);
         for source in sources {
-            let bytes = fs::read(workspace.join(&source.source_path)).unwrap();
-            let expected_sha256 = format!("{:x}", Sha256::digest(&bytes));
+            let expected_sha256 = format!("{:x}", Sha256::digest(body.as_bytes()));
             assert_eq!(source.sha256, expected_sha256);
-            assert_eq!(source.byte_length, bytes.len() as u64);
+            assert_eq!(source.byte_length, body.len() as u64);
             assert_eq!(source.request_start, Some(day));
             assert_eq!(source.request_end, Some(day));
         }
     }
 
     #[test]
-    fn csv_replay_retains_original_and_registers_its_digest() {
+    fn csv_replay_preserves_user_source_and_discards_download_copy() {
         fs::create_dir_all("runs").unwrap();
         let dir = tempfile::tempdir_in("runs").unwrap();
         let workspace = dir.path().canonicalize().unwrap();
@@ -647,10 +614,8 @@ mod tests {
         let sources = store.acquisition_provenance().unwrap();
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].source_kind, "ana_csv");
-        assert_eq!(
-            fs::read(workspace.join(&sources[0].source_path)).unwrap(),
-            original
-        );
+
+        assert_eq!(fs::read(workspace.join("source.csv")).unwrap(), original);
         let expected_sha256 = format!("{:x}", Sha256::digest(original));
         assert_eq!(sources[0].sha256, expected_sha256);
         drop(store);

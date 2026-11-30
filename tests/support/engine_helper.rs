@@ -23,7 +23,7 @@ fn main() {
         .file_name()
         .unwrap()
         .to_string_lossy();
-    let control = fs::read_to_string(input.join("control.txt")).unwrap_or_default();
+    let control = fs::read_to_string(input.join("FCORPLU.txt")).unwrap_or_default();
     if control
         .lines()
         .any(|line| line == format!("log:{scenario}"))
@@ -141,7 +141,7 @@ fn main() {
         .lines()
         .any(|line| line == format!("malformed:{scenario}"))
     {
-        fs::write(output.join("YTUDO_prev.MGB"), [1]).unwrap();
+        fs::write(output.join("YTUDO.MGB"), [1]).unwrap();
     }
     if scenario != ".history" {
         fs::write(input.parent().unwrap().join("finished"), b"done").unwrap();
@@ -150,6 +150,6 @@ fn main() {
         .lines()
         .any(|line| line == format!("manifest:{scenario}"))
     {
-        fs::create_dir(input.ancestors().nth(3).unwrap().join("manifest.toml")).unwrap();
+        fs::create_dir(input.ancestors().nth(3).unwrap().join("active.toml")).unwrap();
     }
 }

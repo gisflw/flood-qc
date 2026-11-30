@@ -1,12 +1,11 @@
 use crate::model::{
-    EnginePlan, EngineStream, FloodHistory, HistoryResults, ProcessOutcome, capture_flood_history,
-    capture_flood_source, decode_outputs, quantize_levels, read_history, reference_levels,
-    run_engine, write_metadata, write_rainfall,
+    EnginePlan, EngineStream, ProcessOutcome, capture_flood_source, decode_outputs, run_engine,
+    write_metadata, write_rainfall,
 };
 use crate::store::{
     FLOOD_SOURCE_DIAGNOSTIC, FLOOD_SOURCE_FILE, RunAttemptManifest, ScenarioFailure,
     ScenarioRecord, active_run, collect_run_diagnostics, digest_file, publish_run_checked,
-    read_basin_forcing, read_operation_manifest, recover_run_cache, run_cache_root, run_stage_id,
+    read_basin_forcing, read_operation_manifest, recover_run_cache, run_stage_id,
     stage_working_inputs, sync_tree, write_run_attempt, write_run_journal, write_run_manifest,
 };
 use serde::Serialize;
@@ -24,7 +23,6 @@ use std::{
 pub enum OperationStage {
     Acquisition,
     Preparation,
-    History,
     Scenarios,
     Finalization,
 }
@@ -63,7 +61,7 @@ pub enum OperationEvent {
     },
     Scenario(ScenarioProgress),
     EngineOutput {
-        /// The scenario ID, or `None` for the shared history run.
+        /// The scenario ID, or `None` for a standalone engine invocation.
         scenario: Option<String>,
         stream: OperationLogStream,
         /// Unmodified bytes. A chunk can end in the middle of a line or character.
@@ -90,6 +88,7 @@ pub struct OperationControl {
     committed: Arc<Mutex<bool>>,
     observer: Option<Observer>,
     force_acquisition: bool,
+    replacement: Option<crate::store::CacheReplacement>,
 }
 
 impl OperationControl {
@@ -102,6 +101,15 @@ impl OperationControl {
             observer: Some(Observer(Arc::new(observer))),
             ..Self::default()
         }
+    }
+
+    pub(super) fn validate_replacement(&self, workspace: &Path) -> Result<(), OperationError> {
+        crate::store::validate_cache_replacement(workspace, self.replacement.as_ref())
+            .map_err(|e| store_error(workspace, e))
+    }
+    pub fn with_replacement(mut self, choice: crate::store::CacheReplacement) -> Self {
+        self.replacement = Some(choice);
+        self
     }
 
     pub fn with_force_acquisition(mut self, force: bool) -> Self {
@@ -287,6 +295,8 @@ pub struct ExecutionReport {
     pub status: BatchStatus,
     pub scenarios: Vec<ScenarioExecution>,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publication_warning: Option<String>,
 }
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -362,17 +372,46 @@ fn validate_recipe(
     scenarios: &[ScenarioRecord],
 ) -> Result<crate::store::PreparationDocument, String> {
     use crate::store::{ObservationSelection, ObservationStore};
-    if recipe.historical_count == 0 || recipe.forecast_count == 0 || recipe.omp_threads == 0 {
+    for (id, child) in &recipe.scenario_inputs {
+        if !recipe.document.scenarios.iter().any(|s| s.id == *id)
+            || !child.scenario_inputs.is_empty()
+            || child.document.scenarios.len() != 1
+            || child.document.scenarios[0].id != *id
+        {
+            return Err("invalid scenario-specific input membership".into());
+        }
+        validate_recipe(
+            &root.join("scenario-inputs").join(id),
+            child,
+            &[scenario_record(id.clone())],
+        )?;
+    }
+    if recipe.observation_registry_id.is_none() && !recipe.scenario_inputs.is_empty() {
+        if recipe.scenario_inputs.len() != scenarios.len()
+            || recipe.document.scenarios.len() != scenarios.len()
+            || scenarios
+                .iter()
+                .any(|s| !recipe.scenario_inputs.contains_key(&s.id))
+        {
+            return Err("scenario-specific recipe membership differs".into());
+        }
+        for child in recipe.scenario_inputs.values() {
+            if child.historical_count != recipe.historical_count
+                || child.forecast_count != recipe.forecast_count
+                || child.document.time_zone != recipe.document.time_zone
+            {
+                return Err("scenario interval differs from experiment".into());
+            }
+        }
+        return Ok(recipe.document.clone());
+    }
+    if recipe.historical_count == 0 || recipe.omp_threads == 0 {
         return Err("invalid prepared timing or thread count".into());
     }
     let count = recipe
         .historical_count
         .checked_add(recipe.forecast_count)
         .ok_or("timeline overflow")?;
-    let binding: ExecutionRecipe = crate::store::read_draft(&root.join("sources/recipe.toml"))?;
-    if binding != *recipe {
-        return Err("recipe differs from frozen input values".into());
-    }
     let document = recipe.document.clone();
     let selected_series = recipe.selected_series.clone();
     let selected_stations = recipe.selected_stations.clone();
@@ -405,6 +444,12 @@ fn validate_recipe(
             != serde_json::to_value(&document).map_err(|error| error.to_string())?
         {
             return Err("recipe differs from retained request".into());
+        }
+    }
+    for name in crate::model::definition(&document.engine.definition)?.required_inputs() {
+        let path = Path::new("baseline/Input").join(name);
+        if !root.join(&path).is_file() {
+            return Err(format!("missing selected engine input {}", path.display()));
         }
     }
     super::additional::check_engine(&document, &root.join(crate::store::PREPARED_ENGINE))?;
@@ -440,9 +485,8 @@ fn validate_recipe(
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
                     || !root
-                        .join("sources/forecasts")
-                        .join(asset)
-                        .join("native.nc")
+                        .join("sources/forecasts/objects/forecast")
+                        .join(format!("{asset}.nc"))
                         .is_file()
                 {
                     return Err("invalid frozen forecast selection".into());
@@ -487,40 +531,22 @@ fn validate_recipe(
     } else if path.exists() {
         return Err("additional forcing has no recipe selection".into());
     }
-    let parse = |value: &str| {
-        chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S").map_err(|e| e.to_string())
-    };
-    if first.timeline.bounds[0].end != parse(&document.historical_first_end)?
-        || first.timeline.bounds[recipe.historical_count - 1].end
-            != parse(&document.historical_last_end)?
-        || first.timeline.bounds[recipe.historical_count].end
-            != parse(&document.forecast_first_end)?
-        || first.timeline.bounds[count - 1].end != parse(&document.forecast_last_end)?
-        || document.reference_time != document.historical_last_end
-        || first
-            .timeline
-            .bounds
-            .iter()
-            .any(|interval| interval.end - interval.start != chrono::Duration::hours(1))
-        || first
-            .timeline
-            .bounds
-            .windows(2)
-            .any(|window| window[0].end != window[1].start)
+    let validated = super::request::validate_document(document.clone(), Vec::new())
+        .map_err(|error| error.to_string())?;
+    let mut expected = validated.historical;
+    if recipe.historical_count != expected.bounds.len()
+        || recipe.forecast_count != validated.forecast.bounds.len()
     {
+        return Err("forcing counts differ from recipe".into());
+    }
+    expected.bounds.extend(validated.forecast.bounds);
+    if first.timeline != expected {
         return Err("forcing interval labels disagree with recipe".into());
     }
-    let history_len = recipe
-        .historical_count
-        .checked_mul(first.basins.mini_ids.len())
-        .ok_or("forcing shape overflow")?;
     for scenario in scenarios {
         let forcing = read_basin_forcing(&root.join("forcing").join(format!("{}.nc", scenario.id)))
             .map_err(|e| e.to_string())?;
         if forcing.timeline != first.timeline
-            || forcing.basins != first.basins
-            || forcing.values[..history_len] != first.values[..history_len]
-            || forcing.valid[..history_len] != first.valid[..history_len]
             || forcing
                 .values
                 .iter()
@@ -596,68 +622,42 @@ fn prepare_worker(
     snapshot: &Path,
     root: &Path,
     scenario: &str,
-    history: bool,
     recipe: &ExecutionRecipe,
 ) -> Result<EnginePlan, String> {
-    let worker = root
-        .join("scenarios")
-        .join(if history { ".history" } else { scenario });
-    fs::create_dir(&worker).map_err(|e| e.to_string())?;
+    let files = crate::model::definition(&recipe.document.engine.definition)?;
+    let worker = root.join(".engine").join(scenario);
+    fs::create_dir_all(&worker).map_err(|e| e.to_string())?;
     let input = worker.join("Input");
     stage_working_inputs(&snapshot.join("baseline/Input"), &input)?;
-    let mut forcing = read_basin_forcing(&snapshot.join("forcing").join(format!("{scenario}.nc")))
+    for alias in &files.geometry_aliases {
+        crate::store::copy_staged_tree(&input.join(&files.geometry), &input.join(alias))?;
+    }
+    let forcing = read_basin_forcing(&snapshot.join("forcing").join(format!("{scenario}.nc")))
         .map_err(|e| e.to_string())?;
     let total = recipe
         .historical_count
         .checked_add(recipe.forecast_count)
         .ok_or("invalid counts")?;
-    if forcing.timeline.bounds.len() != total
-        || recipe.historical_count == 0
-        || recipe.forecast_count == 0
-    {
+    if forcing.timeline.bounds.len() != total || total == 0 {
         return Err("forcing timeline mismatch".into());
     }
-    let first = forcing.timeline.bounds[0].end;
-    let forecast_first = forcing.timeline.bounds[recipe.historical_count].end;
-    let horizon = if history { 0 } else { recipe.forecast_count };
-    if history {
-        forcing.timeline.bounds.truncate(recipe.historical_count);
-        forcing
-            .values
-            .truncate(recipe.historical_count * forcing.basins.mini_ids.len());
-        forcing
-            .valid
-            .truncate(recipe.historical_count * forcing.basins.mini_ids.len());
-    }
-    write_rainfall(&input.join("CHUVABIN.hig"), &forcing)?;
+    write_rainfall(&input.join(&files.rainfall), &forcing)?;
     write_metadata(
+        files,
         &input,
-        first,
-        forecast_first,
-        forcing.timeline.bounds.len(),
-        horizon,
+        forcing.timeline.bounds[0].end,
+        total,
         &forcing.basins,
     )?;
     let additional = snapshot.join("forcing/additional.toml");
     if additional.is_file() {
-        let values: crate::store::PreparedAdditionalForcing =
+        let selected: crate::store::PreparedAdditionalForcing =
             crate::store::read_draft(&additional)?;
-        let selected = if history {
-            values
-                .prefix(recipe.historical_count)
-                .map_err(|e| e.to_string())?
-        } else {
-            values
-        };
-        crate::model::write_additional_forcing(&input, &selected)?;
+        crate::model::write_additional_forcing(files, &input, &selected)?;
     }
     // This executable unconditionally reads DATA.hot. An instruction beyond
     // the worker's axis explicitly requests no save during this execution.
-    let requested = if history {
-        None
-    } else {
-        hot_save_time(&recipe.document)?
-    };
+    let requested = hot_save_time(&recipe.document)?;
     let save_at = requested
         .or_else(|| {
             forcing
@@ -668,8 +668,9 @@ fn prepare_worker(
                 .checked_add_signed(chrono::Duration::hours(1))
         })
         .ok_or("state-save instruction exceeds the supported calendar")?;
-    crate::model::write_hot_save_request(&input, save_at)?;
+    crate::model::write_hot_save_request(files, &input, save_at)?;
     Ok(EnginePlan {
+        definition: files.clone(),
         executable: snapshot.join(crate::store::PREPARED_ENGINE),
         cwd: worker.clone(),
         input,
@@ -702,8 +703,7 @@ fn scenario_record(id: String) -> ScenarioRecord {
         error: None,
         stdout: None,
         stderr: None,
-        basin_result: None,
-        station_result: None,
+        simulation_result: None,
     }
 }
 
@@ -753,6 +753,7 @@ pub(super) fn lock_workspace_job(workspace: &Path) -> Result<std::fs::File, Oper
         },
         std::fs::TryLockError::Error(e) => store_error(workspace, e),
     })?;
+    crate::store::recover_history(workspace).map_err(|e| store_error(workspace, e))?;
     Ok(lock)
 }
 
@@ -806,11 +807,11 @@ pub(super) fn run_captured_locked(
                 workspace,
                 &report.prepared,
                 &attempt.attempt_id,
+                false,
             )
             .map_err(|e| store_error(workspace, e))?;
             let metadata: crate::store::InputSetManifest =
-                crate::store::read_draft(&frozen.join("input-set.toml"))
-                    .map_err(|e| store_error(&frozen, e))?;
+                crate::store::read_input_set(&frozen).map_err(|e| store_error(&frozen, e))?;
             attempt.operation = Some(operation_from_inputs(&metadata));
             write_run_journal(run_root, attempt).map_err(|e| store_error(run_root, e))?;
             let materialized = super::input_sets::materialize_captured(
@@ -911,6 +912,8 @@ fn run_attempt(
     execute: impl FnOnce(&Path, &mut RunAttemptManifest) -> Result<ExecutionReport, OperationError>,
 ) -> Result<ExecutionReport, OperationError> {
     control.check()?;
+    crate::store::validate_cache_replacement(workspace, control.replacement.as_ref())
+        .map_err(|error| store_error(workspace, error))?;
     use chrono::{Offset, TimeZone};
     let (reference, zone) = reference;
     let zone: chrono_tz::Tz = zone.parse().map_err(|e| store_error(workspace, e))?;
@@ -933,54 +936,40 @@ fn run_attempt(
     write_run_journal(&run_root, &attempt).map_err(|error| store_error(&run_root, error))?;
     control.set_progress(OperationStage::Preparation, None, Some(run_root.clone()));
     let result = execute(&run_root, &mut attempt);
-    let frozen = workspace
-        .join("assets/selections")
-        .join(&attempt.attempt_id);
-    let cleanup = if frozen.join("input-set.toml").is_file() {
-        (|| -> Result<(), OperationError> {
-            let input_set: crate::store::InputSetManifest =
-                crate::store::read_draft(&frozen.join("input-set.toml"))
-                    .map_err(|e| store_error(&frozen, e))?;
-            if attempt.operation.is_none() {
-                attempt.operation = Some(operation_from_inputs(&input_set));
-            }
-            if let Some(operation) = &mut attempt.operation {
-                operation.inputs = input_set.files;
-                operation.recipe.input_set_id = Some(input_set.id);
-            }
-            crate::store::clean_materialized_inputs(&frozen).map_err(|e| store_error(&frozen, e))
-        })()
-    } else {
-        Ok(())
-    };
-    let cleanup = cleanup.and_then(|()| {
+    let cleanup = (|| {
         let materialized = workspace
             .join("work")
             .join(format!(".inputs-{}", attempt.attempt_id));
         if materialized.exists() {
-            fs::remove_dir_all(&materialized).map_err(|e| store_error(&materialized, e))?;
+            fs::remove_dir_all(&materialized).map_err(|error| store_error(&materialized, error))?;
         }
         Ok(())
-    });
+    })();
     let result = result.and_then(|report| cleanup.map(|()| report));
 
     let result = result.and_then(|report| {
         control.check()?;
         attempt.finish("completed", None);
         write_run_journal(&run_root, &attempt).map_err(|error| store_error(&run_root, error))?;
-        publish_run_checked(workspace, &run_root, |commit| {
-            let mut committed = control
-                .committed
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            control.check().map_err(|error| error.to_string())?;
-            commit()?;
-            *committed = true;
-            Ok(())
-        })
+        let published = publish_run_checked(
+            workspace,
+            &run_root,
+            control.replacement.as_ref(),
+            |commit| {
+                let mut committed = control
+                    .committed
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                control.check().map_err(|error| error.to_string())?;
+                commit()?;
+                *committed = true;
+                Ok(())
+            },
+        )
         .map_err(|error| store_error(&run_root, error))?;
-        let destination = workspace.join("results").join(&attempt.attempt_id);
+        let destination = published.root;
         let mut report = report;
+        report.publication_warning = published.recovery_warning;
         fn relocate(path: &mut PathBuf, old: &Path, new: &Path) {
             if let Ok(relative) = path.strip_prefix(old) {
                 *path = new.join(relative);
@@ -1109,9 +1098,13 @@ fn execute_in_stage(
     let PreparedAdmission {
         mut manifest,
         identity: manifest_identity,
-        recipe,
+        mut recipe,
         document,
     } = admitted;
+    let captured: crate::store::InputSetManifest =
+        crate::store::read_input_set(prepared).map_err(|error| store_error(prepared, error))?;
+    recipe.registered_inputs = captured.objects.clone();
+    manifest.recipe = recipe.clone();
     control.selection(&document);
     manifest.preparation_sha256 = Some(manifest_identity.0.clone());
     manifest.state = "running".into();
@@ -1131,9 +1124,6 @@ fn execute_in_stage(
             "prepared manifest changed while freezing",
         ));
     }
-    fs::create_dir(run_root.join("scenarios"))
-        .and_then(|()| fs::create_dir(run_root.join("results")))
-        .map_err(|error| store_error(run_root, error))?;
     manifest.scenarios =
         execute_scenarios(run_root, &snapshot, &recipe, &manifest.scenarios, control);
     control.set_progress(
@@ -1170,17 +1160,15 @@ fn execute_in_stage(
             .map_err(|error| store_error(run_root, error))?;
         crate::store::clean_materialized_inputs(&snapshot)
             .map_err(|error| store_error(run_root, error))?;
-        for record in &manifest.scenarios {
-            let worker = run_root.join("scenarios").join(&record.id);
-            clean_worker(&worker, true).map_err(|error| store_error(&worker, error))?;
+        let workers = run_root.join(".engine");
+        if workers.exists() {
+            fs::remove_dir_all(&workers).map_err(|error| store_error(&workers, error))?;
         }
-        let history = run_root.join("scenarios/.history");
-        clean_worker(&history, false).map_err(|error| store_error(&history, error))?;
         let input_set: crate::store::InputSetManifest =
             crate::store::read_draft(&snapshot.join("input-set.toml"))
                 .map_err(|error| store_error(&snapshot, error))?;
         manifest.inputs = input_set.files;
-        manifest.recipe.input_set_id = Some(input_set.id);
+        manifest.recipe.registered_inputs = input_set.objects;
         attempt.operation = Some(manifest.clone());
         write_run_journal(run_root, attempt).map_err(|error| store_error(run_root, error))?;
         write_run_manifest(run_root, &manifest).map_err(|error| store_error(run_root, error))?;
@@ -1210,24 +1198,19 @@ fn execute_in_stage(
                 .flatten()
                 .map(|p| run_root.join(p))
                 .collect(),
-            results: [record.basin_result.as_ref(), record.station_result.as_ref()]
+            results: [record.simulation_result.as_ref()]
                 .into_iter()
                 .flatten()
                 .map(|p| run_root.join(p))
                 .chain(
                     (record.state == "completed")
-                        .then(|| {
-                            run_root
-                                .join("results")
-                                .join(&record.id)
-                                .join(FLOOD_SOURCE_FILE)
-                        })
+                        .then(|| run_root.join(&record.id).join(FLOOD_SOURCE_FILE))
                         .filter(|path| path.is_file()),
                 )
                 .chain(
                     (record.state == "completed")
-                        .then(|| run_root.join("scenarios").join(&record.id).join("state"))
-                        .filter(|path| path.is_dir()),
+                        .then(|| run_root.join(&record.id).join("state.toml"))
+                        .filter(|path| path.is_file()),
                 )
                 .collect(),
             error: record.error.clone(),
@@ -1244,6 +1227,7 @@ fn execute_in_stage(
         },
         scenarios,
         error: manifest.error.clone(),
+        publication_warning: None,
     };
     if cancelled || !complete {
         Err(OperationError::BatchFailed {
@@ -1254,54 +1238,6 @@ fn execute_in_stage(
     }
 }
 
-fn clean_worker(path: &Path, success: bool) -> std::io::Result<()> {
-    let entries = match fs::read_dir(path) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name == "logs" || (success && (name == "Output" || name == "state")) {
-            continue;
-        }
-        if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(entry.path())?;
-        } else {
-            fs::remove_file(entry.path())?;
-        }
-    }
-    if success {
-        let output = path.join("Output");
-        for entry in fs::read_dir(output)? {
-            let entry = entry?;
-            if [
-                "QTUDO_Inercial_Atual.MGB",
-                "QTUDO_Inercial_Prev.MGB",
-                "YTUDO.MGB",
-                "YTUDO_prev.MGB",
-            ]
-            .iter()
-            .any(|name| entry.file_name() == *name)
-            {
-                continue;
-            }
-            if entry.file_type()?.is_dir() {
-                fs::remove_dir_all(entry.path())?;
-            } else {
-                fs::remove_file(entry.path())?;
-            }
-        }
-    }
-    Ok(())
-}
-
-struct SharedHistory {
-    hydrology: HistoryResults,
-    flood: Result<FloodHistory, String>,
-}
-
 fn execute_scenarios(
     root: &Path,
     snapshot: &Path,
@@ -1309,56 +1245,6 @@ fn execute_scenarios(
     requested: &[ScenarioRecord],
     control: &OperationControl,
 ) -> Vec<ScenarioRecord> {
-    control.set_progress(OperationStage::History, None, Some(root.to_path_buf()));
-    let first = &requested[0].id;
-    let history = control
-        .check()
-        .map_err(|e| e.to_string())
-        .and_then(|()| prepare_worker(snapshot, root, first, true, recipe))
-        .and_then(|plan| {
-            let outcome = control.run_engine(&plan, None)?;
-            if let Some(error) = outcome.error {
-                return Err(format!("history run: {error}"));
-            }
-            let forcing = read_basin_forcing(&snapshot.join("forcing").join(format!("{first}.nc")))
-                .map_err(|e| e.to_string())?;
-            let count = recipe
-                .historical_count
-                .checked_mul(forcing.basins.mini_ids.len())
-                .ok_or("history length overflow")?;
-            let history = read_history(&plan.output, count)?;
-            let flood =
-                capture_flood_history(&plan, &forcing, recipe.historical_count, &history.level_m);
-            Ok(SharedHistory {
-                hydrology: history,
-                flood,
-            })
-        });
-    let history = match history {
-        Ok(value) => value,
-        Err(error) => {
-            for item in requested {
-                control.scenario_state(&item.id, "failed");
-            }
-            return requested
-                .iter()
-                .map(|item| {
-                    let mut record = scenario_record(item.id.clone());
-                    record.state = "failed".into();
-                    record.error = Some(ScenarioFailure {
-                        stage: "history".into(),
-                        message: error.clone(),
-                        log_paths: vec![
-                            PathBuf::from("scenarios/.history/logs/stdout.log"),
-                            PathBuf::from("scenarios/.history/logs/stderr.log"),
-                        ],
-                    });
-                    record.finished_at = Some(now(recipe));
-                    record
-                })
-                .collect();
-        }
-    };
     control.set_progress(OperationStage::Scenarios, None, Some(root.to_path_buf()));
     for item in requested {
         control.scenario_state(&item.id, "pending");
@@ -1367,9 +1253,7 @@ fn execute_scenarios(
         let handles: Vec<_> = requested
             .iter()
             .map(|item| {
-                let history = &history;
-                scope
-                    .spawn(move || run_scenario(root, snapshot, recipe, &item.id, history, control))
+                scope.spawn(move || run_scenario(root, snapshot, recipe, &item.id, control))
             })
             .collect();
         handles
@@ -1399,20 +1283,31 @@ fn run_scenario(
     snapshot: &Path,
     recipe: &ExecutionRecipe,
     id: &str,
-    history: &SharedHistory,
     control: &OperationControl,
 ) -> ScenarioRecord {
+    let source = recipe.scenario_source(snapshot, id);
+    let recipe = recipe.for_scenario(id);
+    let snapshot = source.as_path();
     control.scenario_state(id, "running");
     let mut record = scenario_record(id.into());
     record.state = "running".into();
     record.started_at = Some(now(recipe));
     let result = (|| -> Result<(), String> {
         control.check().map_err(|e| e.to_string())?;
-        let plan = prepare_worker(snapshot, root, id, false, recipe)?;
+        let plan = prepare_worker(snapshot, root, id, recipe)?;
         control.check().map_err(|e| e.to_string())?;
-        record.stdout = Some(Path::new("scenarios").join(id).join("logs/stdout.log"));
-        record.stderr = Some(Path::new("scenarios").join(id).join("logs/stderr.log"));
-        let outcome = control.run_engine(&plan, Some(id))?;
+        record.stdout = Some(Path::new(id).join("stdout.log"));
+        record.stderr = Some(Path::new(id).join("stderr.log"));
+        let result_dir = root.join(id);
+        fs::create_dir_all(&result_dir).map_err(|error| error.to_string())?;
+        let outcome = control.run_engine(&plan, Some(id));
+        for name in ["stdout.log", "stderr.log", "execution.toml"] {
+            let source = plan.logs.join(name);
+            if source.is_file() {
+                fs::copy(source, result_dir.join(name)).map_err(|error| error.to_string())?;
+            }
+        }
+        let outcome = outcome?;
         record.exit_code = outcome.exit_code;
         record.signal = outcome.signal;
         if let Some(error) = outcome.error {
@@ -1424,6 +1319,7 @@ fn run_scenario(
         if let Some(at) = hot_save_time(&recipe.document)? {
             let state = plan.cwd.join("state");
             crate::model::package_hot_start(
+                &plan.definition,
                 &plan.output,
                 &state,
                 at,
@@ -1436,18 +1332,27 @@ fn run_scenario(
                     time_zone: forcing.timeline.time_zone.clone(),
                     scenario: id.into(),
                     engine_sha256: digest_file(&plan.executable)?.0,
-                    geometry_sha256: digest_file(&plan.input.join("Cell.hig"))?.0,
-                    soil_sha256: digest_file(&plan.input.join("paruso.hig"))?.0,
+                    geometry_sha256: digest_file(&plan.input.join(&plan.definition.geometry))?.0,
+                    soil_sha256: digest_file(&plan.input.join(&plan.definition.soil))?.0,
                     files: crate::store::collect_inputs(&state)?,
                 },
             )?;
         }
+        for name in plan.definition.captured_inputs() {
+            if name == plan.definition.geometry {
+                continue;
+            }
+            let path = plan.input.join(name);
+            if path.is_file() {
+                crate::store::copy_staged_tree(&path, &result_dir.join(name))?;
+            }
+        }
         let mut hashes = String::new();
         for path in [
-            plan.input.join("PARHIG.hig"),
-            plan.input.join("Previsao.meta"),
-            plan.input.join("CHUVABIN.hig"),
-            plan.input.join("MINI.gtp"),
+            plan.input.join(&plan.definition.controls),
+            plan.input.join(&plan.definition.startup_controls),
+            plan.input.join(&plan.definition.rainfall),
+            plan.input.join(&plan.definition.geometry),
             snapshot.join(crate::store::PREPARED_ENGINE),
         ] {
             hashes.push_str(&digest_file(&path)?.0);
@@ -1455,14 +1360,16 @@ fn run_scenario(
         use sha2::{Digest, Sha256};
         let snapshot_hash = format!("{:x}", Sha256::digest(hashes.as_bytes()));
         let mut processing = serde_json::Map::new();
-        processing.insert(
-            "reference_time".into(),
-            forcing.timeline.bounds[recipe.historical_count - 1]
-                .end
-                .format("%Y-%m-%dT%H:%M:%S")
-                .to_string()
-                .into(),
-        );
+        if recipe.forecast_count > 0 {
+            processing.insert(
+                "reference_time".into(),
+                forcing.timeline.bounds[recipe.historical_count - 1]
+                    .end
+                    .format("%Y-%m-%dT%H:%M:%S")
+                    .to_string()
+                    .into(),
+            );
+        }
         processing.insert(
             "engine_sha256".into(),
             digest_file(&snapshot.join(crate::store::PREPARED_ENGINE))?
@@ -1475,11 +1382,11 @@ fn run_scenario(
         {
             let mut selected = serde_json::Map::new();
             for name in [
-                "QOBS_hora.PRN",
-                "QSUBST_hora.PRN",
-                "vento.txt",
-                "Cell.hig",
-                "paruso.hig",
+                plan.definition.observed_flow.as_str(),
+                &plan.definition.reservoir_flow,
+                &plan.definition.wind,
+                &plan.definition.geometry,
+                &plan.definition.soil,
             ] {
                 let path = plan.input.join(name);
                 if path.is_file() {
@@ -1489,55 +1396,37 @@ fn run_scenario(
             processing.insert("engine_input_sha256".into(), selected.into());
         }
         forcing.provenance.processing = processing.into();
-        let raw = decode_outputs(
-            &plan.output,
-            forcing,
-            recipe.historical_count,
-            recipe.forecast_count,
-            &history.hydrology,
-        )?;
-        let basin = quantize_levels(&raw)?;
-        let station = reference_levels(&raw, &recipe.selected_station_ids, &recipe.offsets)?;
-        let result_dir = root.join("results").join(id);
-        fs::create_dir(&result_dir).map_err(|e| e.to_string())?;
-        crate::store::write_result_series(&result_dir.join("basin.nc"), &basin)
+        let mut segments = vec![0; recipe.historical_count];
+        segments.extend(vec![1; recipe.forecast_count]);
+        let basin = decode_outputs(&plan.definition, &plan.output, forcing, segments)?;
+        crate::store::write_result_series(&result_dir.join("simulation.nc"), &basin)
             .map_err(|e| e.to_string())?;
-        crate::store::write_station_results(&result_dir.join("station.nc"), &station)
+        crate::store::read_result_series(&result_dir.join("simulation.nc"))
             .map_err(|e| e.to_string())?;
-        crate::store::read_result_series(&result_dir.join("basin.nc"))
-            .map_err(|e| e.to_string())?;
-        crate::store::read_station_results(&result_dir.join("station.nc"))
-            .map_err(|e| e.to_string())?;
-        let evidence = result_dir.join("engine-inputs");
-        fs::create_dir(&evidence).map_err(|e| e.to_string())?;
-        for name in ["PARHIG.hig", "Previsao.meta"] {
-            fs::copy(plan.input.join(name), evidence.join(name)).map_err(|e| e.to_string())?;
-        }
-        fs::write(
-            evidence.join("CHUVABIN.sha256"),
-            digest_file(&plan.input.join("CHUVABIN.hig"))?.0,
-        )
-        .map_err(|e| e.to_string())?;
-        sync_tree(&result_dir)?;
-        let flood = history
-            .flood
-            .as_ref()
-            .map_err(|error| format!("shared flood history unavailable: {error}"))
-            .and_then(|history| {
-                capture_flood_source(&plan, id, history, &raw.forcing, &raw.level_m)
-            })
-            .and_then(|source| {
+        let flood =
+            capture_flood_source(&plan, id, &basin, recipe.historical_count).and_then(|source| {
                 crate::store::write_flood_source(&result_dir.join(FLOOD_SOURCE_FILE), &source)
                     .map_err(|error| error.to_string())
             });
         if let Err(error) = flood {
-            let _ = crate::store::write_atomic(
+            crate::store::write_atomic(
                 &result_dir.join(FLOOD_SOURCE_DIAGNOSTIC),
                 format!("{error}\n").as_bytes(),
-            );
+            )?;
         }
-        record.basin_result = Some(Path::new("results").join(id).join("basin.nc"));
-        record.station_result = Some(Path::new("results").join(id).join("station.nc"));
+        // Raw time-series streams are temporary conversion inputs. State files
+        // have already been packaged separately when explicitly requested.
+        fs::remove_dir_all(&plan.output).map_err(|error| error.to_string())?;
+        let state = plan.cwd.join("state");
+        if state.is_dir() {
+            for entry in fs::read_dir(state).map_err(|error| error.to_string())? {
+                let entry = entry.map_err(|error| error.to_string())?;
+                fs::copy(entry.path(), result_dir.join(entry.file_name()))
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        sync_tree(&result_dir)?;
+        record.simulation_result = Some(Path::new(id).to_path_buf().join("simulation.nc"));
         Ok(())
     })();
     record.finished_at = Some(now(recipe));
@@ -1582,14 +1471,13 @@ pub fn with_active_run<T>(
 }
 
 pub fn read_trial(root: &Path) -> Result<TrialCache, OperationError> {
-    if let Some(workspace) = root.parent().and_then(Path::parent)
-        && root.parent() == Some(run_cache_root(workspace).as_path())
-        && run_cache_root(workspace).join("access.lock").is_file()
+    if root.file_name().is_some_and(|name| name == "cache")
+        && let Some(workspace) = root.parent()
     {
         return crate::store::with_available_run(workspace, root, true, |path| {
-            read_trial_artifacts(path).map_err(|e| e.to_string())
+            read_trial_artifacts(path).map_err(|error| error.to_string())
         })
-        .map_err(|e| store_error(root, e));
+        .map_err(|error| store_error(root, error));
     }
     read_trial_artifacts(root)
 }
@@ -1609,40 +1497,17 @@ fn read_trial_artifacts(root: &Path) -> Result<TrialCache, OperationError> {
         {
             return Err(store_error(root, "invalid scenario ID"));
         }
-        let basin = root.join("results").join(id).join("basin.nc");
-        let station = root.join("results").join(id).join("station.nc");
+        let basin = root.join(id).join("simulation.nc");
         let values = crate::store::read_result_series(&basin).map_err(|e| store_error(root, e))?;
-        crate::store::read_station_results(&station).map_err(|e| store_error(root, e))?;
-        if manifest.preparation_sha256.is_some() {
-            for name in [
-                "QTUDO_Inercial_Atual.MGB",
-                "QTUDO_Inercial_Prev.MGB",
-                "YTUDO.MGB",
-                "YTUDO_prev.MGB",
-            ] {
-                if !root
-                    .join("scenarios")
-                    .join(id)
-                    .join("Output")
-                    .join(name)
-                    .is_file()
-                {
-                    return Err(store_error(
-                        root,
-                        format!("missing engine stream for {id}: {name}"),
-                    ));
-                }
-            }
-        }
-        let mut results = vec![basin, station];
-        let flood = root.join("results").join(id).join(FLOOD_SOURCE_FILE);
+        let mut results = vec![basin];
+        let flood = root.join(id).join(FLOOD_SOURCE_FILE);
         if flood.is_file() {
             results.push(flood);
         }
         if let Some(at) =
             hot_save_time(&manifest.recipe.document).map_err(|e| store_error(root, e))?
         {
-            let state = root.join("scenarios").join(id).join("state");
+            let state = root.join(id);
             let record: crate::store::HotStartManifest =
                 crate::store::read_draft(&state.join("state.toml"))
                     .map_err(|e| store_error(root, e))?;
@@ -1657,19 +1522,21 @@ fn read_trial_artifacts(root: &Path) -> Result<TrialCache, OperationError> {
                     "state provenance differs from its completed scenario",
                 ));
             }
-            let actual = crate::store::collect_inputs(&state).map_err(|e| store_error(root, e))?;
-            let actual: Vec<_> = actual
-                .into_iter()
-                .filter(|file| file.path != Path::new("state.toml"))
-                .collect();
-            if actual != record.files || actual.len() != 6 {
-                return Err(store_error(
-                    root,
-                    "retained state differs from its integrity index",
-                ));
+            if record.files.len() != 6 {
+                return Err(store_error(root, "invalid state file membership"));
             }
-            crate::model::validate_hot_start(&state, at, values.basins.mini_ids.len())
-                .map_err(|e| store_error(root, e))?;
+            crate::store::verify_inputs(&state, &record.files)
+                .map_err(|error| store_error(root, error))?;
+            crate::model::validate_hot_start(
+                crate::model::definition(
+                    &manifest.recipe.for_scenario(id).document.engine.definition,
+                )
+                .map_err(|e| store_error(root, e))?,
+                &state,
+                at,
+                values.basins.mini_ids.len(),
+            )
+            .map_err(|e| store_error(root, e))?;
             results.push(state);
         }
         scenarios.push(ScenarioExecution {
@@ -1679,7 +1546,7 @@ fn read_trial_artifacts(root: &Path) -> Result<TrialCache, OperationError> {
             signal: record.signal,
             logs: ["stdout.log", "stderr.log"]
                 .iter()
-                .map(|name| root.join("scenarios").join(id).join("logs").join(name))
+                .map(|name| root.join(id).join(name))
                 .collect(),
             results,
             error: None,

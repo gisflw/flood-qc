@@ -174,7 +174,7 @@ impl InundationMetadata {
                 self.pixel_height,
             ],
         )?;
-        if self.historical_count == 0 || self.historical_count >= self.timeline.bounds.len() {
+        if self.historical_count == 0 || self.historical_count > self.timeline.bounds.len() {
             return Err(schema("invalid flood-mask history/forecast split"));
         }
         self.timeline.validate().map_err(format_error)?;
@@ -301,7 +301,9 @@ impl InundationMask {
                 } else {
                     "%"
                 })
-                || array.info.attributes["coordinates"].as_str() != Some("forecast_reference_time")
+                || array.info.attributes["coordinates"].as_str()
+                    != (metadata.historical_count < metadata.timeline.bounds.len())
+                        .then_some("forecast_reference_time")
                 || array.info.attributes["_FillValue"].as_u64() != Some(u64::from(FILL))
                 || array.info.attributes["grid_mapping"].as_str() != Some("crs")
                 || array.info.chunks.as_deref() != Some(&level.chunk(width, height))
@@ -471,6 +473,15 @@ fn check_forecast_reference(
     metadata: &InundationMetadata,
 ) -> Result<(), StoreError> {
     use chrono::TimeZone;
+
+    if metadata.historical_count == metadata.timeline.bounds.len() {
+        if dataset.array("forecast_reference_time").is_ok() {
+            return Err(schema(
+                "historical mask must not invent a forecast reference",
+            ));
+        }
+        return Ok(());
+    }
 
     let time = checked_array(dataset, "forecast_reference_time", DataType::I64, &[])?;
     if time.info.attributes["units"].as_str() != Some(TIME_UNITS)

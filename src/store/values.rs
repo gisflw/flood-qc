@@ -356,7 +356,7 @@ pub struct ResultSeries {
     pub precipitation_valid: Vec<bool>,
     pub flow: Vec<f64>,
     pub flow_valid: Vec<bool>,
-    pub raw_level_cm: Vec<i32>,
+    pub raw_level_m: Vec<f64>,
     pub raw_level_valid: Vec<bool>,
     pub provenance: Provenance,
 }
@@ -369,6 +369,7 @@ impl ResultSeries {
         let count = times.checked_mul(self.basins.mini_ids.len());
         validate_values(&self.precipitation, &self.precipitation_valid, count)?;
         validate_values(&self.flow, &self.flow_valid, count)?;
+        validate_values(&self.raw_level_m, &self.raw_level_valid, count)?;
         if self
             .precipitation
             .iter()
@@ -377,14 +378,7 @@ impl ResultSeries {
         {
             return Err(ValueError("negative result precipitation".into()));
         }
-        if count != Some(self.raw_level_cm.len())
-            || self.raw_level_valid.len() != self.raw_level_cm.len()
-            || self
-                .raw_level_cm
-                .iter()
-                .zip(&self.raw_level_valid)
-                .any(|(v, valid)| !valid && *v != 0)
-            || self.time_segment.len() != times
+        if self.time_segment.len() != times
             || self.time_segment.iter().any(|segment| *segment > 1)
             || self.time_segment.windows(2).any(|pair| pair[0] > pair[1])
         {

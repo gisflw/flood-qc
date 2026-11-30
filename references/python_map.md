@@ -1,11 +1,15 @@
 # Python reference map
 
-Current Python reference worktree: `/workspace/legacy_python/`, branch
-`legacy/python` at `7ecc86a21416b7601384715062ec4c41557d9313`.
-Paths below are relative to that worktree root.
+Preserved Python source snapshot: `legacy/python` at
+`7ecc86a21416b7601384715062ec4c41557d9313`. Paths below are relative to that
+source root. See [AGENTS.md](../AGENTS.md#sources-and-experiments) for available
+refs and local source locations; a separate legacy worktree may be absent.
 
-The operational data flow is the migration's starting point. Existing code and
-tests are stronger evidence than status paragraphs in older documentation.
+Use this source to investigate scientific conventions, formats and operational
+examples. Code and tests are stronger evidence of that snapshot's behavior than
+status paragraphs in its documentation. Current Rust requirements and ownership
+belong to the [architecture](../docs/architecture.md) and contracts, rather than
+to the legacy module structure or storage design.
 
 | Responsibility | Main reference paths |
 | --- | --- |

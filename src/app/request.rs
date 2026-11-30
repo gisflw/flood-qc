@@ -231,12 +231,6 @@ pub(super) fn expand_period(value: &mut serde_json::Value) -> Result<(), Request
     };
     let history = days("observed_horizon_days")?;
     let forecast = days("forecast_horizon_days")?;
-    if forecast == Duration::zero() {
-        return Err(invalid(
-            "forecast_horizon_days",
-            "expected positive integer days",
-        ));
-    }
     let hfirst = historical_start(reference, history)?;
     let ffirst = reference
         .checked_add_signed(Duration::hours(1))
@@ -253,10 +247,12 @@ pub(super) fn expand_period(value: &mut serde_json::Value) -> Result<(), Request
         ("forecast_first_end", ffirst),
         ("forecast_last_end", flast),
     ] {
-        object.insert(
-            key.into(),
-            time.format("%Y-%m-%dT%H:%M:%S").to_string().into(),
-        );
+        if forecast != Duration::zero() || key.starts_with("historical_") {
+            object.insert(
+                key.into(),
+                time.format("%Y-%m-%dT%H:%M:%S").to_string().into(),
+            );
+        }
     }
     Ok(())
 }
@@ -310,9 +306,39 @@ fn timeline_endpoints(
 
 /// Inclusive hourly labels for observed and forecast rainfall.
 pub(super) fn validate_document(
-    document: PreparationDocument,
+    mut document: PreparationDocument,
     request_bytes: Vec<u8>,
 ) -> Result<ValidatedRequest, RequestError> {
+    if document.scenarios.iter().any(|s| s.inputs.is_some()) {
+        let original = document.clone();
+        let mut scenarios = original.scenarios.clone();
+        let mut representative = None;
+        for scenario in &mut scenarios {
+            let mut resolved = original.clone();
+            if let Some(inputs) = &scenario.inputs {
+                inputs
+                    .validate()
+                    .map_err(|e| invalid("scenarios.inputs", e))?;
+                inputs.apply(&mut resolved);
+            }
+            let replacements = scenario
+                .inputs
+                .as_ref()
+                .and_then(|s| s.replacements.clone());
+            scenario.inputs = Some(crate::store::ScenarioInputs::resolved(
+                &resolved,
+                replacements,
+            ));
+            if representative.is_none() {
+                representative = Some(resolved);
+            }
+        }
+        document =
+            representative.ok_or_else(|| invalid("scenarios", "empty scenario selection"))?;
+        document.scenarios = scenarios;
+    }
+    crate::model::definition(&document.engine.definition)
+        .map_err(|e| invalid("engine.definition", e))?;
     if document.step_seconds != 3600 {
         return Err(invalid("step_seconds", "only hourly steps are qualified"));
     }
@@ -320,13 +346,33 @@ pub(super) fn validate_document(
         .time_zone
         .parse::<chrono_tz::Tz>()
         .map_err(|_| invalid("time_zone", "unknown IANA timezone"))?;
-    let [hfirst, hlast, ffirst, flast] = timeline_endpoints(
-        &document.reference_time,
-        &document.historical_first_end,
-        &document.historical_last_end,
-        &document.forecast_first_end,
-        &document.forecast_last_end,
-    )?;
+    let hfirst = timestamp("historical_first_end", &document.historical_first_end)?;
+    let hlast = timestamp("historical_last_end", &document.historical_last_end)?;
+    if document.reference_time != document.historical_last_end {
+        return Err(invalid(
+            "reference_time",
+            "must end the historical interval",
+        ));
+    }
+    let forecast_endpoints = match (&document.forecast_first_end, &document.forecast_last_end) {
+        (Some(first), Some(last)) => {
+            let [_, _, first, last] = timeline_endpoints(
+                &document.reference_time,
+                &document.historical_first_end,
+                &document.historical_last_end,
+                first,
+                last,
+            )?;
+            Some((first, last))
+        }
+        (None, None) => None,
+        _ => {
+            return Err(invalid(
+                "forecast",
+                "supply both forecast interval endpoints or neither",
+            ));
+        }
+    };
     if let Some(state) = &document.hot_start
         && let Some(value) = &state.save_at
     {
@@ -358,7 +404,14 @@ pub(super) fn validate_document(
         }
     }
     let historical = axis(hfirst, hlast, &document.time_zone, "historical")?;
-    let forecast = axis(ffirst, flast, &document.time_zone, "forecast")?;
+    let forecast = if let Some((first, last)) = forecast_endpoints {
+        axis(first, last, &document.time_zone, "forecast")?
+    } else {
+        IntervalAxis {
+            time_zone: document.time_zone.clone(),
+            bounds: Vec::new(),
+        }
+    };
     let mut combined = historical.clone();
     combined.bounds.extend(forecast.bounds.iter().cloned());
     combined
@@ -506,6 +559,38 @@ pub(super) fn resolve_request(
     workspace: &Path,
     mut accepted: ValidatedRequest,
 ) -> Result<ValidatedRequest, RequestError> {
+    if accepted
+        .document
+        .scenarios
+        .iter()
+        .all(|s| s.inputs.is_some())
+        && !accepted.document.scenarios.is_empty()
+    {
+        let original = accepted.document.clone();
+        let mut scenarios = original.scenarios.clone();
+        for scenario in &mut scenarios {
+            let overrides = scenario.inputs.take().expect("resolved scenario overrides");
+            let mut doc = original.clone();
+            overrides.apply(&mut doc);
+            let mut selected = scenario.clone();
+            selected.inputs = None;
+            selected.base = None;
+            doc.scenarios = vec![selected];
+            let resolved = resolve_request(workspace, validate_document(doc, Vec::new())?)?;
+            scenario.inputs = Some(crate::store::ScenarioInputs::resolved(
+                &resolved.document,
+                overrides.replacements,
+            ));
+        }
+        let mut representative = original;
+        scenarios[0]
+            .inputs
+            .as_ref()
+            .expect("resolved input")
+            .apply(&mut representative);
+        representative.scenarios = scenarios;
+        return validate_document(representative, accepted.request_bytes);
+    }
     let document = &mut accepted.document;
     resolve_file(
         workspace,
@@ -567,7 +652,7 @@ pub(super) fn resolve_request(
             workspace,
             "forecasts.catalog",
             &mut document.forecasts.catalog,
-            true,
+            false,
         )?;
     } else {
         if document.forecasts.catalog.as_os_str().is_empty()
@@ -670,7 +755,6 @@ id = "zero"
         .unwrap();
         assert_eq!(zero_history.historical.bounds.len(), 1);
         for text in [
-            v2_text().replace("forecast_horizon_days = 5", "forecast_horizon_days = 0"),
             v2_text().replace("observed_horizon_days = 10", "observed_horizon_days = -1"),
             v2_text().replace(
                 "observed_horizon_days = 10",
@@ -745,7 +829,7 @@ id = "zero"
             error: None,
         };
         assert_eq!(retained_day_horizons(&manifest), Some((10, 5)));
-        manifest.recipe.document.forecast_last_end = "2026-07-25T00:00:00".into();
+        manifest.recipe.document.forecast_last_end = Some("2026-07-25T00:00:00".into());
         assert_eq!(retained_day_horizons(&manifest), None);
         manifest.recipe.document.reference_time = "invalid".into();
         assert_eq!(retained_day_horizons(&manifest), None);

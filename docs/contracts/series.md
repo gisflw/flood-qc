@@ -37,7 +37,7 @@ remain distinct from supplied zero. These APIs perform no new interpolation.
 `query_series(&SeriesQuery)` takes one `Location::Station(id)` or `Mini(id)`, an
 explicit timezone/window, and ordered `SeriesSelection` values. Model selections
 identify a trial directory, scenario and rain/level/flow variable. Observation
-selections identify a canonical observation asset directory, explicit series and variable, whether
+selections identify a canonical observation registry, explicit series and variable, whether
 to use effective values, and ordered replacement IDs. Optional supplied
 `replacements` replace those IDs with explicit replacement values without catalog writes.
 Rain and flow support effective values. Level uses recorded observations.
@@ -49,13 +49,18 @@ and includes recorded off-hour samples. See the [observation contract](observati
 for replacement semantics. Coordinates are needed for interpolation, not
 station-identity selection or a data-only chart.
 
-Model mini levels are explicitly raw; station levels use retained `StationResults`
-centimetres and supplied mini/offset metadata. Unknown offsets do not become zero.
-Rain uses mm, level cm and flow m³/s (`m3/s` in CSV/API). Result points retain
-history/forecast segmentation. Model series retain run/scenario and forecast
-reference time. Different valid reference times remain comparable at actual
-local timestamps. Incompatible timezone, location, coordinates or station
-reference metadata produce findings instead of misleading overlays.
+Model mini levels come from the unrounded metre values in the scenario's
+`simulation.nc`. Station queries resolve that scenario's frozen station-to-mini
+mapping and subtract its signed offset in metres before converting to centimetres.
+Unknown offsets remain unknown; explicit zero is valid. Missing or incompatible
+reference mappings produce findings. There is no persistent station-result file.
+Rain uses mm, level cm and flow m³/s (`m3/s` in CSV/API).
+
+Result points retain history/forecast interpretation when a forecast boundary is
+present. Historical-only runs need no forecast reference time. Different valid
+reference times remain comparable at actual local timestamps. Incompatible
+timezone, location, coordinates or station reference metadata produce findings
+instead of misleading overlays.
 
 A report contains the resolved window, valid series and per-selection findings.
 A missing/corrupt selected scenario does not hide valid unrelated comparisons.
@@ -82,7 +87,7 @@ A model rainfall request has this shape:
   },
   "selections": [{
     "kind": "model",
-    "root": "/regional/workspace/results/<run-id>",
+    "root": "/regional/workspace/cache",
     "scenario_id": "zero",
     "variable": "rain"
   }]

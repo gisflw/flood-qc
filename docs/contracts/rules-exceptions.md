@@ -16,7 +16,7 @@ rules or establish precedent for other dependencies.
 | Desktop time presentation and interaction | [Desktop contract](desktop.md) |
 | Setup, basic usage and navigation | [README](../../README.md) |
 | Agent delegation, local source locations and final build handoff | [AGENTS.md](../../AGENTS.md) |
-| Temporary capability progress, blockers, platform evidence and next work | [Migration checklist](../migration/summary.md) |
+| Delivery status, gaps and acceptance evidence for active work | The relevant specification under [`.dev/changes/`](../../.dev/changes/) |
 | Frozen expectations, scientific provenance and reproduction | [References](../../references/regression/rs-hourly/README.md) and the other records under `references/` |
 
 Keep each fact in one authoritative home and link to it elsewhere. Preserve the
@@ -133,7 +133,8 @@ native exception when a Rust implementation supports bounded-memory incremental
 writes, compatible chunking and compression, the supported mask metadata and
 overview formats, and passes regional value, memory and performance checks.
 The [inundation reference](../../references/regression/rs-hourly/inundation.md)
-owns numerical evidence; the migration checklist owns current progress.
+owns numerical evidence; an active implementation specification records remaining
+work without changing the scope of this exception.
 
 The native SDK has a known Linux descriptor-inheritance limitation: a child
 launched while a native writer is open can retain its file lock after the parent
@@ -174,10 +175,9 @@ need and check for an existing document at the same planning level.
 | `README.md` | Setup, basic usage and navigation |
 | `docs/architecture.md` | Lasting scope, ownership, dependency, lifecycle and enforcement design decisions and their reasons |
 | `docs/contracts/` | Supported behavior, configuration and formats; this file owns repository governance |
-| `docs/migration/` | Temporary migration scope, capability progress, evidence, gaps and next work; checklist in `summary.md` |
 | `references/` | Legacy source maps, frozen expectations, irreplaceable provenance and reproduction |
 | `.dev/plans/` | Broader functionality plans spanning implementation increments; retain their full scope |
-| `.dev/changes/` | One increment's scope, interactions, acceptance criteria and validation |
+| `.dev/changes/` | One increment's scope, interactions, delivery status, remaining acceptance criteria and validation |
 | `.dev/reports/` | Brief disposable implementation/review records; historical evidence, not architecture or required reading |
 
 A broader plan does not replace an implementation specification. Put an
@@ -187,10 +187,10 @@ Do not create a completion report by default.
 
 Retire plans and specifications after their entire scope is accepted or
 abandoned. Acceptance of one increment does not retire its broader plan, and a
-specification stays while acceptance is disputed. Before retiring migration
-documents, preserve unique durable decisions in architecture, supported behavior
-in contracts, and scientific provenance in references. Repair links and remove
-temporary navigation. Reports may remain for Git history and later be deleted;
+specification stays while acceptance is disputed. When retiring temporary
+tracking documents, preserve unique durable decisions in architecture, supported
+behavior in contracts, and scientific provenance in references. Repair links and
+remove temporary navigation. Reports may remain for Git history and later be deleted;
 do not move them into permanent documentation.
 
 Keep private helpers, checker allowlists, parser mechanics and test procedures
@@ -224,8 +224,10 @@ Lint exceptions must be narrowly scoped and give a concrete reason. Documentatio
 changes require link and content checks; documentation alone does not require
 rerunning Rust tests. Graphics tests remain explicit ignored checks.
 
-While migration is active, update the checklist when capabilities, evidence,
-blockers or next work change. Distinguish planned from implemented behavior.
+Update the active implementation specification when capabilities, evidence,
+blockers or remaining requirements change. Distinguish planned from implemented
+behavior. Legacy applications supply reference material, not an implicit parity
+requirement; qualify the behavior specified for this implementation.
 State platform evidence explicitly: Linux first; Windows remains unverified
 until checked. Prerequisite inspection establishes neither engine execution,
 numerical equivalence nor hydrological validity. Preserve frozen comparison

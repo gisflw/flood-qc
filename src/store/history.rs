@@ -1,5 +1,4 @@
-use super::{ForecastCatalog, HistoricalRainfall, InputSetManifest, current_input_set};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -35,75 +34,112 @@ fn bytes(path: &Path) -> Result<u64, String> {
     }
     Ok(size)
 }
-fn directories(path: &Path) -> Result<Vec<PathBuf>, String> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let mut result = Vec::new();
-    for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let kind = entry.file_type().map_err(|e| e.to_string())?;
-        if kind.is_symlink() {
-            return Err("symlink in managed registry".into());
-        }
-        if kind.is_dir() {
-            result.push(entry.path());
-        }
-    }
-    result.sort();
-    Ok(result)
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PruneMember {
+    path: PathBuf,
+    sha256: String,
+    size: u64,
+    model: Option<String>,
+    forecast: Option<String>,
 }
-fn pin_selection(
-    workspace: &Path,
-    set: &InputSetManifest,
-    objects: &mut BTreeSet<PathBuf>,
-) -> Result<(), String> {
-    for object in &set.objects {
-        if !super::run_cache::valid_run_id(&object.object) {
-            return Err("invalid registered object reference".into());
-        }
-        let mut relative = Path::new("assets/objects").join(&object.object);
-        if object.object == "forecasts" {
-            let member = object
-                .member
-                .as_ref()
-                .ok_or("missing forecast object member")?;
-            // The shared catalog's coordination file belongs to the catalog
-            // itself. Asset directories have their own separate roots below.
-            if member == Path::new("access.lock") {
-                objects.insert(relative);
-                continue;
-            }
-            let Some(Component::Normal(id)) = member.components().next() else {
-                return Err("invalid forecast object member".into());
-            };
-            relative.push(id);
-        }
-        objects.insert(relative);
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PruneIntent {
+    members: Vec<PruneMember>,
+}
+fn prune_boundary(_phase: &str) {
+    #[cfg(test)]
+    if std::env::var("MGB_TEST_PRUNE_CRASH_AT").as_deref() == Ok(_phase) {
+        std::process::exit(79);
     }
-    if let HistoricalRainfall::Imerg { object_ids } =
-        &set.recipe.document.observed.historical_rainfall
-    {
-        for id in object_ids {
-            super::imerg::registered_imerg_path_unlocked(workspace, id)?;
-            objects.insert(Path::new("assets/objects").join(id));
-        }
-    }
-    Ok(())
 }
 
-/// Managed roots and lock files must stay inside the selected workspace.
-/// Reject links before any cleanup can follow them.
+fn finish_prune(
+    workspace: &Path,
+    catalog: &super::ForecastCatalog,
+    intent: &PruneIntent,
+) -> Result<(), String> {
+    let trash = workspace.join("work/.prune-trash");
+    fs::create_dir_all(&trash).map_err(|e| e.to_string())?;
+    super::sync_directory(&workspace.join("work"))?;
+    prune_boundary("trash_created");
+    for (index, member) in intent.members.iter().enumerate() {
+        if member
+            .path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+            || !(member.path.starts_with("runs")
+                || member.path.starts_with("assets/objects/model")
+                || member.path.starts_with("assets/objects/forecast"))
+        {
+            return Err("invalid pruning recovery member".into());
+        }
+        let source = workspace.join(&member.path);
+        let removed = trash.join(index.to_string());
+        if source.exists() && super::digest_file(&source)? != (member.sha256.clone(), member.size) {
+            return Err("pruning member changed after admission".into());
+        }
+        if removed.exists() && super::digest_file(&removed)? != (member.sha256.clone(), member.size)
+        {
+            return Err("pruning recovery payload disagrees".into());
+        }
+        if let Some(id) = &member.model {
+            super::file_catalog::remove_catalog_entry(workspace, id)?;
+        }
+        if let Some(id) = &member.forecast {
+            catalog
+                .remove_catalog_entry(id)
+                .map_err(|e| e.to_string())?;
+        }
+        prune_boundary("catalog_deleted");
+        if source.exists() {
+            if removed.exists() {
+                return Err("duplicate pruning recovery payload".into());
+            }
+            fs::rename(&source, &removed).map_err(|e| e.to_string())?;
+            super::sync_directory(source.parent().ok_or("missing pruning parent")?)?;
+            super::sync_directory(&trash)?;
+            prune_boundary("member_moved");
+        }
+    }
+    fs::remove_dir_all(&trash).map_err(|e| e.to_string())?;
+    super::sync_directory(&workspace.join("work"))?;
+    prune_boundary("trash_removed");
+    fs::remove_file(workspace.join("work/.prune-publication.toml")).map_err(|e| e.to_string())?;
+    prune_boundary("journal_removed");
+    super::sync_directory(&workspace.join("work"))
+}
+/// Resume an explicitly admitted deletion. The caller owns operation admission.
+pub(crate) fn recover_history(workspace: &Path) -> Result<(), String> {
+    let journal = workspace.join("work/.prune-publication.toml");
+    if !journal.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    validate_roots(workspace)?;
+    let _cache = super::run_cache::lock_cache_exclusive(workspace)?;
+    let _objects = super::file_catalog::guard(workspace, true)?;
+    let catalog =
+        super::ForecastCatalog::open_read_only(workspace, Path::new("assets/registry.sqlite"))
+            .map_err(|e| e.to_string())?;
+    let _forecasts = catalog.access_lock(true).map_err(|e| e.to_string())?;
+    let intent: PruneIntent = super::read_draft(&journal)?;
+    finish_prune(workspace, &catalog, &intent)
+}
 pub(super) fn validate_roots(workspace: &Path) -> Result<(), String> {
     for name in [
+        "cache",
+        "work/.cache-previous",
         "results",
         "runs",
         "work",
         "work/.prune-trash",
         "assets",
-        "assets/selections",
         "assets/objects",
-        "assets/objects/forecasts",
+        "assets/objects/forecast",
+        "assets/objects/observed",
+        "assets/objects/model",
     ] {
         match fs::symlink_metadata(workspace.join(name)) {
             Ok(meta) if meta.is_dir() && !meta.is_symlink() => (),
@@ -113,11 +149,18 @@ pub(super) fn validate_roots(workspace: &Path) -> Result<(), String> {
         }
     }
     for name in [
+        ".cache.lock",
+        ".operation.lock",
+        "cache/active.toml",
+        "work/.cache-publication.toml",
+        "work/.prune-publication.toml",
         "results/access.lock",
         "assets/objects/access.lock",
-        "assets/objects/forecasts/access.lock",
+        "assets/.objects.lock",
+        "assets/registry.forecast.lock",
+        "assets/.object-publication.toml",
+        "assets/registry.forecast-publication.toml",
         "results/active.toml",
-        "assets/selections/current.toml",
     ] {
         match fs::symlink_metadata(workspace.join(name)) {
             Ok(meta) if meta.is_file() && !meta.is_symlink() => (),
@@ -129,8 +172,71 @@ pub(super) fn validate_roots(workspace: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Caller holds the workspace operation lock. Planning validates the entire
-/// retained graph before moving any member. Observations are never swept.
+fn validate_observations(workspace: &Path, recipe: &super::ExecutionRecipe) -> Result<(), String> {
+    for child in recipe.scenario_inputs.values() {
+        validate_observations(workspace, child)?;
+    }
+    if recipe.observation_registry_id.is_none() && !recipe.scenario_inputs.is_empty() {
+        return Ok(());
+    }
+    let observations = super::ObservationStore::open_revision(
+        &workspace.join("assets/registry.sqlite"),
+        recipe
+            .document
+            .observed
+            .revision
+            .ok_or("retained observations have no revision")?,
+    )
+    .map_err(|e| e.to_string())?;
+    if Some(observations.registry_id().map_err(|e| e.to_string())?)
+        != recipe.observation_registry_id
+    {
+        return Err("retained observation registry is unavailable".into());
+    }
+    let start = recipe
+        .document
+        .historical_first_end
+        .parse::<chrono::NaiveDateTime>()
+        .map_err(|e| e.to_string())?;
+    let end = recipe
+        .document
+        .historical_last_end
+        .parse::<chrono::NaiveDateTime>()
+        .map_err(|e| e.to_string())?;
+    let mut bounds = Vec::new();
+    let mut at = start;
+    while at <= end {
+        bounds.push(super::TimeInterval {
+            start: at - chrono::Duration::hours(1),
+            end: at,
+        });
+        at += chrono::Duration::hours(1);
+    }
+    let selection = super::ObservationSelection {
+        provider_codes: Vec::new(),
+        station_ids: recipe
+            .selected_stations
+            .iter()
+            .map(|s| s.station_id.clone())
+            .collect(),
+    };
+    if !selection.station_ids.is_empty() {
+        observations
+            .read_selection_with_stations(
+                &selection,
+                &super::IntervalAxis {
+                    time_zone: recipe.document.time_zone.clone(),
+                    bounds,
+                },
+                &[],
+                &recipe.selected_station_ids,
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The caller owns the operation lock; readers retire before any scientific input is reclaimed.
 pub(crate) fn prune_history(
     workspace: &Path,
     before: chrono::DateTime<chrono::Utc>,
@@ -138,8 +244,39 @@ pub(crate) fn prune_history(
     configured_imerg: &[String],
 ) -> Result<HistoryPruneReport, String> {
     validate_roots(workspace)?;
-    super::run_cache::recover_run_cache(workspace)?;
-    fs::create_dir_all(workspace.join("results")).map_err(|e| e.to_string())?;
+    super::recover_run_cache(workspace)?;
+    if !workspace.join("assets/registry.sqlite").is_file() {
+        if !configured_imerg.is_empty()
+            || workspace
+                .join("runs")
+                .read_dir()
+                .is_ok_and(|mut e| e.next().is_some())
+        {
+            return Err("history refers to a missing scientific registry".into());
+        }
+        return Ok(HistoryPruneReport {
+            before: before.to_rfc3339(),
+            applied: apply,
+            runs: Vec::new(),
+            protected_runs: Vec::new(),
+            members: Vec::new(),
+            reclaimable_bytes: 0,
+        });
+    }
+    let _cache = super::run_cache::lock_cache_exclusive(workspace)?;
+    fs::create_dir_all(workspace.join("assets/objects")).map_err(|error| error.to_string())?;
+    let _objects = super::file_catalog::guard(workspace, true)?;
+    super::file_catalog::recover(workspace)?;
+    let catalog =
+        super::ForecastCatalog::open_read_only(workspace, Path::new("assets/registry.sqlite"))
+            .map_err(|error| error.to_string())?;
+    let _forecasts = catalog
+        .access_lock(true)
+        .map_err(|error| error.to_string())?;
+    catalog
+        .recover_install()
+        .map_err(|error| error.to_string())?;
+    let active = super::run_cache::pointer_identity_unlocked(workspace)?;
     let mut report = HistoryPruneReport {
         before: before.to_rfc3339(),
         applied: false,
@@ -148,257 +285,190 @@ pub(crate) fn prune_history(
         members: Vec::new(),
         reclaimable_bytes: 0,
     };
-    let results = workspace.join("results");
-    let metadata = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(results.join("access.lock"))
-        .map_err(|e| e.to_string())?;
-    metadata.lock().map_err(|e| e.to_string())?;
-    fs::create_dir_all(workspace.join("assets/objects")).map_err(|e| e.to_string())?;
-    let forecasts = workspace.join("assets/objects/forecasts");
-    let objects_guard = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(workspace.join("assets/objects/access.lock"))
-        .map_err(|e| e.to_string())?;
-    objects_guard.lock().map_err(|e| e.to_string())?;
-    let _forecast_guard = if forecasts.is_dir() {
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(forecasts.join("access.lock"))
-            .map_err(|e| e.to_string())?;
-        file.lock().map_err(|e| e.to_string())?;
-        Some(file)
-    } else {
-        None
-    };
-    let active = super::run_cache::active_run(workspace)?;
-    let mut protected = BTreeSet::new();
-    if active.as_ref().is_some_and(|p| !p.is_dir()) {
-        return Err("active result directory is missing".into());
-    }
-    let mut held = Vec::new();
-    for path in directories(&results)? {
-        let id = super::run_cache::run_stage_id(&path)?.to_owned();
-        if active.as_deref() == Some(path.as_path()) || path.join(".retained").is_file() {
-            protected.insert(id);
-            continue;
-        }
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path.join("readers.lock"))
-            .map_err(|e| e.to_string())?;
-        match lock.try_lock() {
-            Ok(()) => held.push(lock),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                protected.insert(id);
-            }
-            Err(e) => return Err(e.to_string()),
+    if let Some(id) = &active {
+        let record =
+            super::run_cache::read_run_attempt(&workspace.join("runs").join(format!("{id}.toml")))?;
+        if record.state != "completed" || record.operation.is_none() {
+            return Err("active experiment has no completed scientific recipe".into());
         }
     }
-    for path in directories(&workspace.join("work"))? {
-        if let Ok(id) = super::run_cache::run_stage_id(&path) {
-            protected.insert(id.to_owned());
-        }
-    }
-    for id in &protected {
-        let record = workspace.join("runs").join(format!("{id}.toml"));
-        let attempt = super::run_cache::read_run_attempt(&record)?;
-        let result = results.join(id);
-        if result.is_dir()
-            && (attempt.state != "completed"
-                || super::read_retained_manifest(&result)?
-                    .scenarios
-                    .iter()
-                    .all(|s| s.state != "completed")
-                || super::run_manifest_path(&result)? != record
-                || attempt
-                    .operation
-                    .as_ref()
-                    .is_none_or(|op| op.recipe.input_set_id.is_none()))
-        {
-            return Err("protected result has no complete authoritative input binding".into());
-        }
-    }
-    let mut selections = BTreeSet::new();
-    let mut bindings: BTreeMap<String, Vec<super::OperationManifest>> = BTreeMap::new();
-    let mut objects = BTreeSet::new();
-    if let Some(current) = current_input_set(workspace)? {
-        selections.insert(current.id);
-    }
+    let mut pinned = BTreeSet::new();
     for id in configured_imerg {
-        super::imerg::registered_imerg_path_unlocked(workspace, id)?;
-        objects.insert(Path::new("assets/objects").join(id));
+        pinned.insert(
+            super::imerg::registered_imerg_path_unlocked(workspace, id)?
+                .strip_prefix(workspace)
+                .map_err(|error| error.to_string())?
+                .to_path_buf(),
+        );
     }
     let runs = workspace.join("runs");
-    if runs.is_dir() {
-        for entry in fs::read_dir(&runs).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let path = entry.path();
-            if entry.file_type().map_err(|e| e.to_string())?.is_symlink() {
+    if runs.exists() {
+        for entry in fs::read_dir(&runs).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            if entry
+                .file_type()
+                .map_err(|error| error.to_string())?
+                .is_symlink()
+            {
                 return Err("symlink in run history".into());
             }
-            if path.extension().is_none_or(|e| e != "toml") {
+            let path = entry.path();
+            if path.extension().is_none_or(|extension| extension != "toml") {
                 continue;
             }
             let attempt = super::run_cache::read_run_attempt(&path)?;
             let created = chrono::DateTime::parse_from_rfc3339(&attempt.created_at)
-                .map_err(|e| e.to_string())?
+                .map_err(|error| error.to_string())?
                 .to_utc();
-            let keep = protected.contains(&attempt.attempt_id)
-                || created >= before
-                || matches!(attempt.state.as_str(), "preparing" | "running");
-            if keep {
-                if attempt.state == "completed"
-                    && attempt
-                        .operation
-                        .as_ref()
-                        .is_none_or(|op| op.recipe.input_set_id.is_none())
+            let replay_root =
+                attempt.retained || active.as_deref() == Some(attempt.attempt_id.as_str());
+            if replay_root {
+                let operation = attempt
+                    .operation
+                    .as_ref()
+                    .ok_or("retained experiment has no recipe")?;
+                if operation.recipe.registered_inputs.len() != operation.inputs.len()
+                    || operation
+                        .recipe
+                        .registered_inputs
+                        .iter()
+                        .map(|s| &s.path)
+                        .collect::<BTreeSet<_>>()
+                        != operation
+                            .inputs
+                            .iter()
+                            .map(|s| &s.path)
+                            .collect::<BTreeSet<_>>()
+                    || operation
+                        .inputs
+                        .iter()
+                        .map(|s| &s.path)
+                        .collect::<BTreeSet<_>>()
+                        .len()
+                        != operation.inputs.len()
                 {
-                    return Err("retained completed history has no registered input binding".into());
+                    return Err("retained experiment has incomplete immutable inputs".into());
                 }
-                report.protected_runs.push(attempt.attempt_id.clone());
-                if let Some(operation) = attempt.operation
-                    && let Some(id) = operation.recipe.input_set_id.clone()
-                {
-                    if !super::input_sets::valid_id(&id) {
-                        return Err("invalid retained selection identity".into());
+                for file in &operation.inputs {
+                    let selected = operation
+                        .recipe
+                        .registered_inputs
+                        .iter()
+                        .find(|input| input.path == file.path)
+                        .ok_or("retained input has no registered object")?;
+                    if !["model", "forecast", "observed"].contains(&selected.object.as_str()) {
+                        return Err("invalid retained object collection".into());
                     }
-                    selections.insert(id.clone());
-                    bindings.entry(id).or_default().push(operation);
+                    let member = selected
+                        .member
+                        .as_ref()
+                        .ok_or("missing retained object member")?;
+                    if member.components().count() != 1
+                        || member
+                            .components()
+                            .any(|part| !matches!(part, Component::Normal(_)))
+                    {
+                        return Err("invalid retained object filename".into());
+                    }
+                    let relative = Path::new("assets/objects")
+                        .join(&selected.object)
+                        .join(member);
+                    if super::digest_file(&workspace.join(&relative))?
+                        != (file.sha256.clone(), file.size)
+                    {
+                        return Err("retained input failed integrity verification".into());
+                    }
+                    pinned.insert(relative);
                 }
+                validate_observations(workspace, &operation.recipe)?;
+            }
+            if replay_root
+                || created >= before
+                || matches!(attempt.state.as_str(), "preparing" | "running")
+            {
+                report.protected_runs.push(attempt.attempt_id);
             } else {
                 report.runs.push(attempt.attempt_id);
                 report.members.push(
                     path.strip_prefix(workspace)
-                        .map_err(|e| e.to_string())?
-                        .into(),
+                        .map_err(|error| error.to_string())?
+                        .to_path_buf(),
                 );
             }
         }
     }
-    for path in directories(&workspace.join("assets/selections"))? {
-        let id = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or("invalid selection identity")?;
-        if path.join(".retained").is_file() {
-            selections.insert(id.to_owned());
-        }
-        let selected = super::input_sets::read_input_set_unlocked(&path)?;
-        if selected.id != id {
-            return Err("selection directory and embedded identity differ".into());
-        }
-        if let Some(runs) = bindings.get(id) {
-            for run in runs {
-                super::validate_run_inputs(run, &selected)?;
-            }
-        }
-        if selections.contains(id) {
-            pin_selection(workspace, &selected, &mut objects)?;
-        } else {
-            report.members.push(
-                path.strip_prefix(workspace)
-                    .map_err(|e| e.to_string())?
-                    .into(),
-            );
-        }
-    }
-    for id in &selections {
-        if !workspace
-            .join("assets/selections")
-            .join(id)
-            .join("input-set.toml")
-            .is_file()
+    let entries = super::file_catalog::objects(workspace)?;
+    let mut registered = BTreeSet::new();
+    let mut remove_model = BTreeMap::new();
+    for object in entries {
+        registered.insert(object.file.path.clone());
+        if super::digest_file(&workspace.join(&object.file.path))?
+            != (object.file.sha256, object.file.size)
         {
-            return Err(format!("missing retained selection {id}"));
+            return Err("registered object failed integrity verification".into());
+        }
+        let created = chrono::DateTime::parse_from_rfc3339(&object.registered_at)
+            .map_err(|error| error.to_string())?
+            .to_utc();
+        if object.collection == "model" && created < before && !pinned.contains(&object.file.path) {
+            remove_model.insert(object.file.path.clone(), object.object_id);
+            report.members.push(object.file.path);
         }
     }
-    let forecasts = workspace.join("assets/objects/forecasts");
-    if forecasts.is_dir() {
-        let catalog =
-            ForecastCatalog::open_read_only(workspace, &forecasts).map_err(|e| e.to_string())?;
-        let choices = catalog
-            .asset_choices_unlocked()
-            .map_err(|e| e.to_string())?;
-        let known: BTreeSet<_> = choices.iter().map(|c| c.asset_id.clone()).collect();
-        let mut latest = BTreeMap::new();
-        for choice in &choices {
-            latest
-                .entry((&choice.provider, &choice.model, &choice.product))
-                .or_insert(&choice.cycle_utc);
+    let mut remove_forecast = BTreeMap::new();
+    for choice in catalog
+        .asset_choices_unlocked()
+        .map_err(|error| error.to_string())?
+    {
+        catalog
+            .check_native_available_unlocked(&choice.asset_id)
+            .map_err(|error| error.to_string())?;
+        let relative = Path::new("assets/objects/forecast").join(format!("{}.nc", choice.asset_id));
+        registered.insert(relative.clone());
+        let created = chrono::DateTime::parse_from_rfc3339(&choice.registered_at)
+            .map_err(|error| error.to_string())?
+            .to_utc();
+        if created < before && !pinned.contains(&relative) {
+            remove_forecast.insert(relative.clone(), choice.asset_id);
+            report.members.push(relative);
         }
-        for choice in &choices {
-            catalog
-                .check_native_available_unlocked(&choice.asset_id)
-                .map_err(|e| e.to_string())?;
-            if latest[&(&choice.provider, &choice.model, &choice.product)] == &choice.cycle_utc {
-                objects.insert(Path::new("assets/objects/forecasts").join(&choice.asset_id));
-            }
+    }
+    for category in ["model", "forecast"] {
+        let root = workspace.join("assets/objects").join(category);
+        if !root.exists() {
+            continue;
         }
-        for path in directories(&forecasts)? {
-            if !known.contains(
-                path.file_name()
-                    .and_then(|s| s.to_str())
-                    .ok_or("invalid forecast identity")?,
-            ) {
-                return Err("unrecognized forecast directory".into());
+        for entry in fs::read_dir(&root).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            if !entry
+                .file_type()
+                .map_err(|error| error.to_string())?
+                .is_file()
+            {
+                return Err("unexpected entry in flat object collection".into());
             }
-            let relative = path
+            let relative = entry
+                .path()
                 .strip_prefix(workspace)
-                .map_err(|e| e.to_string())?
+                .map_err(|error| error.to_string())?
                 .to_path_buf();
-            if !objects.contains(&relative) {
+            if !registered.contains(&relative) && !pinned.contains(&relative) {
                 report.members.push(relative);
             }
         }
     }
-    for path in directories(&workspace.join("assets/objects"))? {
-        let relative = path
-            .strip_prefix(workspace)
-            .map_err(|e| e.to_string())?
-            .to_path_buf();
-        if path == forecasts {
-            continue;
-        }
-        let id = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or("invalid input object identity")?;
-        if id.starts_with("input-") {
-            let member: super::InputReference = super::read_draft(&path.join("object.toml"))?;
-            if super::digest_file(&path.join(super::input_sets::object_filename(&member)))?
-                != (member.sha256, member.size)
-            {
-                return Err("registered input object checksum mismatch".into());
-            }
-        } else if id.starts_with("imerg-") {
-            super::imerg::registered_imerg_path_unlocked(workspace, id)?;
-        } else {
-            return Err("unrecognized registered input directory".into());
-        }
-
-        if !objects.contains(&relative) {
-            report.members.push(relative);
-        }
-    }
-    for root in &objects {
-        if !workspace.join(root).is_dir() {
-            return Err(format!("missing retained object {}", root.display()));
+    for reference in &pinned {
+        if !registered.contains(reference) {
+            return Err(format!(
+                "retained object is not cataloged: {}",
+                reference.display()
+            ));
         }
     }
     report.runs.sort();
     report.protected_runs.sort();
     report.members.sort();
+    report.members.dedup();
     for member in &report.members {
         report.reclaimable_bytes = report
             .reclaimable_bytes
@@ -406,56 +476,140 @@ pub(crate) fn prune_history(
             .ok_or("history size overflow")?;
     }
     if apply {
-        // History roots are removed first. A crash can only leave excess data.
-        // Renaming into trash makes partially removed directories undiscoverable.
-        let trash = workspace.join("work/.prune-trash");
-        fs::create_dir_all(&trash).map_err(|e| e.to_string())?;
-        let mut members = report.members.clone();
-        members.sort_by_key(|p| {
-            if p.starts_with("runs") {
-                0
-            } else if p.starts_with("assets/selections") {
-                1
-            } else {
-                2
-            }
-        });
-        for relative in members {
-            let source = workspace.join(&relative);
-            let destination = trash.join(format!(
-                "{:x}",
-                sha2::Sha256::digest(relative.to_string_lossy().as_bytes())
-            ));
-            if destination.exists() {
-                if destination.is_dir() {
-                    fs::remove_dir_all(&destination)
-                } else {
-                    fs::remove_file(&destination)
-                }
-                .map_err(|e| e.to_string())?;
-            }
-            fs::rename(&source, &destination).map_err(|e| e.to_string())?;
-            super::sync_directory(source.parent().ok_or("invalid history member")?)?;
-            super::sync_directory(&trash)?;
-        }
-        fs::remove_dir_all(trash).map_err(|e| e.to_string())?;
+        report
+            .members
+            .sort_by_key(|member| usize::from(!member.starts_with("runs")));
+        let intent = PruneIntent {
+            members: report
+                .members
+                .iter()
+                .map(|path| {
+                    let (sha256, size) = super::digest_file(&workspace.join(path))?;
+                    Ok(PruneMember {
+                        path: path.clone(),
+                        sha256,
+                        size,
+                        model: remove_model.get(path).cloned(),
+                        forecast: remove_forecast.get(path).cloned(),
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?,
+        };
+        fs::create_dir_all(workspace.join("work")).map_err(|e| e.to_string())?;
+        super::write_draft(&workspace.join("work/.prune-publication.toml"), &intent)?;
+        super::sync_directory(&workspace.join("work"))?;
+        prune_boundary("intent");
+        finish_prune(workspace, &catalog, &intent)?;
         report.applied = true;
     }
     Ok(report)
 }
 
-use sha2::Digest;
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     #[test]
+    fn prune_crash_child() {
+        let Ok(workspace) = std::env::var("MGB_TEST_PRUNE_WORKSPACE") else {
+            return;
+        };
+        let workspace = Path::new(&workspace);
+        if std::env::var("MGB_TEST_PRUNE_ACTION").as_deref() == Ok("recover") {
+            recover_history(workspace).unwrap();
+        } else {
+            prune_history(
+                workspace,
+                "2100-01-01T00:00:00Z".parse().unwrap(),
+                true,
+                &[],
+            )
+            .unwrap();
+        }
+        panic!("prune fault boundary did not exit");
+    }
+    #[test]
+    fn admitted_pruning_recovers_each_boundary_and_interrupted_recovery() {
+        for phase in [
+            "intent",
+            "trash_created",
+            "catalog_deleted",
+            "member_moved",
+            "trash_removed",
+            "journal_removed",
+        ] {
+            fs::create_dir_all("runs").unwrap();
+            let directory = tempfile::tempdir_in("runs").unwrap();
+            let workspace = directory.path();
+            fs::create_dir(workspace.join("assets")).unwrap();
+            super::super::ObservationStore::create(
+                &workspace.join("assets/registry.sqlite"),
+                "UTC",
+            )
+            .unwrap();
+            for id in ["first", "second"] {
+                let source = workspace.join(id);
+                fs::write(&source, id).unwrap();
+                super::super::file_catalog::register(
+                    workspace,
+                    &source,
+                    "model",
+                    id,
+                    "dat",
+                    super::super::DatasetMetadata {
+                        kind: "model_input".into(),
+                        provider: None,
+                        variable: None,
+                        units: None,
+                        operation_timezone: None,
+                        first_at: None,
+                        last_at: None,
+                        sources: Vec::new(),
+                    },
+                )
+                .unwrap();
+            }
+            let run_child = |action: &str, boundary: &str| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "store::history::tests::prune_crash_child"])
+                    .env("MGB_TEST_PRUNE_WORKSPACE", workspace)
+                    .env("MGB_TEST_PRUNE_ACTION", action)
+                    .env("MGB_TEST_PRUNE_CRASH_AT", boundary)
+                    .status()
+                    .unwrap()
+            };
+            assert_eq!(run_child("prune", phase).code(), Some(79));
+            if workspace.join("work/.prune-publication.toml").is_file() {
+                assert_eq!(run_child("recover", "catalog_deleted").code(), Some(79));
+            }
+            recover_history(workspace).unwrap();
+            recover_history(workspace).unwrap();
+            assert!(
+                super::super::file_catalog::objects(workspace)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(!workspace.join("assets/objects/model/first.dat").exists());
+            assert!(!workspace.join("assets/objects/model/second.dat").exists());
+            assert_eq!(
+                fs::read_to_string(workspace.join("first")).unwrap(),
+                "first"
+            );
+            assert_eq!(
+                fs::read_to_string(workspace.join("second")).unwrap(),
+                "second"
+            );
+            assert!(!workspace.join("work/.prune-publication.toml").exists());
+            assert!(!workspace.join("work/.prune-trash").exists());
+        }
+    }
+    #[test]
     fn linked_managed_roots_fail_without_touching_external_data() {
         for root in [
+            "cache",
             "runs",
-            "assets/selections",
             "assets/objects",
-            "assets/objects/forecasts",
+            "assets/objects/forecast",
+            "assets/objects/model",
             "work/.prune-trash",
         ] {
             let dir = tempfile::tempdir().unwrap();

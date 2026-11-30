@@ -2,305 +2,181 @@
 
 ## Run from a workspace
 
-Use **Operation → New run** in the desktop or run the corresponding CLI commands.
+The CLI and desktop use the same Rust application workflow. Run All acquires
+configured inputs, captures immutable selections, prepares complete scenario
+forcing, runs each scenario once, validates outputs and publishes the experiment.
+Desktop **Capture inputs** and `inputs capture` stop before execution; `operation
+prepare` also materializes forcing. Relative command paths resolve from the
+invocation directory; configured resource paths resolve from the workspace.
 
 ```sh
 mgb-ops operation run-all --workspace /region --json
-mgb-ops operation prepare --workspace /region --output /region/runs/prepared --json
-mgb-ops operation execute --workspace /region --prepared /region/runs/prepared --json
+mgb-ops operation prepare --workspace /region --output /prepared --json
+mgb-ops operation execute --workspace /region --prepared /prepared --json
 ```
 
-**Run All** acquires configured inputs, freezes the run inputs, executes MGB, and
-publishes the completed generation. Desktop **Capture inputs** stops before materialization and execution.
-The CLI `operation prepare` materializes saved inputs and stops before execution. A saved preparation retains everything needed to execute
-after its original sources change. Relative command paths resolve from the
-invocation directory. Paths in workspace settings resolve from the workspace.
+For replacement, include the reviewed active ID with `--retain-active RUN_ID`
+or `--discard-active RUN_ID`. The first publication needs no replacement choice.
+The choice is validated before acquisition and again at publication.
 
-```mermaid
-flowchart TD
-    accTitle: Run All from acquisition to active results
-    accDescr: Acquire and freeze inputs, prepare forcing, run isolated history and forecast workers, then validate and publish the complete generation. Failure preserves previous results.
-    acquire[Acquire configured observations and forecasts] --> freeze[Freeze selected inputs and effective settings]
-    freeze --> forcing[Prepare canonical forcing and engine inputs]
-    forcing --> history[Execute history-only worker]
-    history --> scenarios[Execute isolated forecast scenario workers]
-    scenarios --> validate{All required outputs valid?}
-    validate -->|Yes| stage[Stage decoded results and rainfall together]
-    stage --> commit[Commit new active generation]
-    validate -->|No| retain[Retain diagnostics and previous active results]
-```
-
-The [input contract](inputs.md) defines registration, export and retention. The [architecture](../architecture.md#operational-data-flow)
-maps these stages to their owners. Execution and publication failure handling
-is specified [below](#execution-lifecycle).
-
-Override the hour with `--reference-time` and the windows with
-`--lookback-days` and `--forecast-days`. Local labels use the workspace time
-zone and whole hours. History starts at midnight on the reference date minus
-the lookback days and ends at the reference hour. Forecast labels start one hour
-after the reference and end at the reference plus the forecast days plus one
-hour. Rainfall labels mark interval ends. Ambiguous or nonexistent local labels
-and time windows crossing a timezone offset change fail validation.
+`--reference-time`, `--lookback-days` and `--forecast-days` override defaults.
+History labels start at midnight on the reference date minus lookback days and
+end at the reference hour. Rainfall labels are interval ends. Future labels start
+one hour after the reference and end at reference plus forecast days plus one
+hour. `--forecast-days 0` requests history only. Explicit preparation documents
+omit both forecast endpoints for historical simulations. Half-present endpoints,
+ambiguous/nonexistent local labels and windows crossing an offset change fail.
 
 ## Scenarios
 
-Workspace TOML may supply an ordered scenario list. With no explicit list in
-the session or configuration, the run selects zero future rain followed by the
-latest usable cycle for each provider, model and product. Eligible cycles start
-at or before the reference and cover the forecast window. The catalog may contain
-cycles from disabled acquisition providers. Automatic forecast IDs use the
-provider, model and product. Run All resolves this selection after acquisition.
+Each scenario has a unique ID matching `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`. Its
+future rainfall base is zero, a forecast selector or an earlier scenario. Plain
+`zero` and `provider[/model/product][@UTC-cycle]` CLI shorthands are supported.
+With a future period and no explicit list, automatic selection chooses zero and
+the latest usable cycle per product. Historical-only selection needs no forecast.
 
-Repeat `--scenario` to supply an ordered list. Each entry has a unique ID of
-one to 64 ASCII letters, digits, underscores or hyphens, beginning with a
-letter or digit. Its base is zero, a forecast selector, or an earlier scenario's
-ID. A selector names a provider or a specific `provider/model/product` and can
-pin a cycle with `@UTC-cycle`. The CLI also accepts `zero` and a plain forecast
-selector as shorthand.
+Ordered grid edits select `[start,end)` whole-hour intervals and optionally a
+geographic bounding box. They apply nonnegative multiplication, pixel translation
+and counterclockwise rotation to the previous working grid, using nearest-cell
+sampling and preserving missingness. Processing order is native accumulation to
+hourly values, bilinear resampling, ordered edits, then basin interpolation.
+An inherited base composes its forecast and edits; it does not inherit another
+scenario's observed-data or model-input overrides.
 
-```sh
-mgb-ops operation run-all --workspace /region \
-  --reference-time 2026-07-20T00:00:00 \
-  --scenario zero \
-  --scenario '{"id":"ifs","base":{"kind":"forecast","forecast":"ecmwf/ifs/fc@2026-07-20T00:00:00Z"}}' \
-  --scenario '{"id":"wet","base":{"kind":"scenario","id":"ifs"},"edits":[{"start":"2026-07-20T06:00:00","end":"2026-07-20T18:00:00","multiplication_factor":1.1,"rotation_deg":0,"shift_lat_pixels":0,"shift_lon_pixels":0}]}'
-```
+Typed `RunScenario.inputs` / `ScenarioDocument.inputs` can override observed
+selection and revision, inline corrections, geometry, grid, interpolation, QC,
+level mappings, model input folder, forcing, calibration or state request.
+`disable_forcing`, `disable_calibration` and `disable_hot_start` explicitly clear
+inherited optional selections. Selecting and disabling the same input fails.
+Scenarios in one experiment use the same installed executable and requested time
+axis. They may have different observed forcing and model geometry or parameters.
+No shared historical simulation or equality of historical rainfall is required.
 
-```mermaid
-flowchart LR
-    accTitle: Forecast scenario processing order
-    accDescr: Split native accumulations into hours and resample to the fixed workspace grid before applying edits and interpolating to model basins. A later scenario may use an earlier scenario's edited grid as its base.
-    native[Native forecast accumulations] --> hourly[Uniform hourly splitting]
-    hourly --> grid[Bilinear resampling to workspace grid]
-    grid --> first[Edit 1]
-    zero[Zero-rain base] --> first
-    earlier[Earlier scenario working grid] --> first
-    first --> next[Edit 2 through N]
-    next --> basin[Basin interpolation]
-```
-
-The edit sequence can be empty. Each edit reads the previous edit's grid;
-preview and execution use the same transformations. Processing order is part
-of the numerical contract: editing native accumulations before resampling is
-not equivalent to editing the hourly workspace grid.
-
-| Parameter or rule | Behavior |
-| --- | --- |
-| `id` | Unique user scenario ID; later scenarios may name it as their base |
-| `base` | Zero rainfall, a selected forecast, or an earlier scenario; forward references and cycles fail |
-| `start`, `end` | Hour-aligned local boundaries selecting hourly intervals within `[start,end)` |
-| `bbox` | Optional `[west,south,east,north]`; only output cells with centres inside the box change |
-| `multiplication_factor` | Finite nonnegative factor applied to sampled rainfall; defaults to one |
-| `shift_lon_pixels`, `shift_lat_pixels` | Translation in workspace-grid pixels, positive east and north; defaults to zero |
-| `rotation_deg` | Counterclockwise rotation after translation, around the box centre or full working-grid centre; defaults to zero |
-| Spatial sampling | Nearest source cell; missingness is preserved and an out-of-grid source produces missing output |
-| Grid footprint | Fixed across edits; transforms do not expand it |
-
-All scenarios share the effective [observation
-history](observations.md#selection-reviews-and-preparation).
-
-Library callers can edit typed `RunParameters` and `RunScenario` values in the
-workspace session. The frozen recipe records the resolved base and edit order.
+The run record contains resolved per-scenario recipes when independent selections
+are used. Each pins its own observation revision, corrections, offsets and model
+inputs. Replay and consumers use those resolved selections. CLI structured
+scenario values and workspace scenario TOML use this same typed API.
 
 ## Active run and rainfall cache
 
-`results/active.toml` selects the successful result generation supplying model
-results, rainfall and processed masks. Publication switches the validated
-results and rainfall together. Failed or cancelled attempts retain diagnostics
-and leave the previous result active. Workspace executions share a lock.
+The working experiment is literally `cache/<scenario>/`; `cache/active.toml`
+references its run ID. Publication replaces the whole experiment after every
+requested scenario succeeds. Failed/cancelled attempts preserve the previous
+cache and retain bounded useful diagnostics in `runs/<id>.toml`.
 
-Each attempt has one authoritative typed TOML record at `runs/<id>.toml`, with
-root identity/status fields, `[inputs]`, resolved recipe and ordered
-`[[scenarios]]`. A result directory's `manifest.toml` contains only `run_id`.
-Independent result bundles carry that reference and one `runs/<id>.toml`.
-Preparation descriptors contain frozen inputs and pending scenarios, not a second
-completed-run record. Publication journals contain only temporary bookkeeping.
+The Rust API takes a `CacheReplacement { expected_active, decision }` through
+`OperationControl::with_replacement`. A missing decision for an active cache or
+an identity changed since review fails. The desktop asks retain/discard before
+admitting a replacement. Automation execution steps require `replacement =
+"retain"` or `"discard"`, resolved against the active ID under operation admission.
 
-| Data | Retention |
-| --- | --- |
-| Latest successful results and rainfall | Until a later successful publication |
-| Explicitly kept results | Until released |
-| Superseded, unkept results | Until their readers finish |
-| Failed execution files | Removed after bounded diagnostics are retained |
-| Run history and its registered inputs | Until explicit history pruning |
-| Canonical observations and data revisions | Archival; excluded from pruning |
+Retain saves the recipe and necessary registered input references. It does not
+archive results or reports. `run keep`, `run release` and `run retained` manage
+recipe retention. Export a run bundle before replacing cache to keep its results.
+`runs/<id>.toml` is the sole recipe, selected-input and outcome authority; permanent
+selection manifests and separate recipe copies are absent.
 
-Use `mgb-ops run keep --workspace /region --id RUN_ID` while results exist.
-`run release` removes protection and immediately attempts reclamation; an open
-reader delays retirement. `run retained` lists kept results. Publication uses a
-short metadata lock and per-generation reader leases, so replacing the active
-pointer does not wait for readers of an older generation.
+A reader holds a shared cache lease for its entire read. Publication waits for
+those readers before replacing the flat directory. A durable temporary intent
+coordinates the previous tree, staged tree and active reference; the reference
+is the commit boundary. Recovery rolls back an uncommitted replacement or
+finishes committed cleanup. A cleanup error after commit is reported as a
+publication warning while preserving success. Session snapshots include the run
+ID, so reuse of the same cache path cannot silently switch their experiment.
 
-Preview history created before an explicit timestamp:
-
-```sh
-mgb-ops run prune --workspace /region --before 2026-01-01T00:00:00Z
-mgb-ops run prune --workspace /region --before 2026-01-01T00:00:00Z --apply
-```
-
-The desktop's sharing controls expose the same preview and apply workflow.
-Preview reports eligible history, protected runs, registered members and bytes.
-The command first performs ordinary publication recovery and result retirement.
-Apply recomputes reachability under the operation lock. Active/kept runs, reader
-leases, remaining history, current/retained input selections, configured IMERG
-days and the latest forecast cycle per provider/model/product are protected.
-Only unreferenced selections and registered file versions are reclaimed;
-canonical observations and raw provider captures remain archival. Malformed or
-unresolved references stop pruning before deletion. History is removed before
-its orphaned inputs; interrupted cleanup can be safely repeated. Temporary trash
-is outside the discoverable registries.
-
-Original engine streams preserve the executable's exact numerical output and
-support independent decoder qualification. Unpacked NetCDF products provide the
-canonical axes, units, masks and station-reference results required by inspection,
-analysis and maps. Both representations are retained with a result generation;
-their scientific overlap does not make either disposable under this contract.
-Storage measurements report them separately, including any flood sources/masks.
-The [regional storage qualification](../../references/regression/registry-storage.md)
-records measured costs and numerical comparisons.
+Explicit history pruning previews or reclaims unretained, inactive recipes and
+unreferenced model/forecast objects. Active and retained recipes, configured
+IMERG inputs and archival observed data are protected. Missing/corrupt dependency
+graphs stop reclamation. Apply recomputes reachability under admission and reader
+locks. A durable deletion intent resumes interrupted cleanup before new
+retention or write admission. Independent exports own their dependencies.
 
 ## Execution lifecycle
 
-Under the workspace lock, execution verifies a private preparation and runs a
-history-only worker. A run that prepares its own inputs uses that preparation
-directly. Execution of a saved preparation takes a verified private copy.
-After history completes, each isolated forecast worker stages its own inputs
-and starts MGB as soon as those inputs are ready. Execution joins the workers,
-validates all requested scenarios, stages rainfall from the same prepared
-inputs, and removes temporary inputs. It syncs the generation before committing
-the results and rainfall together.
+One workspace admits one operation at a time. App freezes scientific selections,
+store registers immutable data, analysis produces forcing and model serializes
+engine inputs. Each scenario gets an isolated disposable worker under `work/`.
+The external executable runs once over its complete ordinary forcing axis.
+There is no extra history worker or forecast-specific result stitching.
 
-A cancellation before the commit stops and reaps owned engines. Failed
-execution, rainfall preparation, or publication leaves the previous active
-generation available. See [control and cancellation](#controlled-actions-and-cancellation).
+Every launched process is waited for and every worker is joined. All required
+outputs must validate before publication. Raw output binaries are converted to
+NetCDF, checked and discarded. The worker and materialized preparation are then
+removed. Failed attempts retain useful logs without exposing partial cache.
 
 ## Prepared dependencies and run files
 
-Preparation freezes selected canonical observation rows, ordered observation replacements and
-scenario edits, station metadata and offsets, selected normalized forecast
-grids, numerical settings, and baseline Input. A prepared execution directory
-also carries a copy of the selected executable and generated forcing. An [independent export](inputs.md) retains the executable
-identity and recipes alongside selected input values. Canonical forcing and
-checkpoints retain f64 precision.
-The preparation descriptor `manifest.toml` records resolved settings, pending
-scenario recipes and the files needed to validate the snapshot. Completed
-outcomes belong to the authoritative run record.
+A saved preparation contains verified sources, engine identity and scientific
+inputs plus generated forcing and a temporary preparation descriptor. It can
+execute after mutable originals are removed. A preparation is temporary working
+data, not another permanent recipe registry. Portable retained inputs are
+specified in the [input contract](inputs.md#capture-export-and-replay).
 
-The prepared tree contains `sources/`, `baseline/Input/`, `baseline/engine`,
-`forcing/` and `checkpoints/`. Each selected scenario has a combined
-historical/forecast `forcing/<id>.nc`. The baseline remains separate from
-writable engine inputs. Preparation stages a new destination and removes its
-staging files on failure or cancellation.
+Each flat scenario directory contains `simulation.nc`, selected geometry and
+model inputs, `rainfall_grid.nc` for spatial maps, optional `flood_source.nc` (or
+an explicit unavailable diagnostic), optional generated state files and
+`state.toml`, and execution logs. Geometry and rainfall correspond to that
+scenario. Basin rainfall is read from simulation.nc; no second basin-rainfall
+cache or adjusted station-results dataset is produced. Shared spatial derivatives
+live in disposable work storage.
 
-```text
-<prepared>/
-├── manifest.toml               Resolved recipe, input integrity and scenario records
-├── sources/                    Frozen canonical dependencies and recipe
-├── baseline/
-│   ├── Input/                  Retained baseline; separate from writable worker inputs
-│   └── engine                  Selected executable (engine.exe on Windows)
-├── forcing/
-│   └── <scenario>.nc           Combined historical and forecast basin forcing
-└── checkpoints/                Retained rainfall preparation checkpoints
-```
-
-A portable input export excludes generated forcing and executable bytes.
-
-Execution takes a nonblocking OS lock on `<workspace>/.operation.lock`, held until
-children and workers stop and file work finishes. Concurrent execution in that
-workspace returns `Busy`. Each invocation stages a generation privately under
-`work/`. Finalization removes the verified preparation snapshot,
-shared history inputs, and isolated worker inputs.
-
-The active generation supplies validated `results/<id>/basin.nc` and
-`station.nc`, the four original streams in `scenarios/<id>/Output/`, and
-diagnostics. Small `results/<id>/engine-inputs/` files record the actual generated
-metadata and rainfall digest. Supported engines provide an optional flood source
-for each successful scenario. See [inundation processing](inundation.md).
-
-`discover_trials(workspace)` returns the active root when present.
-`read_trial(root)` validates canonical results and required engine streams
-at an active or explicitly saved root. A bundle containing the matching input set supports regeneration using a matching
-installed executable after the original sources are removed.
-
-Scenarios run concurrently in isolated directories with direct executable
-invocation, an explicit working directory, and only `MGB_INPUT_DIR`,
-`MGB_OUTPUT_DIR` and `OMP_NUM_THREADS` in the environment. Stdout and stderr go
-directly to separate files. Execution records include command, environment,
-status and elapsed time. Every launched child is waited for and every worker is
-joined. Failure returns a structured operation error. `BatchFailed` carries
-per-scenario status. Historical diagnostics are available in the attempt manifest.
+`discover_trials` selects the active cache. `read_trial` validates canonical
+products and requested state, without requiring discarded raw streams. Independent
+bundles contain results, one run record and optional retained scientific inputs;
+regeneration requires a matching installed executable.
 
 ## Controlled actions and cancellation
 
-Use a fresh `OperationControl` for each preparation, Run All, or controlled
-execution. Run All holds the workspace lock from acquisition through publication
-and removes its temporary preparation on completion.
+Use a fresh `OperationControl` per operation. Clones provide `cancel()`, progress
+and concurrent observer events. Cancellation checks preparation boundaries, stops
+and reaps owned engines, joins workers and cleans up under the workspace lock.
+Cancellation before commit preserves the previous experiment; after commit it
+preserves success. Hard termination is recovered at the next writable admission.
+Engine-created descendant processes are outside the normal cancellation guarantee.
 
-Cloned controls expose `cancel()`, `is_cancelled()` and the latest `progress()`.
-Progress identifies acquisition, preparation, history, scenarios and finalization, includes the
-attempt path when known and per-scenario state, and leaves unknown fractions
-absent. `OperationControl::with_observer` also delivers milestones, download
-updates and engine log chunks to a callback that can be called from concurrent workers.
-`tail_log(path, max_bytes)` reads at most 65,536 trailing bytes without loading the
-entire file.
-
-`operation prepare`, `operation execute`, `operation run-all` and
-`run regenerate` print live run milestones. The CLI displays
-engine output as the executable flushes it. Each line identifies the shared
-history or scenario and the engine's stdout or stderr.
-Text commands use stdout. Commands returning JSON use stderr for live output,
-including `run regenerate` without `--json`. JSON reports
-are single documents on stdout. If the console falls behind, its output names
-the affected stream and the number of skipped bytes. Engine log files retain
-their original bytes under the usual run retention rules.
-See the [acquisition contract](acquisition.md) for the download display.
-
-CLI SIGINT requests cancellation. Controlled cancellation checks preparation
-boundaries, stops and reaps owned engines, joins concurrent workers, and finishes
-cleanup under the lock. Cancellation before the final commit records the
-cancellation reason in the attempt manifest and keeps the previous active run.
-Cancellation after the commit preserves success. After hard process termination,
-the next writable execution cleans up abandoned working stages. Engine-created
-descendant processes are outside the normal cancellation guarantee.
+CLI SIGINT requests cancellation. Live console output identifies each scenario
+and stream; JSON commands keep progress on stderr. Slow consoles may skip chunks
+with an explicit count, while diagnostic files keep the engine's original bytes.
+`tail_log` reads a bounded tail. Reports include resolved artifacts and outcomes;
+operational failure exits 1, argument errors 2 and success 0.
 
 ## Engine and canonical results
 
-CHUVABIN is little-endian f32, time outermost and basin innermost, without headers
-or record markers. MINI.gtp supplies actual mini IDs, order and centroids.
-Metadata edits preserve unrelated baseline content and calibration. Every private
-Input carries the retained baseline state. The engine's required `DATA.hot`
-instruction is generated for each worker: an explicit requested save time, or
-an hour beyond that worker's final label to request no save. An explicit
-qualified state request retains state under the successful scenario.
+Tool-owned [engine definitions](../../assets/engines/regional-rsh.toml) map scientific
+roles to filenames. The typed preparation API records the engine definition ID;
+workspace setup supplies the input folder. Capture selects declared roles, omits
+backups and derives required geometry aliases from one authoritative geometry.
+Inspection checks the qualified regional role set without requiring generated
+forcing or startup controls. When the selected controls expect flow, reservoir
+or wind tables, supply reviewed baseline tables or explicit
+[forcing mappings and missing modes](saved-data.md#forcing-state-and-calibration).
+A minimal static baseline needs `missing_qobs`, `missing_wind` and
+`disable_reservoirs` when those inputs are intentionally unavailable.
 
-The qualified decoder keeps four original streams separate. A history-only run
-recovers levels overwritten by the engine's forecast prefix; historical flow and
-the unaffected level suffix must agree across scenarios. Labels follow the
-supplied application axis, with rainfall bounds retained independently. Exact
-stream lengths and finite values are validated.
+Rainfall is little-endian f32, time outermost and basin innermost. Controls cover
+the complete ordinary simulation. The qualified regional binary always parses
+its startup file: the adapter generates a zero-horizon instruction starting one
+step after the last simulation label. The user need not supply Previsao.meta.
+Setting mode zero alone does not bypass that file. See the
+[engine qualification](../../references/regression/rs-hourly/rust-qualification.md#complete-scenario-engine-contract).
 
-Basin NetCDF stores precipitation in f64 mm, flow in f64 `m3 s-1`, raw level in
-signed i32 cm and separate u8 validity masks. `time_segment` is 0 for history and
-1 for forecast. Coordinates, ordered mini IDs, local times/bounds, timezone,
-reference time, engine identity, snapshot identity and processing provenance are
-explicit. There is no numeric packing.
+Ordinary flow and level streams must have the exact full-axis length and finite
+f32 values. `simulation.nc` preserves those values as f64 flow and unadjusted
+metre levels, with precipitation, coordinates, interval bounds, timezone,
+validity masks and provenance. `time_segment` distinguishes historical/future
+interpretation externally. Reference time is absent for historical-only results.
+There is no packing or early centimetre rounding.
 
-Station results preserve requested station order and full-precision metre offsets.
-Raw level is `round_ties_even(100 * engine_metres)`; station level is
-`round_ties_even(100 * (engine_metres - offset_metres))`. The offset is applied
-before rounding, independently of raw centimetres. Valid negative/zero levels and
-the full i32 range are supported; overflow fails. Missing integer payloads are
-exactly zero with mask zero. Unknown offsets retain station identity but have
-unknown mini/offset/levels; explicit zero and signed offsets are valid. Multiple
-stations can reference the same mini with different offsets. No AR(1) is applied.
+Charts compute `(raw_level_m - station_offset_m) * 100` when loading station
+levels in centimetres. Multiple stations can select one MINI with different,
+full-precision offsets. Missing mappings remain unavailable; requested comparison
+mappings must agree. No station-adjusted result file or implicit AR(1) is stored.
 
-JSON reports contain resolved artifact paths and scenario outcomes. CLI success
-exits 0, operational failure exits 1 and argument errors exit 2. Library errors
-identify invalid requests/preparations, busy workspaces, source/storage failures
-or model failures without embedding binary or full observation contents.
+The regional state-save adapter verifies its six-file set and saves it directly
+in the scenario. A selected generated state is a scientific input. Restart and
+alternate routing remain subject to actual qualified engine capability; the
+preserved regional executable does not consume a requested restart bundle.
 
-Linux is the qualification platform. Windows, live providers, warm-state
-consumption and hydrological validity remain unqualified. Scientific evidence
-and the saved case's state caveat live with the
-[regression reference](../../references/regression/rs-hourly/README.md).
+Linux is the qualification platform. Graphics startup and Windows limitations
+must be reported with validation evidence; ordinary execution success alone does
+not establish hydrological validity.

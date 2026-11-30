@@ -99,7 +99,7 @@ pub fn open(
         .engine
         .and_then(|e| e.input_dir)
         .unwrap_or_else(|| "model/Input".into());
-    let mini = workspace.join(input).join("MINI.gtp");
+    let mini = mgb_ops::app::engine_geometry_file(&workspace.join(input));
     let geometry_source = settings
         .spatial
         .and_then(|s| s.gpkg_path)
@@ -878,7 +878,7 @@ mod tests {
             precipitation_valid: vec![true; 4],
             flow: vec![0., 1., 2., 3.],
             flow_valid: vec![true; 4],
-            raw_level_cm: vec![-2, -1, 0, 1],
+            raw_level_m: vec![-0.02, -0.01, 0.0, 0.01],
             raw_level_valid: vec![true; 4],
             provenance: provenance.clone(),
         };
@@ -892,9 +892,9 @@ mod tests {
             level_valid: vec![true; 4],
             provenance,
         };
-        std::fs::create_dir_all(root.join("results/good")).unwrap();
-        canonical::write_result_series(&root.join("results/good/basin.nc"), &basin).unwrap();
-        canonical::write_station_results(&root.join("results/good/station.nc"), &station).unwrap();
+        std::fs::create_dir_all(root.join("good")).unwrap();
+        canonical::write_result_series(&root.join("good/simulation.nc"), &basin).unwrap();
+        canonical::write_station_results(&root.join("good/station.nc"), &station).unwrap();
         let scenario = |id: &str, state: &str| canonical::ScenarioRecord {
             id: id.into(),
             state: state.into(),
@@ -905,8 +905,7 @@ mod tests {
             error: None,
             stdout: None,
             stderr: None,
-            basin_result: None,
-            station_result: None,
+            simulation_result: None,
         };
         let manifest = canonical::OperationManifest {
             preparation_sha256: None,
@@ -933,7 +932,7 @@ mod tests {
         assert_eq!(run.scenarios, ["good"]);
         assert_eq!(run.findings.len(), 1);
         assert_eq!(run.manifest.state, "failed");
-        std::fs::remove_file(dir.path().join("results/good/basin.nc")).unwrap();
+        std::fs::remove_file(dir.path().join("good/simulation.nc")).unwrap();
         let no_results = read_run(dir.path().into()).unwrap();
         assert_eq!(no_results.manifest.state, "failed");
         assert!(no_results.scenarios.is_empty());

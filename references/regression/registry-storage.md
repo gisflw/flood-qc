@@ -1,11 +1,15 @@
 # Regional storage qualification
 
-This record owns the November 28, 2026 Linux evidence for typed storage, a new
-regional workspace, numerical preservation and retention costs. Current behavior
+This record owns the November 28–30, 2026 Linux evidence for typed storage, fresh
+regional workspaces, numerical preservation and retention costs. Current behavior
 belongs to the [storage rules](../../docs/contracts/rules-exceptions.md#persistence-and-reproducibility)
 and [operations contract](../../docs/contracts/operations.md). The
 [earlier cutover](../registry-cutover.md) and all frozen RS evidence remain
 preserved separately. Workspace locations are in [AGENTS.md](../../AGENTS.md#sources-and-experiments).
+
+Earlier sections record the layouts and execution paths used at their stated
+qualification dates. The [complete-contract qualification](#complete-workspace-contract)
+below covers the current flat workspace and ordinary full-scenario workflow.
 
 ## Numerical preservation
 
@@ -215,3 +219,201 @@ remains unchanged. No frozen files or expectations were modified.
 After debug cleanup, the final desktop-enabled release CLI replayed the retained
 selection again with the same exact scientific results and passed workspace
 inspection. No debug build followed cleanup.
+
+## Station NetCDF foundation
+
+The station-file implementation was compared on the same Linux host with the
+preserved pre-change release CLI (SHA-256
+`bb04981f99736d66d086c8c3b923df562b5fc7b0ad28ae71f98151c670ea2b14`)
+and its library (SHA-256
+`20249a3845aa862dce652267b7429e137878a6fb7224420711e50c2a867748c9`).
+The same explicit saved-case test was linked against that library to capture
+its original outputs, then executed against the station-file implementation.
+Both captures completed all three scenarios and their repeats after removal
+of the original observation database, engine and editable baseline inputs.
+
+All twelve complete flow/level engine streams and 142 typed variables across
+eighteen existing NetCDF products matched exactly between the preserved release,
+the station-file implementation and its repeat. The independent comparison used
+netCDF-C 4.9.3 (February 14, 2025 build) and NumPy 2.2.4. Every existing prepared
+scientific product remained in the comparison; newly introduced station files
+under the prepared observation object's directory have no pre-change NetCDF
+counterpart. Separate tests inspect their types, bounds, masks, exact values,
+partition sizes, historical selection and independent snapshots.
+
+The strict historical frozen-stream assertion was retained and failed for both
+captures at `zero/Output/QTUDO_Inercial_Atual.MGB`, consistent with the previously
+recorded execution-environment discrepancy. No frozen data, expectations or
+comparison source were changed. This evidence qualifies numerical preservation
+of the station-storage foundation in the existing forecast workflow; it does
+not qualify the proposed complete-scenario execution contract, regional resource
+limits, Windows or hydrological validity. The
+[engine compatibility investigation](rs-hourly/rust-qualification.md#complete-scenario-engine-contract)
+describes the startup metadata required for that execution cutover.
+
+## Fresh station NetCDF workspace
+
+On November 30, a new workspace under the main checkout's `target/` was
+initialized with an empty registry and exercised using the worktree's release
+CLI. The workspace location is recorded in
+[AGENTS.md](../../AGENTS.md#sources-and-experiments). The CLI SHA-256 was
+`8e8a95c73cde240d244566080f366d65ab2236758b025c41b50e6884f1438f52`.
+This probe used live ANA observations, not imported measurement fixtures.
+
+Inputs were independent copies from the preserved regional runtime:
+
+| Input | Source within the regional runtime | Selection / identity |
+| --- | --- | --- |
+| Executable | `mgb_runner/MGB_Inercial_Prev_RSH` | SHA-256 `263381e450484e5bc345e269f21c54e84d89afdff97ca2d9752eb951907f88eb` |
+| Baseline | `mgb_runner/Input/` | Direct files excluding `CHUVABIN.hig` and `HAND_Flood.asc`; includes backups, observed PRNs, wind and historical state files |
+| Spatial geometry | `data/source/rs_hydro.gpkg` | SHA-256 `1ad7ca2da13d1e4417291d3634ce5cdbd8bfe80101c7327463aeef6cc871ac03` |
+| Station inventory | `data/source/history_station_inventory.csv` | Header plus first five records; selected CSV SHA-256 `9b3139cbc1380b89b9ac996a5b3844f8aef2cc47c45d8dcb14ac6121f831b4f7` |
+
+Configuration selected `America/Sao_Paulo`, reference November 29 12:00 local,
+one lookback day, one forecast day, hourly steps, four engine threads, ANA only
+and no forecast providers. ANA requested November 28–29 in two-day windows with
+a 15-second timeout. Inspection passed. The supported commands, from the
+worktree root with `W` set to the new workspace, were:
+
+```sh
+target/release/mgb-ops workspace inspect --workspace "$W" --json
+target/release/mgb-ops workspace init --workspace "$W"
+target/release/mgb-ops observation import-inventory \
+  --workspace "$W" --input "$W/source/inventory.csv"
+target/release/mgb-ops observation acquire --workspace "$W" --json
+target/release/mgb-ops operation prepare --workspace "$W" \
+  --output "$W/prepared" --scenario zero --json
+target/release/mgb-ops operation execute --workspace "$W" \
+  --prepared "$W/prepared" --json
+```
+
+Four of the five stations returned 184 normalized hourly rain samples:
+48 each for stations 2650035, 2752032 and 2752035, and 40 for 2753029.
+Station 2751066 returned no readings and published successful request coverage.
+There were no reported acquisition errors. The registry contained seven
+revisions, five stations, four raw series, four dataset references, ten full-day
+coverage rows, no partial-day coverage rows and five ANA source records.
+SQLite integrity and foreign-key checks passed. No permanent ANA XML/CSV copies
+were required by preparation or execution.
+
+Preparation produced 37 observed forcing labels and 62 combined labels for the
+zero scenario, each over 8,649 mini-basins. The current shared-history worker
+and scenario worker both exited successfully, publishing attempt `20261129-12`.
+Independent metadata inspection found the expected station `time/value/valid`
+arrays and basin precipitation/flow/raw-level masks. Basin and flood-source
+products had 62 × 8,649 cells. `station.nc` had zero stations because this subset
+contained rainfall stations without level-reference offsets.
+
+Availability review over the 72 hours ending at the reference returned valid /
+absent counts of 37/35, 0/72, 37/35, 37/35 and 32/40 in inventory order, with no
+explicit null samples. Inspection used netCDF-C 4.9.3, build identity
+`Feb 14 2025 11:24:29`, through an independent metadata reader. This probe checked
+dimensions and variable metadata, not independent numerical output equality.
+
+This establishes fresh registry intake, review, preparation and real engine
+execution in the current workflow. It does not qualify ECMWF/NOAA, BNDMET, ONS,
+IMERG, temperature, station-offset charts, the planned flat cache or ordinary-only
+Rust execution. The broad copied baseline includes historical state and forcing
+files: it is not a minimal-baseline or clean-state qualification. No numerical
+equivalence or hydrological validity is asserted. Frozen sources and existing
+workspaces were preserved.
+
+
+## Complete workspace contract
+
+The November 30 qualification used this branch's release implementation and a
+new main-checkout workspace, separate from the preserved station-foundation
+experiment. Its location is recorded in [AGENTS.md](../../AGENTS.md#sources-and-experiments).
+The initial CLI SHA-256 was
+`7d417c20c53327891b0686ffdaf289f1e9a559171c45cd252651ab5e38fbd51d`.
+The numerical engine remained
+`263381e450484e5bc345e269f21c54e84d89afdff97ca2d9752eb951907f88eb`.
+
+Provisioning copied only the ten declared static engine roles, one installed
+engine, map geometry and a five-station inventory. No old database, forcing,
+state, generated startup controls or result cache was inherited. A first attempt
+without additional-forcing selections failed because these regional controls
+expect observed-flow tables. The subsequent preparations explicitly selected
+`missing_qobs`, `missing_wind` and `disable_reservoirs`; no observations or
+reservoir schedules were invented. The adapter generated all full-axis forcing,
+geometry aliases and inert startup/state instructions itself.
+
+Live ANA intake returned 184 hourly rain samples: 48 each from 2650035, 2752032
+and 2752035, and 40 from 2753029. Station 2751066 returned no samples. The new
+registry had five stations, four raw series, four station NetCDF datasets, ten
+full-day coverage rows, no partial-day rows and five source records. Preparation
+pinned revision 7. Independent SQLite integrity and foreign-key checks passed.
+There were ten registered model objects and no retained provider originals.
+
+A zero-future-rain scenario used 37 observed labels and 25 future labels over
+8,649 minis, publishing `20261129-12-02`. Historical-only execution used the same
+37 observed labels without a forecast reference, publishing `20261129-12-03`.
+Each scenario invoked MGB once; the ordinary streams covered its complete axis.
+The active directory contained flat `simulation.nc`, `flood_source.nc`, selected
+scientific inputs and logs. Raw engine streams, adjusted station products and
+nested results/checkpoints trees were absent.
+
+The simulation's time, interval bounds and MINI identifiers were i64;
+coordinates, rainfall, flow and raw metre levels were f64; masks and segment
+labels were u8. Rainfall units were mm, flow m³/s and raw level metres. Flood
+source and channel depths retained f32 precision. The independent reader used
+netCDF-C 4.9.3 through Python ctypes, outside the application dependency graph.
+
+For numerical verification, generated worker inputs were copied during replay
+into a separate probe. The same verified engine then executed those complete
+inputs independently. Python `struct` decoded the ordinary little-endian f32
+streams, while netCDF-C read the published products. All 536,238 values
+(62 × 8,649) agreed exactly for each of flow, raw level and depth. This directly
+checks ordinary-stream conversion, rather than comparing with the former
+forecast-prefix stitching. Historical frozen expectations were not changed;
+the previously recorded execution-environment discrepancy remains unresolved.
+
+Portable inputs replayed in independent receivers. One replay temporarily moved
+the newly provisioned mutable model and map-source folders out of lookup while
+preserving the archival registry, and restored them afterward. Both
+`simulation.nc` and `flood_source.nc` were byte-identical to the original run.
+An additional full-axis execution saved state at November 29 01:00, publishing
+`20261129-12-04`: all six declared state files and `state.toml` were directly in
+the scenario directory. This qualifies capture, not restart consumption.
+
+Retain/discard decisions protected `20261129-12-02` and the active state run.
+Explicit pruning removed the failed first attempt and unretained historical
+attempt, reclaiming 52,755 bytes. It preserved archival observations and the
+referenced model inputs. Independent synthetic scenarios additionally exercise
+different observation revisions, corrections and model selections, deletion of
+the entire original workspace, receiver replay, pruning and another export.
+
+| Operation | Seconds | Reported child peak RSS, KiB |
+| --- | ---: | ---: |
+| ANA acquisition | 2.88 | 47,816 |
+| Prepare observed plus zero future | 1.81 | 75,856 |
+| Execute complete scenario | 6.03 | 233,436 |
+| Prepare historical only | 2.35 | 63,600 |
+| Execute historical only | 4.90 | 228,740 |
+| Execute with state capture | 6.76 | 233,264 |
+| Portable replay | 7.28 | 233,240 |
+
+After pruning, assets occupied 39,787,383 logical bytes, including a 196,608-byte
+registry and 39,590,775 bytes of registered objects. The active cache with state
+occupied 82,329,394 logical / 82,399,232 allocated bytes; two remaining run
+records occupied 63,694 logical bytes. Installed model and user-provisioned map
+sources are separate from these costs. These are bounded five-station,
+short-window measurements, not a regional capacity or aggregate-memory limit.
+
+BNDMET, ONS, IMERG, ECMWF/NOAA publication and signed scalar/grid schemas have
+fixture and lifecycle coverage; this fresh experiment does not claim live
+qualification of those providers. Flow/wind measurements, hydrological validity,
+new regional inundation masks, operator graphics hardware and Windows were not
+qualified by this run. Existing frozen data and preserved workspaces remained
+untouched.
+
+The final release CLI SHA-256 was
+`f3374745cf5073323341cfe93f6ad69bd5c85860b6ba326781df0cc2eb8028c9`.
+It successfully exported the active state run using an explicitly supplied
+matching portable input export, and replayed the retained zero inputs in a new
+receiver after pruning. That replay took 5.93 seconds with reported child peak
+RSS 232,880 KiB. Its simulation SHA-256 was
+`30da819cb1f8fc28c9df4435d09ab0a684c23b10634114ad1556ae0834e0ab6c`;
+flood source was
+`15d21f366644b03073fcc9a23388585e2b04b2ade63714dd0b287ad271b5af82`.
+Both matched the initial execution and previous replays byte-for-byte.

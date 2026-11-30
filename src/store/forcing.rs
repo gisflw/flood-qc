@@ -196,6 +196,12 @@ pub fn read_reservoir_schedules(path: &Path) -> Result<ReservoirSchedules, Value
 }
 
 pub fn read_wind_observations(path: &Path) -> Result<WindObservations, ValueError> {
+    if std::fs::read(path)
+        .map_err(|e| ValueError(e.to_string()))?
+        .starts_with(b"\x89HDF")
+    {
+        return super::read_station_wind(path).map_err(ValueError);
+    }
     let contents = std::fs::read_to_string(path).map_err(|e| ValueError(e.to_string()))?;
     let wind: WindObservations =
         toml::from_str(&contents).map_err(|e| ValueError(e.to_string()))?;

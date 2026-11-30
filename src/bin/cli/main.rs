@@ -17,7 +17,7 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
-    /// Acquire standalone source files and normalize them for ingestion.
+    /// Acquire source data and register canonical workspace datasets.
     Acquisition {
         #[command(subcommand)]
         command: acquisition::AcquisitionCommand,
@@ -451,14 +451,14 @@ enum RunCommand {
         #[arg(long)]
         id: String,
     },
-    /// Allow a retained result set to be reclaimed after it is no longer active.
+    /// Release a retained experiment recipe and its input references.
     Release {
         #[arg(long)]
         workspace: PathBuf,
         #[arg(long)]
         id: String,
     },
-    /// List explicitly retained result sets.
+    /// List retained experiment recipes.
     Retained {
         #[arg(long)]
         workspace: PathBuf,
@@ -488,6 +488,8 @@ enum RunCommand {
         engine: PathBuf,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        replacement: ReplacementOptions,
     },
 }
 #[derive(Subcommand)]
@@ -523,8 +525,40 @@ enum InundationCommand {
         json: bool,
     },
 }
+#[derive(Clone, Default, Args)]
+struct ReplacementOptions {
+    /// Retain the reviewed experiment's recipe and required inputs before replacement.
+    #[arg(long, value_name = "RUN_ID", conflicts_with = "discard_active")]
+    retain_active: Option<String>,
+    /// Discard the reviewed experiment before replacement.
+    #[arg(long, value_name = "RUN_ID", conflicts_with = "retain_active")]
+    discard_active: Option<String>,
+}
+impl ReplacementOptions {
+    fn configure(&self, control: &mgb_ops::OperationControl) -> mgb_ops::OperationControl {
+        use mgb_ops::store::{CacheReplacement, RetentionDecision};
+        let choice = self
+            .retain_active
+            .as_ref()
+            .map(|id| (id, RetentionDecision::Retain))
+            .or_else(|| {
+                self.discard_active
+                    .as_ref()
+                    .map(|id| (id, RetentionDecision::Discard))
+            });
+        match choice {
+            Some((id, decision)) => control.clone().with_replacement(CacheReplacement {
+                expected_active: Some(id.clone()),
+                decision,
+            }),
+            None => control.clone(),
+        }
+    }
+}
 #[derive(Args)]
 struct RunOptions {
+    #[command(flatten)]
+    replacement: ReplacementOptions,
     #[arg(long)]
     workspace: PathBuf,
     #[arg(long)]
@@ -632,6 +666,9 @@ enum InputCommand {
     Save {
         #[arg(long)]
         workspace: PathBuf,
+        /// Captured operation ID; defaults to the active experiment.
+        #[arg(long)]
+        run_id: Option<String>,
         #[arg(long)]
         output: PathBuf,
     },
@@ -650,17 +687,19 @@ enum InputCommand {
         engine: PathBuf,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        replacement: ReplacementOptions,
     },
 }
 
 #[derive(Subcommand)]
 enum OperationCommand {
     /// Acquire configured inputs, prepare, execute and publish.
-    RunAll(RunOptions),
+    RunAll(Box<RunOptions>),
     /// Freeze selected saved inputs to a new directory for later execution.
     Prepare {
         #[command(flatten)]
-        options: RunOptions,
+        options: Box<RunOptions>,
         #[arg(long)]
         output: PathBuf,
     },
@@ -671,6 +710,8 @@ enum OperationCommand {
         prepared: PathBuf,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        replacement: ReplacementOptions,
     },
 }
 #[derive(Subcommand)]
@@ -1000,9 +1041,15 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                     bundle,
                     engine,
                     json,
+                    replacement,
                 } => {
                     let result = progress::run(&mut out, true, |control| {
-                        mgb_ops::app::regenerate_run(&workspace, &bundle, &engine, control)
+                        mgb_ops::app::regenerate_run(
+                            &workspace,
+                            &bundle,
+                            &engine,
+                            &replacement.configure(control),
+                        )
                     })?;
                     let Some(report) = operation_result(result, json, &mut out)? else {
                         return Ok(false);
@@ -1119,10 +1166,24 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                         &mgb_ops::store::read_input_set(&inputs)?,
                     )?;
                 }
-                InputCommand::Save { workspace, output } => {
+                InputCommand::Save {
+                    workspace,
+                    run_id,
+                    output,
+                } => {
                     serde_json::to_writer_pretty(
                         &mut out,
-                        &mgb_ops::app::save_workspace_inputs(&workspace.canonicalize()?, &output)?,
+                        &match run_id {
+                            Some(id) => mgb_ops::app::save_registered_inputs(
+                                &workspace.canonicalize()?,
+                                &id,
+                                &output,
+                            )?,
+                            None => mgb_ops::app::save_workspace_inputs(
+                                &workspace.canonicalize()?,
+                                &output,
+                            )?,
+                        },
                     )?;
                 }
                 InputCommand::Discard { workspace } => {
@@ -1133,9 +1194,15 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                     inputs,
                     engine,
                     json,
+                    replacement,
                 } => {
                     let result = progress::run(&mut out, json, |control| {
-                        mgb_ops::app::execute_input_set(&workspace, &inputs, &engine, control)
+                        mgb_ops::app::execute_input_set(
+                            &workspace,
+                            &inputs,
+                            &engine,
+                            &replacement.configure(control),
+                        )
                     })?;
                     let Some(report) = operation_result(result, json, &mut out)? else {
                         return Ok(false);
@@ -1151,7 +1218,10 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         } => {
             let json = options.json;
             let report = progress::run_all(&mut out, json, |control| {
-                let configured = control.clone().with_force_acquisition(options.force);
+                let configured = options
+                    .replacement
+                    .configure(control)
+                    .with_force_acquisition(options.force);
                 options
                     .operation()
                     .map(|operation| operation.run_all_report(&configured))
@@ -1201,6 +1271,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                     workspace,
                     prepared,
                     json,
+                    replacement,
                 },
         } => {
             let invocation_dir = std::env::current_dir()?;
@@ -1211,7 +1282,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                         invocation_dir,
                         prepared,
                     },
-                    control,
+                    &replacement.configure(control),
                 )
             })?;
             let Some(report) = operation_result(result, json, &mut out)? else {

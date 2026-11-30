@@ -169,17 +169,27 @@ fn precipitation(
     values: &[f64],
     valid: &[bool],
 ) -> Result<(), StoreError> {
+    numeric_values(root, dimensions, values, valid, "precipitation", "mm")
+}
+fn numeric_values(
+    root: &mut Group,
+    dimensions: &[&str],
+    values: &[f64],
+    valid: &[bool],
+    variable: &str,
+    units: &str,
+) -> Result<(), StoreError> {
     let vals = values
         .iter()
         .zip(valid)
         .map(|(v, m)| if *m { *v } else { f64::NAN });
     add(
         root,
-        "precipitation",
+        variable,
         DataType::F64,
         dimensions,
         f64_bytes(vals),
-        attributes(vec![("units", "mm".into()), ("_FillValue", "NaN".into())]),
+        attributes(vec![("units", units.into()), ("_FillValue", "NaN".into())]),
     )?;
     add(
         root,
@@ -199,9 +209,23 @@ pub(super) fn write(root: Group, p: &Path) -> Result<(), StoreError> {
     .map_err(format_error)
 }
 fn write_grid(p: &Path, series: &GridSeries, kind: &str) -> Result<(), StoreError> {
+    write_variable_grid(p, series, kind, "precipitation", "mm", None, None)
+}
+pub(super) fn write_variable_grid(
+    p: &Path,
+    series: &GridSeries,
+    kind: &str,
+    variable: &str,
+    units: &str,
+    declaration: Option<&super::ScalarVariable>,
+    cell_method: Option<&str>,
+) -> Result<(), StoreError> {
     series.validate().map_err(invalid)?;
     let g = &series.grid;
-    let mut root = base(&series.timeline, kind, &series.provenance, "mm")?;
+    let mut root = base(&series.timeline, kind, &series.provenance, units)?;
+    if let Some(declaration) = declaration {
+        super::meteorology::write_declaration(&mut root, declaration);
+    }
     root.attributes["requested_bbox"] =
         Value::from(serde_json::to_string(&g.requested_bbox).map_err(format_error)?);
     root.attributes["effective_bbox"] =
@@ -233,12 +257,23 @@ fn write_grid(p: &Path, series: &GridSeries, kind: &str) -> Result<(), StoreErro
         f64_bytes(g.longitudes.iter().copied()),
         attributes(vec![("units", "degrees_east".into()), ("axis", "X".into())]),
     )?;
-    precipitation(
+    numeric_values(
         &mut root,
         &["time", "latitude", "longitude"],
         &series.values,
         &series.valid,
+        variable,
+        units,
     )?;
+    if let Some(method) = cell_method {
+        root.attributes["cell_method"] = method.into();
+        let value = root
+            .arrays
+            .iter_mut()
+            .find(|a| a.info.name == variable)
+            .ok_or_else(|| StoreError::Schema("missing declared grid variable".into()))?;
+        value.info.attributes["cell_methods"] = format!("time: {method}").into();
+    }
     write(root, p)
 }
 fn add_geometry(root: &mut Group, b: &BasinGeometry) -> Result<(), StoreError> {
@@ -413,15 +448,23 @@ pub(super) fn check_coordinate(ds: &Dataset, name: &str, units: &str) -> Result<
     Ok(())
 }
 fn read_values(ds: &Dataset, dims: &[&str]) -> Result<(Vec<f64>, Vec<bool>), StoreError> {
-    let a = ds.array("precipitation").map_err(format_error)?;
-    if attr(&a.info.attributes, "units")? != "mm"
+    read_numeric_values(ds, dims, "precipitation", "mm")
+}
+fn read_numeric_values(
+    ds: &Dataset,
+    dims: &[&str],
+    variable: &str,
+    units: &str,
+) -> Result<(Vec<f64>, Vec<bool>), StoreError> {
+    let a = ds.array(variable).map_err(format_error)?;
+    if attr(&a.info.attributes, "units")? != units
         || attr(&a.info.attributes, "_FillValue")? != "NaN"
     {
         return Err(StoreError::Schema(
             "invalid precipitation attributes".into(),
         ));
     }
-    let values = floats(array(ds, "precipitation", DataType::F64, dims)?)?;
+    let values = floats(array(ds, variable, DataType::F64, dims)?)?;
     let mask = array(ds, "valid", DataType::U8, dims)?;
     if values.len() != mask.len()
         || values.iter().zip(&mask).any(|(v, m)| {
@@ -435,7 +478,15 @@ fn read_values(ds: &Dataset, dims: &[&str]) -> Result<(Vec<f64>, Vec<bool>), Sto
     Ok((values, mask.into_iter().map(|v| v == 1).collect()))
 }
 fn read_grid(p: &Path, kind: &str) -> Result<GridSeries, StoreError> {
-    let (ds, timeline, provenance) = open(p, kind, "mm")?;
+    read_variable_grid(p, kind, "precipitation", "mm")
+}
+pub(super) fn read_variable_grid(
+    p: &Path,
+    kind: &str,
+    variable: &str,
+    units: &str,
+) -> Result<GridSeries, StoreError> {
+    let (ds, timeline, provenance) = open(p, kind, units)?;
     let attrs = &ds.root.attributes;
     check_coordinate(&ds, "latitude", "degrees_north")?;
     check_coordinate(&ds, "longitude", "degrees_east")?;
@@ -465,7 +516,8 @@ fn read_grid(p: &Path, kind: &str) -> Result<GridSeries, StoreError> {
         longitudes,
         effective_bbox,
     };
-    let (values, valid) = read_values(&ds, &["time", "latitude", "longitude"])?;
+    let (values, valid) =
+        read_numeric_values(&ds, &["time", "latitude", "longitude"], variable, units)?;
     let out = GridSeries {
         timeline,
         grid,
@@ -552,6 +604,9 @@ pub fn read_grid_frame(p: &Path) -> Result<GridFrame, StoreError> {
 
 fn result_attributes(root: &mut Group, provenance: &Provenance) -> Result<(), StoreError> {
     for name in ["reference_time", "engine_sha256", "snapshot_sha256"] {
+        if name == "reference_time" && provenance.processing.get(name).is_none() {
+            continue;
+        }
         let value = attr(&provenance.processing, name)?;
         if name == "reference_time" {
             let time =
@@ -718,12 +773,7 @@ fn read_level_result(
 }
 pub fn write_result_series(path: &Path, results: &ResultSeries) -> Result<(), StoreError> {
     results.validate().map_err(invalid)?;
-    let mut root = base(
-        &results.timeline,
-        "basin_results",
-        &results.provenance,
-        "mm",
-    )?;
+    let mut root = base(&results.timeline, "simulation", &results.provenance, "mm")?;
     result_attributes(&mut root, &results.provenance)?;
     add_geometry(&mut root, &results.basins)?;
     add_segments(&mut root, &results.time_segment)?;
@@ -745,22 +795,24 @@ pub fn write_result_series(path: &Path, results: &ResultSeries) -> Result<(), St
         "m3 s-1",
         "instantaneous",
     )?;
-    add_level_result(
+    add_float_result(
         &mut root,
         "raw_level",
         &["time", "basin"],
-        &results.raw_level_cm,
+        &results.raw_level_m,
         &results.raw_level_valid,
+        "m",
+        "instantaneous",
     )?;
     write(root, path)
 }
 pub(crate) fn read_result_timeline(path: &Path) -> Result<IntervalAxis, StoreError> {
-    let (_, timeline, _) = open(path, "basin_results", "mm")?;
+    let (_, timeline, _) = open(path, "simulation", "mm")?;
     Ok(timeline)
 }
 
 pub fn read_result_series(path: &Path) -> Result<ResultSeries, StoreError> {
-    let (ds, timeline, provenance) = open(path, "basin_results", "mm")?;
+    let (ds, timeline, provenance) = open(path, "simulation", "mm")?;
     check_result_attributes(&ds, &provenance)?;
     let basins = read_geometry(&ds)?;
     let time_segment = array(&ds, "time_segment", DataType::U8, &["time"])?;
@@ -773,7 +825,8 @@ pub fn read_result_series(path: &Path) -> Result<ResultSeries, StoreError> {
     )?;
     let (flow, flow_valid) =
         read_float_result(&ds, "flow", &["time", "basin"], "m3 s-1", "instantaneous")?;
-    let (raw_level_cm, raw_level_valid) = read_level_result(&ds, "raw_level", &["time", "basin"])?;
+    let (raw_level_m, raw_level_valid) =
+        read_float_result(&ds, "raw_level", &["time", "basin"], "m", "instantaneous")?;
     let results = ResultSeries {
         timeline,
         basins,
@@ -782,7 +835,7 @@ pub fn read_result_series(path: &Path) -> Result<ResultSeries, StoreError> {
         precipitation_valid,
         flow,
         flow_valid,
-        raw_level_cm,
+        raw_level_m,
         raw_level_valid,
         provenance,
     };

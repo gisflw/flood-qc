@@ -4,6 +4,189 @@ use mgb_ops::store::{
 };
 
 #[test]
+fn failed_export_never_exposes_a_partial_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source/registry.sqlite");
+    let mut store = ObservationStore::create(&path, "UTC").unwrap();
+    let at = "2026-01-01T01:00:00".parse().unwrap();
+    store
+        .write_batch(&ObservationBatch {
+            stations: vec![Station {
+                station_id: "s".into(),
+                provider_code: "ana".into(),
+                station_code: "1".into(),
+                name: "Station".into(),
+                latitude: None,
+                longitude: None,
+            }],
+            series: ["r1", "r2"]
+                .into_iter()
+                .map(|id| ObservationSeries {
+                    series_id: id.into(),
+                    station_id: "s".into(),
+                    variable: "rain".into(),
+                    state: "raw".into(),
+                    unit: "mm".into(),
+                    interval_seconds: Some(3600),
+                    created_at: at,
+                })
+                .collect(),
+            samples: ["r1", "r2"]
+                .into_iter()
+                .map(|id| ObservationSample {
+                    series_id: id.into(),
+                    observed_at: at,
+                    value: Some(ObservationValue::RainMm(1.0)),
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+    let revision = store.revision().unwrap();
+    let missing = std::fs::read_dir(dir.path().join("source/objects/observed"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("r2-"))
+        .unwrap();
+    std::fs::remove_file(missing).unwrap();
+    let snapshot = dir.path().join("snapshot/registry.sqlite");
+    let pinned = ObservationStore::open_revision(&path, revision).unwrap();
+    assert!(pinned.export_revision(&snapshot).is_err());
+    assert!(!snapshot.exists());
+    assert!(!snapshot.parent().unwrap().join("objects").exists());
+}
+
+#[test]
+fn rejected_catalog_publication_removes_installed_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("registry.sqlite");
+    let mut store = ObservationStore::create(&path, "UTC").unwrap();
+    let at = "2026-01-01T01:00:00".parse().unwrap();
+    store
+        .write_batch(&ObservationBatch {
+            stations: vec![Station {
+                station_id: "s".into(),
+                provider_code: "ana".into(),
+                station_code: "1".into(),
+                name: "Station".into(),
+                latitude: None,
+                longitude: None,
+            }],
+            series: vec![ObservationSeries {
+                series_id: "rain".into(),
+                station_id: "s".into(),
+                variable: "rain".into(),
+                state: "raw".into(),
+                unit: "mm".into(),
+                interval_seconds: Some(3600),
+                created_at: at,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    let before = store.revision().unwrap();
+    pollster::block_on(async {
+        let db = turso::Builder::new_local(path.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        db.connect().unwrap().execute_batch("CREATE TRIGGER reject_dataset BEFORE INSERT ON observation_dataset BEGIN SELECT RAISE(ABORT, 'injected publication failure'); END;").await.unwrap();
+    });
+    assert!(
+        store
+            .write_batch(&ObservationBatch {
+                samples: vec![ObservationSample {
+                    series_id: "rain".into(),
+                    observed_at: at,
+                    value: Some(ObservationValue::RainMm(1.0))
+                }],
+                ..Default::default()
+            })
+            .is_err()
+    );
+    assert_eq!(store.revision().unwrap(), before);
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("objects/observed"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn station_files_bound_encoding_and_keep_archival_data_after_metadata_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("registry.sqlite");
+    let mut store = ObservationStore::create(&path, "UTC").unwrap();
+    let start: chrono::NaiveDateTime = "2026-01-01T00:00:00".parse().unwrap();
+    let count = 65_537;
+    store
+        .write_batch(&ObservationBatch {
+            stations: vec![Station {
+                station_id: "s".into(),
+                provider_code: "ana".into(),
+                station_code: "1".into(),
+                name: "Station".into(),
+                latitude: None,
+                longitude: None,
+            }],
+            series: vec![ObservationSeries {
+                series_id: "rain".into(),
+                station_id: "s".into(),
+                variable: "rain".into(),
+                state: "raw".into(),
+                unit: "mm".into(),
+                interval_seconds: Some(3600),
+                created_at: start,
+            }],
+            samples: (0..count)
+                .map(|i| ObservationSample {
+                    series_id: "rain".into(),
+                    observed_at: start + chrono::Duration::hours(i + 1),
+                    value: (i != 1).then_some(ObservationValue::RainMm(i as f64)),
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+    let files: Vec<_> = std::fs::read_dir(dir.path().join("objects/observed"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 2);
+    let mut sizes: Vec<_> = files
+        .iter()
+        .map(|file| {
+            let ds = terrio::multidim::open(file.to_str().unwrap()).unwrap();
+            ds.root
+                .dimensions
+                .iter()
+                .find(|d| d.name == "sample")
+                .unwrap()
+                .size
+        })
+        .collect();
+    sizes.sort();
+    assert_eq!(sizes, [1, 65_536]);
+    let before: Vec<_> = files
+        .iter()
+        .map(|f| mgb_ops::store::digest_file(f).unwrap())
+        .collect();
+    let mut station = store.station_locations().unwrap()[0].station.clone();
+    station.name = "Renamed".into();
+    store.update_station_inventory(&[station]).unwrap();
+    for (file, identity) in files.iter().zip(before) {
+        assert_eq!(mgb_ops::store::digest_file(file).unwrap(), identity);
+    }
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("objects/observed"))
+            .unwrap()
+            .count(),
+        2
+    );
+}
+
+#[test]
 fn sqlite_has_typed_constraints_and_metadata_updates_only_append_changed_entities() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("registry.sqlite");
@@ -91,7 +274,7 @@ fn sqlite_has_typed_constraints_and_metadata_updates_only_append_changed_entitie
         for expected in [
             "station",
             "observation_series",
-            "observation_sample",
+            "observation_dataset",
             "observation_replacement",
             "station_offset",
             "level_reference",
@@ -120,18 +303,34 @@ fn sqlite_has_typed_constraints_and_metadata_updates_only_append_changed_entitie
                 turso::Value::Integer(count)
             );
         }
-        let mut samples = conn
+        assert!(!names.iter().any(|name| name == "observation_sample"));
+        let mut objects = conn
             .query(
-                "SELECT typeof(value),value FROM observation_sample ORDER BY observed_at",
+                "SELECT object_id,sha256,byte_length FROM observation_dataset",
                 (),
             )
             .await
             .unwrap();
-        let zero = samples.next().await.unwrap().unwrap();
-        assert_eq!(zero.get_value(1).unwrap(), turso::Value::Integer(0));
-        let missing = samples.next().await.unwrap().unwrap();
-        assert_eq!(missing.get_value(1).unwrap(), turso::Value::Null);
-        assert!(samples.next().await.unwrap().is_none());
+        let row = objects.next().await.unwrap().unwrap();
+        let turso::Value::Text(object) = row.get_value(0).unwrap() else {
+            panic!("object identity");
+        };
+        let object_path = dir
+            .path()
+            .join("objects/observed")
+            .join(format!("{object}.nc"));
+        let dataset = terrio::multidim::open(object_path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            dataset.array("value").unwrap().info.data_type,
+            terrio::DataType::F64
+        );
+        assert_eq!(
+            dataset.array("valid").unwrap().read().unwrap().bytes,
+            [1, 0]
+        );
+        let values = dataset.array("value").unwrap().read().unwrap().bytes;
+        assert_eq!(f64::from_le_bytes(values[..8].try_into().unwrap()), 0.0);
+        assert!(objects.next().await.unwrap().is_none());
         assert!(
             conn.execute("UPDATE station_metadata SET latitude=1000", ())
                 .await

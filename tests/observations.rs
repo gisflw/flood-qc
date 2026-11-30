@@ -536,16 +536,50 @@ fn corrupt_level(path: &std::path::Path, id: &str, value: f64) {
             .build()
             .await
             .unwrap();
-        db.connect()
-            .unwrap()
-            .execute(
-                "UPDATE observation_sample SET value=?1 WHERE series_id=?2",
-                (value, id),
+        let conn = db.connect().unwrap();
+        let mut rows = conn
+            .query(
+                "SELECT object_id FROM observation_dataset WHERE series_id=?1",
+                [id],
             )
             .await
             .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        let turso::Value::Text(object_id) = row.get_value(0).unwrap() else {
+            panic!("object ID");
+        };
+        let file = path
+            .parent()
+            .unwrap()
+            .join("objects/observed")
+            .join(format!("{object_id}.nc"));
+        let mut ds = terrio::multidim::open(file.to_str().unwrap()).unwrap();
+        let index = ds
+            .root
+            .arrays
+            .iter()
+            .position(|a| a.info.name == "value")
+            .unwrap();
+        let mut info = ds.root.arrays[index].info.clone();
+        info.data_type = terrio::DataType::F64;
+        let count: usize = info.dimensions.iter().map(|d| d.size).product();
+        ds.root.arrays[index] = terrio::multidim::Array::from_bytes(
+            info,
+            (0..count).flat_map(|_| value.to_le_bytes()).collect(),
+        )
+        .unwrap();
+        std::fs::remove_file(&file).unwrap();
+        ds.write(file.to_str().unwrap()).unwrap();
+        let (sha, bytes) = mgb_ops::store::digest_file(&file).unwrap();
+        conn.execute(
+            "UPDATE observation_dataset SET sha256=?1,byte_length=?2 WHERE object_id=?3",
+            (sha, bytes as i64, object_id),
+        )
+        .await
+        .unwrap();
     });
 }
+
 fn damage_metadata(path: &std::path::Path) {
     pollster::block_on(async {
         let db = turso::Builder::new_local(path.to_str().unwrap())
@@ -581,7 +615,7 @@ fn selected_snapshot_reopens_without_original_or_wal() {
         .unwrap();
     let revision = store.revision().unwrap();
     let pinned = ObservationStore::open_revision(&path, revision).unwrap();
-    let snapshot = dir.path().join("saved.sqlite");
+    let snapshot = dir.path().join("saved/registry.sqlite");
     let axis = IntervalAxis {
         time_zone: "UTC".into(),
         bounds: vec![TimeInterval {
@@ -596,12 +630,18 @@ fn selected_snapshot_reopens_without_original_or_wal() {
     pinned
         .snapshot_revision(&snapshot, &selection, &axis, &[], &[])
         .unwrap();
-    assert!(!dir.path().join("saved.sqlite-wal").exists());
-    assert!(!dir.path().join("saved.sqlite-shm").exists());
-    assert!(!dir.path().join("saved.sqlite.lock").exists());
+    assert!(!dir.path().join("saved/registry.sqlite-wal").exists());
+    assert!(!dir.path().join("saved/registry.sqlite-shm").exists());
+    assert_eq!(
+        std::fs::metadata(dir.path().join("saved/registry.sqlite.lock"))
+            .unwrap()
+            .len(),
+        0
+    );
     drop(pinned);
     drop(store);
     std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir_all(dir.path().join("objects")).unwrap();
     let independent = ObservationStore::open_revision(&snapshot, revision).unwrap();
     assert_eq!(
         independent
@@ -662,7 +702,7 @@ fn sqlite_preserves_numeric_precision_through_revision_and_portable_snapshot() {
         provider_codes: vec!["ana".into()],
         station_ids: vec![],
     };
-    let snapshot = dir.path().join("portable.sqlite");
+    let snapshot = dir.path().join("portable/registry.sqlite");
     pinned
         .snapshot_revision(&snapshot, &selection, &axis, &[], &[])
         .unwrap();

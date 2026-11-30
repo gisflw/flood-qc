@@ -77,33 +77,36 @@ Select the same workspace directory in the CLI and desktop.
 
 ```text
 workspace/
-├── config.toml                  Routine defaults
-├── source/                      Regional source material
-├── model/                       Installed engine and editable baseline Input
-├── downloads/                   Original responses where retained
+├── config.toml
+├── model/                         Installed executable and reviewed input folder
+├── downloads/                     Disposable provider staging
 ├── assets/
-│   ├── registry.sqlite          Immutable station data revisions and metadata
-│   ├── objects/                 Versioned file inputs and forecasts/
-│   └── selections/              Resolved input-reference manifests
-├── runs/                        Dated attempt manifests and diagnostics
-├── work/                        Disposable execution files
-└── results/
-    ├── active.toml              Active successful result pointer
-    └── <run-id>/                Results and rainfall, with optional kept sets
+│   ├── registry.sqlite            Typed scientific registry and file catalogs
+│   └── objects/
+│       ├── observed/              Archival canonical station and grid NetCDF
+│       ├── forecast/              Canonical native forecast NetCDF
+│       └── model/                 Shared model input files
+├── runs/<run-id>.toml              Sole recipe, inputs and outcome authority
+├── cache/
+│   ├── active.toml                 Active experiment ID
+│   └── <scenario>/                Scientific inputs, simulation.nc, maps, state, logs
+└── work/                          Disposable preparation, workers and recovery
 ```
 
-Object names are readable stable IDs; checksums verify content. Station data
-and related coverage publish in one SQLite revision. Metadata and application
-records use typed TOML with ordinary root fields and domain tables; see
-[registered inputs](inputs.md#manifest-and-payload).
-Wind observations and reservoir schedules use TOML; gridded inputs, forcing and
-results use NetCDF. Regional geometry retains its native spatial format.
+Scientific object names are descriptive immutable identities; file checksums
+verify their bytes. Station values and metadata publish through scientific
+revisions. Typed SQLite also catalogs flat forecast, observed-grid and model
+objects. Provider originals are temporary; user-supplied import files remain
+untouched. Extra meteorological station/grid schemas declare variable, units,
+time support and missingness explicitly. Schedules and user-authored wind
+forcing tables may be supplied as TOML; acquired paired wind is canonical NetCDF.
+See [registered inputs](inputs.md#manifest-and-payload).
 
 Run IDs use the local operational reference hour as `YYYYMMDD-HH`; repeated
 attempts receive distinct suffixes. Full timestamps and timezone are retained
 in the manifest. Runs refer to shared registered inputs; they do not retain a
 separate permanent copy for each attempt. Failed runs retain diagnostics and
-leave active results unchanged. Use [result retention](operations.md#active-run-and-rainfall-cache)
+leave active cache unchanged. Use [experiment retention](operations.md#active-run-and-rainfall-cache)
 and [portable input exports](inputs.md#capture-export-and-replay) when needed.
 
 Initialize a new workspace with `mgb-ops workspace init --workspace /region`.
@@ -150,11 +153,12 @@ Required filenames relative to `engine.input_dir`, in report order:
 
 | Group | Files |
 | --- | --- |
-| Preparation templates | `PARHIG.hig`, `Previsao.meta`, `MINI.gtp` |
-| Calibration/geometry | `albiaf.hig`, `paruso.hig`, `Cell.hig`, `COTA_AREA.FLP`, `face.con`, `Azimute_Mini.txt` |
+| Simulation controls and geometry | `PARHIG.hig`, `Cell.hig` |
+| Calibration and hydraulic support | `albiaf.hig`, `paruso.hig`, `COTA_AREA.FLP`, `face.con`, `Azimute_Mini.txt` |
 | Supporting parameters | `medias.cli`, `FCORPLU.txt`, `curvas_chave_parametros.txt` |
 
-This is the initial RS layout, not a universal MGB contract. The engine trace in
+The tool-owned regional engine definition supplies this list and derives its
+`MINI.gtp` alias from selected geometry. Previsao.meta is generated transiently. The engine trace in
 the [RS reference](../../references/regression/rs-hourly/README.md) and legacy
 rainfall preparation establish the list. Do not require every discovered input,
 `HAND_Flood.asc`, backups, forcing binaries, observed flows/levels, wind, saved
@@ -188,7 +192,7 @@ Stable `check` identifiers:
 | `workspace`, `config`, `geometry` | Selected workspace, effective configuration, and geometry file |
 | `dependent_checks` | Checks suppressed by workspace/configuration failure |
 | `engine.executable`, `engine.input_dir` | Engine executable and required input directory |
-| `engine.input.<filename>` | One required input, using the exact filename from the bounded-checks table |
+| `engine.input.geometry`, `engine.input.<filename>` | One required input, using the exact filename from the bounded-checks table |
 | `engine.inputs` | Individual input checks suppressed by input-directory failure |
 | `optional.database`, `optional.cache`, `optional.runs` | Metadata presence of the three optional resources |
 | `scope.contents`, `scope.forcing`, `scope.state`, `scope.runtime`, `scope.execution` | The five unchecked areas, always reported |

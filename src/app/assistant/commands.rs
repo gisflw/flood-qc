@@ -205,8 +205,8 @@ fn run_summary(session: &Session, arguments: Value) -> Result {
         let summary = super::super::read_run_summary(root)?;
         let scenarios: Vec<_> = summary.manifest.scenarios.iter().map(|scenario| {
             let basin = summary.scenarios.contains(&scenario.id);
-            let stations = basin && root.join("results").join(&scenario.id).join("station.nc").is_file();
-            serde_json::json!({"id":scenario.id, "state":scenario.state, "basin_results":basin,
+            let stations = basin && !summary.manifest.recipe.for_scenario(&scenario.id).offsets.is_empty();
+            serde_json::json!({"id":scenario.id, "state":scenario.state, "simulation_results":basin,
                 "station_results":stations, "failure":scenario.error.as_ref().map(|failure| &failure.message)})
         }).collect();
         let reference = if summary.reference.is_empty() {
@@ -268,7 +268,7 @@ fn location_search(session: &Session, arguments: Value) -> Result {
     if let Some(path) = inspection
         .findings
         .iter()
-        .find(|finding| finding.check == "engine.input.MINI.gtp")
+        .find(|finding| finding.check == "engine.input.geometry")
         .and_then(|finding| finding.path.as_deref())
     {
         match read_mini_topology(path) {
@@ -357,7 +357,7 @@ fn series_query(session: &Session, arguments: Value) -> Result {
             if hours + inclusive > MAX_POINTS as i64 {
                 return Ok(Err(too_many_points()));
             }
-            let basin = root.join("results").join(&args.scenario).join("basin.nc");
+            let basin = root.join(&args.scenario).join("simulation.nc");
             let timeline = read_result_timeline(&basin).map_err(|error| error.to_string())?;
             let window = HourlyWindow::Explicit {
                 start: args.start,

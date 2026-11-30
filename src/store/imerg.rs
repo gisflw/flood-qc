@@ -1,19 +1,7 @@
-use super::{GridSeries, InputReference, digest_file, read_draft, read_grid_series, write_draft};
+use super::{GridSeries, digest_file, read_grid_series};
 use chrono::{Duration, Timelike};
-use serde::{Deserialize, Serialize};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ImergObject {
-    id: String,
-    utc_day: chrono::NaiveDate,
-    product: String,
-    grid: InputReference,
-}
 fn valid(id: &str) -> bool {
     id.starts_with("imerg-")
         && id.len() <= 128
@@ -65,16 +53,35 @@ fn validate_day(series: &GridSeries) -> Result<chrono::NaiveDate, String> {
     Ok(start.date())
 }
 pub fn register_imerg_day(workspace: &Path, source: &Path) -> Result<String, String> {
-    fs::create_dir_all(workspace.join("assets/objects")).map_err(|e| e.to_string())?;
-    let _objects = super::input_sets::input_read_lock(workspace)?;
+    let (sha256, byte_length) = digest_file(source)?;
+    register_imerg_day_with_sources(
+        workspace,
+        source,
+        vec![super::DatasetSource {
+            provider: "canonical_import".into(),
+            source_id: source
+                .file_name()
+                .ok_or("missing import filename")?
+                .to_string_lossy()
+                .into_owned(),
+            sha256,
+            byte_length,
+            request_start: None,
+            request_end: None,
+        }],
+    )
+}
+pub(crate) fn register_imerg_day_with_sources(
+    workspace: &Path,
+    source: &Path,
+    sources: Vec<super::DatasetSource>,
+) -> Result<String, String> {
     let series = read_grid_series(source).map_err(|e| e.to_string())?;
     let utc_day = validate_day(&series)?;
-    let (sha256, size) = digest_file(source)?;
     let product = series.provenance.processing["product"]
         .as_str()
-        .ok_or("missing product")?
-        .to_owned();
-    let label: String = product
+        .ok_or("missing product")?;
+    let label = product
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() {
@@ -83,44 +90,69 @@ pub fn register_imerg_day(workspace: &Path, source: &Path) -> Result<String, Str
                 '-'
             }
         })
-        .collect();
-    let id = format!(
-        "imerg-{label}-{}-{}",
-        utc_day.format("%Y%m%d"),
-        &sha256[..24]
-    );
-    let root = workspace.join("assets/objects");
-    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let destination = root.join(&id);
-    if !destination.exists() {
-        super::publish_directory(&destination, |stage| {
-            super::copy_staged_tree(source, &stage.join("grid.nc"))?;
-            if digest_file(&stage.join("grid.nc"))? != (sha256.clone(), size) {
-                return Err("IMERG source changed during registration".into());
+        .collect::<String>();
+    let label = format!("imerg-{label}-{}", utc_day.format("%Y%m%d"));
+    if sources.iter().any(|s| s.provider == "nasa") {
+        let start = series.timeline.bounds[0].start.and_utc();
+        if product != "GPM_3IMERGHHE.07"
+            || sources.len() != 48
+            || sources
+                .iter()
+                .map(|s| &s.source_id)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != 48
+        {
+            return Err("IMERG Early V07 day requires 48 distinct half-hour sources".into());
+        }
+        for (index, source) in sources.iter().enumerate() {
+            let at = start + chrono::Duration::minutes(index as i64 * 30);
+            let from = source
+                .request_start
+                .as_deref()
+                .ok_or("missing IMERG source start")?
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .map_err(|e| e.to_string())?;
+            let to = source
+                .request_end
+                .as_deref()
+                .ok_or("missing IMERG source end")?
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .map_err(|e| e.to_string())?;
+            if from != at || to != at + chrono::Duration::minutes(30) || source.provider != "nasa" {
+                return Err("IMERG source intervals disagree with day".into());
             }
-            write_draft(
-                &stage.join("object.toml"),
-                &ImergObject {
-                    id: id.clone(),
-                    utc_day,
-                    product,
-                    grid: InputReference {
-                        path: "grid.nc".into(),
-                        kind: "imerg".into(),
-                        size,
-                        sha256,
-                    },
-                },
-            )
-        })?;
+        }
     }
-    let grid = read_grid_series(&registered_imerg_path_unlocked(workspace, &id)?)
-        .map_err(|e| e.to_string())?;
-    validate_day(&grid)?;
-    Ok(id)
+    let object = super::file_catalog::register_revision(
+        workspace,
+        source,
+        "observed",
+        &label,
+        "nc",
+        super::DatasetMetadata {
+            kind: "imerg_day".into(),
+            provider: Some("nasa".into()),
+            variable: Some("precipitation".into()),
+            units: Some("mm".into()),
+            operation_timezone: Some("UTC".into()),
+            first_at: Some(series.timeline.bounds[0].start.to_string()),
+            last_at: Some(
+                series
+                    .timeline
+                    .bounds
+                    .last()
+                    .ok_or("empty IMERG day")?
+                    .end
+                    .to_string(),
+            ),
+            sources,
+        },
+    )?;
+    Ok(object.object_id)
 }
 pub fn registered_imerg_path(workspace: &Path, id: &str) -> Result<PathBuf, String> {
-    let _objects = super::input_sets::input_read_lock(workspace)?;
+    let _guard = super::file_catalog::guard(workspace, false)?;
     registered_imerg_path_unlocked(workspace, id)
 }
 pub(super) fn registered_imerg_path_unlocked(
@@ -130,36 +162,27 @@ pub(super) fn registered_imerg_path_unlocked(
     if !valid(id) {
         return Err("invalid IMERG object ID".into());
     }
-    let root = workspace.join("assets/objects").join(id);
-    let object: ImergObject = read_draft(&root.join("object.toml"))?;
-    if object.id != id
-        || object.grid.path != Path::new("grid.nc")
-        || digest_file(&root.join("grid.nc"))? != (object.grid.sha256, object.grid.size)
-    {
-        return Err("IMERG registration failed integrity verification".into());
+    let object = super::file_catalog::object(workspace, id)?;
+    if object.collection != "observed" || object.metadata.kind != "imerg_day" {
+        return Err("object is not an IMERG day".into());
     }
-    Ok(root.join("grid.nc"))
+    let path = workspace.join(object.file.path);
+    validate_day(&read_grid_series(&path).map_err(|e| e.to_string())?)?;
+    Ok(path)
 }
 pub fn registered_imerg(workspace: &Path, id: &str) -> Result<GridSeries, String> {
-    let _objects = super::input_sets::input_read_lock(workspace)?;
-    let grid = read_grid_series(&registered_imerg_path_unlocked(workspace, id)?)
-        .map_err(|e| e.to_string())?;
-    validate_day(&grid)?;
-    Ok(grid)
+    read_grid_series(&registered_imerg_path(workspace, id)?).map_err(|e| e.to_string())
 }
 pub fn registered_imerg_choices(workspace: &Path) -> Result<Vec<String>, String> {
-    let _objects = super::input_sets::input_read_lock(workspace)?;
-    let root = workspace.join("assets/objects");
-    if !root.exists() {
+    if !workspace.join("assets/registry.sqlite").is_file() {
         return Ok(Vec::new());
     }
+    let _guard = super::file_catalog::guard(workspace, false)?;
     let mut choices = Vec::new();
-    for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let id = entry.file_name().to_string_lossy().to_string();
-        if valid(&id) && entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-            registered_imerg_path_unlocked(workspace, &id)?;
-            choices.push(id);
+    for object in super::file_catalog::objects(workspace)? {
+        if object.metadata.kind == "imerg_day" {
+            registered_imerg_path_unlocked(workspace, &object.object_id)?;
+            choices.push(object.object_id);
         }
     }
     choices.sort();

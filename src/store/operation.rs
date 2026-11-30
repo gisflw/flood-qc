@@ -53,8 +53,7 @@ pub struct ScenarioRecord {
     pub error: Option<ScenarioFailure>,
     pub stdout: Option<PathBuf>,
     pub stderr: Option<PathBuf>,
-    pub basin_result: Option<PathBuf>,
-    pub station_result: Option<PathBuf>,
+    pub simulation_result: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -375,72 +374,85 @@ struct ResultReference {
     run_id: String,
 }
 
-pub fn run_manifest_path(root: &Path) -> Result<PathBuf, String> {
-    let reference: ResultReference = super::read_draft(&root.join("manifest.toml"))?;
-    if !super::run_cache::valid_run_id(&reference.run_id) {
-        return Err("invalid run reference".into());
-    }
-    let member = Path::new("runs").join(format!("{}.toml", reference.run_id));
-    let workspace = root.parent().and_then(Path::parent);
-    let managed = root
+fn managed_workspace(root: &Path) -> Option<&Path> {
+    if root.file_name().is_some_and(|name| name == "cache")
+        && root
+            .parent()
+            .is_some_and(|parent| parent.join(".cache.lock").is_file())
+    {
+        root.parent()
+    } else if root
         .parent()
         .and_then(Path::file_name)
-        .is_some_and(|n| n == "results" || n == "work")
-        && workspace.is_some_and(|p| p.join("results/access.lock").is_file());
-    if managed {
-        if root.file_name().and_then(|n| n.to_str()) != Some(reference.run_id.as_str())
-            || root.join("runs").exists()
-        {
-            return Err("result reference does not match the managed run".into());
-        }
-        return Ok(workspace.ok_or("missing run workspace")?.join(member));
-    }
-    if root.join(&member).is_file() {
-        Ok(root.join(member))
+        .is_some_and(|name| name == "work")
+        && root
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|parent| parent.join(".cache.lock").is_file())
+    {
+        root.parent().and_then(Path::parent)
     } else {
-        Err("missing authoritative run record".into())
+        None
     }
+}
+pub(crate) fn read_run_identity(root: &Path) -> Result<String, String> {
+    let id = if root
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "work")
+        && managed_workspace(root).is_some()
+    {
+        super::run_cache::run_stage_id(root)?.to_owned()
+    } else {
+        let reference: ResultReference = super::read_draft(&root.join("active.toml"))?;
+        reference.run_id
+    };
+    if !super::run_cache::valid_run_id(&id) {
+        return Err("invalid run reference".into());
+    }
+    Ok(id)
+}
+pub fn run_manifest_path(root: &Path) -> Result<PathBuf, String> {
+    let id = read_run_identity(root)?;
+    let workspace = managed_workspace(root).unwrap_or(root);
+    let path = workspace.join("runs").join(format!("{id}.toml"));
+    if !path.is_file() {
+        return Err("missing authoritative run record".into());
+    }
+    Ok(path)
 }
 pub fn write_run_manifest(root: &Path, manifest: &OperationManifest) -> Result<(), String> {
     if manifest.state == "prepared" {
-        super::write_draft(&root.join("manifest.toml"), manifest)?;
-    } else {
-        let managed = root
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|n| n == "work" || n == "results")
-            && root
-                .parent()
-                .and_then(Path::parent)
-                .is_some_and(|p| p.join("results/access.lock").is_file());
-        let workspace = if managed {
-            root.parent()
-                .and_then(Path::parent)
-                .ok_or("missing run workspace")?
+        return super::write_draft(&root.join("manifest.toml"), manifest);
+    }
+    let managed = managed_workspace(root);
+    let workspace = managed.unwrap_or(root);
+    let id = if managed.is_some() {
+        if root.file_name().is_some_and(|name| name == "cache") {
+            read_run_identity(root)?
         } else {
-            root
-        };
-        let id = if managed {
             super::run_cache::run_stage_id(root)?.to_owned()
-        } else {
-            root.file_name()
-                .and_then(|n| n.to_str())
-                .filter(|id| super::run_cache::valid_run_id(id))
-                .unwrap_or("standalone")
-                .to_owned()
-        };
-        let path = workspace.join("runs").join(format!("{id}.toml"));
-        let mut attempt = if path.is_file() {
-            super::run_cache::read_run_attempt(&path)?
-        } else {
-            super::run_cache::RunAttemptManifest::new(id.clone())
-        };
-        attempt.state = manifest.state.clone();
-        attempt.finished_at = manifest.finished_at.clone();
-        attempt.error = manifest.error.clone();
-        attempt.operation = Some(manifest.clone());
-        super::run_cache::write_run_attempt(workspace, &attempt)?;
-        super::write_draft(&root.join("manifest.toml"), &ResultReference { run_id: id })?;
+        }
+    } else {
+        root.file_name()
+            .and_then(|name| name.to_str())
+            .filter(|id| super::run_cache::valid_run_id(id))
+            .unwrap_or("standalone")
+            .to_owned()
+    };
+    let path = workspace.join("runs").join(format!("{id}.toml"));
+    let mut attempt = if path.is_file() {
+        super::run_cache::read_run_attempt(&path)?
+    } else {
+        super::run_cache::RunAttemptManifest::new(id.clone())
+    };
+    attempt.state = manifest.state.clone();
+    attempt.finished_at = manifest.finished_at.clone();
+    attempt.error = manifest.error.clone();
+    attempt.operation = Some(manifest.clone());
+    super::run_cache::write_run_attempt(workspace, &attempt)?;
+    if managed.is_none() {
+        super::write_draft(&root.join("active.toml"), &ResultReference { run_id: id })?;
     }
     sync_directory(root)
 }
@@ -481,8 +493,7 @@ pub fn read_operation_manifest(root: &Path) -> Result<OperationManifest, String>
             || scenario.error.is_some()
             || scenario.stdout.is_some()
             || scenario.stderr.is_some()
-            || scenario.basin_result.is_some()
-            || scenario.station_result.is_some()
+            || scenario.simulation_result.is_some()
         {
             return Err("prepared scenario contains outcome fields".into());
         }
@@ -496,7 +507,11 @@ pub fn read_operation_manifest(root: &Path) -> Result<OperationManifest, String>
         {
             return Err("invalid or duplicate scenario ID".into());
         }
-        let forcing = Path::new("forcing").join(format!("{}.nc", scenario.id));
+        let forcing = manifest
+            .recipe
+            .scenario_source(Path::new(""), &scenario.id)
+            .join("forcing")
+            .join(format!("{}.nc", scenario.id));
         if !manifest.inputs.iter().any(|input| input.path == forcing) {
             return Err("missing scenario forcing reference".into());
         }
@@ -509,15 +524,9 @@ pub fn read_operation_manifest(root: &Path) -> Result<OperationManifest, String>
     {
         return Err("missing input reference: request.toml".into());
     }
-    for required in [
-        Path::new(PREPARED_ENGINE),
-        Path::new("baseline/Input/MINI.gtp"),
-        Path::new("baseline/Input/PARHIG.hig"),
-        Path::new("baseline/Input/Previsao.meta"),
-    ] {
-        if !manifest.inputs.iter().any(|input| input.path == required) {
-            return Err(format!("missing input reference: {}", required.display()));
-        }
+    let required = Path::new(PREPARED_ENGINE);
+    if !manifest.inputs.iter().any(|input| input.path == required) {
+        return Err(format!("missing input reference: {}", required.display()));
     }
     validate_complete_inputs(
         root,
@@ -530,10 +539,16 @@ pub fn read_operation_manifest(root: &Path) -> Result<OperationManifest, String>
             .inputs
             .iter()
             .filter(|file| {
-                file.path.starts_with("sources") || file.path.starts_with("baseline/Input")
+                super::input_sets::scientific_member(&file.path)
+                    && !super::input_sets::transient_metadata(&file.path)
             })
             .cloned()
             .collect();
+        for metadata in &frozen.metadata_snapshots {
+            if !manifest.inputs.contains(metadata) {
+                return Err("materialized metadata catalog differs from its selected index".into());
+            }
+        }
         let mut expected = frozen.files;
         if let Some(snapshot) = frozen.observation_snapshot {
             expected.push(snapshot);

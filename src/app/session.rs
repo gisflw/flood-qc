@@ -241,7 +241,9 @@ impl Session {
             .canonicalize()
             .map_err(|error| format!("{}: {error}", path.display()))?;
         if is_managed_run_path(self.workspace(), &resolved) {
-            crate::store::with_kept_run(self.workspace(), &resolved, |_| Ok(()))?;
+            return Err(
+                "select an independent exported run bundle; managed cache uses Active".into(),
+            );
         }
         if !resolved.is_dir() {
             return Err("Select a saved run directory or bundle".into());
@@ -255,6 +257,10 @@ impl Session {
             session: self.clone(),
             selection: state.selection.clone(),
             revision: state.run_revision,
+            run_id: match &state.selection {
+                RunSelection::Active => crate::store::active_experiment_id(self.workspace()),
+                RunSelection::Saved(root) => crate::store::read_run_identity(root).map(Some),
+            },
         }
     }
 }
@@ -264,11 +270,14 @@ pub struct RunSnapshot {
     session: Session,
     selection: RunSelection,
     revision: u64,
+    run_id: Result<Option<String>, String>,
 }
 
 impl PartialEq for RunSnapshot {
     fn eq(&self, other: &Self) -> bool {
-        self.session.id == other.session.id && self.revision == other.revision
+        self.session.id == other.session.id
+            && self.revision == other.revision
+            && self.run_id == other.run_id
     }
 }
 impl Eq for RunSnapshot {}
@@ -283,7 +292,17 @@ impl RunSnapshot {
             if expected_root.is_some_and(|expected| root != expected) {
                 return Err("Active run changed while loading".into());
             }
-            let identity = format!("{}:{}:{}", self.session.id, self.revision, root.display());
+            let actual = crate::store::read_run_identity(root)?;
+            if self.run_id.as_ref().map_err(Clone::clone)?.as_deref() != Some(actual.as_str()) {
+                return Err("Active run changed while loading".into());
+            }
+            let identity = format!(
+                "{}:{}:{}:{}",
+                self.session.id,
+                self.revision,
+                actual,
+                root.display()
+            );
             read(root, &identity)
         };
         match &self.selection {
@@ -317,6 +336,19 @@ pub struct RunSummary {
 }
 
 pub fn read_run_summary(root: &Path) -> Result<RunSummary, String> {
+    if root.file_name().is_some_and(|name| name == "cache")
+        && let Some(workspace) = root.parent()
+        && workspace.join(".cache.lock").is_file()
+    {
+        return crate::store::with_available_run(workspace, root, true, read_run_summary_unlocked);
+    }
+    let resolved = root.canonicalize().map_err(|e| e.to_string())?;
+    if resolved != root {
+        return read_run_summary(&resolved);
+    }
+    read_run_summary_unlocked(root)
+}
+fn read_run_summary_unlocked(root: &Path) -> Result<RunSummary, String> {
     let manifest =
         read_retained_manifest(root).map_err(|error| format!("{}: {error}", root.display()))?;
     if manifest
@@ -341,7 +373,7 @@ pub fn read_run_summary(root: &Path) -> Result<RunSummary, String> {
         if scenario.state != "completed" {
             continue;
         }
-        match read_result_series(&root.join("results").join(&scenario.id).join("basin.nc")) {
+        match read_result_series(&root.join(&scenario.id).join("simulation.nc")) {
             Ok(basin) => {
                 if result.scenarios.is_empty() {
                     let bounds = &basin.timeline.bounds;
@@ -378,7 +410,7 @@ pub fn read_run_summary(root: &Path) -> Result<RunSummary, String> {
 mod retained_tests {
     use super::*;
     #[test]
-    fn retained_results_can_be_selected_and_release_rejects_further_reads() {
+    fn active_snapshots_detect_replacement_and_retained_recipes_are_not_saved_results() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = directory.path();
         let session = Session::new(InspectionRequest {
@@ -390,22 +422,12 @@ mod retained_tests {
             engine_input_dir: None,
         });
         let first = crate::store::new_run_stage_for(workspace, "first").unwrap();
-        std::fs::write(first.join("manifest.toml"), b"{}").unwrap();
         let first = crate::store::publish_run(workspace, &first).unwrap();
-        crate::store::keep_run_results(workspace, "first", true).unwrap();
-        let second = crate::store::new_run_stage_for(workspace, "second").unwrap();
-        std::fs::write(second.join("manifest.toml"), b"{}").unwrap();
-        crate::store::publish_run(workspace, &second).unwrap();
-        session
-            .select_run(RunSelection::Saved(first.clone()))
-            .unwrap();
         let snapshot = session.run_snapshot();
-        let selected = snapshot
-            .read(None, |root, _| Ok(root.to_path_buf()))
-            .unwrap();
-        assert_eq!(selected, Some(first));
-        crate::store::keep_run_results(workspace, "first", false).unwrap();
-        let rejected = snapshot.read(None, |_, _| Ok(())).is_err();
-        assert!(rejected);
+        assert!(snapshot.read(None, |_, _| Ok(())).unwrap().is_some());
+        let second = crate::store::new_run_stage_for(workspace, "second").unwrap();
+        crate::store::publish_run(workspace, &second).unwrap();
+        assert!(snapshot.read(None, |_, _| Ok(())).is_err());
+        assert!(session.select_run(RunSelection::Saved(first)).is_err());
     }
 }

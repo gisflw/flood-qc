@@ -11,7 +11,8 @@ mgb-ops forecast normalize --workspace /region --source /region/downloads/ifs.gr
 Use `ecmwf` with `ifs` or `noaa` with `gfs`, product `fc`. The cycle
 uses whole seconds in UTC. Workspace and source arguments resolve from the
 invocation directory. Registration stores the normalized NetCDF under
-`assets/objects/forecasts/`, beside lightweight metadata. Use
+`assets/objects/forecast/<asset-id>.nc`; typed rows in
+`assets/registry.sqlite` retain identity, coverage and source provenance. Use
 [forecast acquisition](acquisition.md#forecast-acquisition) to fetch provider
 cycles directly.
 
@@ -41,17 +42,15 @@ Repeated registration of the same version reuses it after verification; revised
 source data creates a new version and leaves prior versions available. Selection
 of a product and cycle uses the newest registered matching version.
 
-```text
-assets/objects/forecasts/<asset-id>/
-├── metadata.toml               Identity, coverage and checksums
-├── native.nc                   Normalized native intervals and grid
-└── source.nc or source.grib2  Retained source
-```
+Canonical files are flat, with no per-file directory or metadata document.
+Acquired provider payloads are temporary. Their source identity, checksum, byte
+length and normalization settings remain in the catalog after download removal;
+user-supplied import files remain untouched. Reuse verifies the canonical file.
 
-Reuse validates the native artifact even after the original download is removed.
-Derived scenario grids belong to preparations and results. Ordered edits are
-[scenario parameters](operations.md#scenarios); the manifest retains their
-values and base identities.
+Derived scenario grids belong to disposable preparation and the active cache.
+Ordered edits are [scenario parameters](operations.md#scenarios); the sole run
+record in `runs/<id>.toml` retains their values and selected immutable identities.
+Portable exports include the selected catalog rows and canonical payloads.
 
 ## Pure preparation
 

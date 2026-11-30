@@ -200,7 +200,8 @@ impl Default for WorkspaceAcquisition {
 
 pub(super) const CONFIG_PATH: &str = "config.toml";
 pub(super) const OBSERVATIONS_PATH: &str = "assets/registry.sqlite";
-pub(super) const FORECASTS_PATH: &str = "assets/objects/forecasts";
+pub(super) const FORECASTS_PATH: &str = "assets/registry.sqlite";
+pub(super) const FORECAST_OBJECTS_PATH: &str = "assets/objects/forecast";
 
 pub fn read_workspace_config(path: &Path) -> Result<WorkspaceConfig, String> {
     let contents = fs::read_to_string(path).map_err(|e| e.to_string())?;
@@ -662,7 +663,7 @@ pub fn initialize_workspace(workspace: &Path) -> Result<PathBuf, String> {
     crate::store::ForecastCatalog::open(
         &workspace,
         &forecast_assets(&workspace),
-        Path::new(FORECASTS_PATH),
+        Path::new(FORECAST_OBJECTS_PATH),
     )
     .map_err(|error| error.to_string())?;
     Ok(path)
@@ -673,7 +674,14 @@ pub(super) fn initialize_assets(workspace: &Path, zone: chrono_tz::Tz) -> Result
     fs::create_dir_all(workspace.join("assets")).map_err(|e| e.to_string())?;
     if !path.exists() {
         crate::store::ObservationStore::create(&path, zone.name()).map_err(|e| e.to_string())?;
+    } else if crate::store::ObservationStore::open_read_only(&path)
+        .and_then(|s| s.time_zone())
+        .map_err(|e| e.to_string())?
+        != zone.name()
+    {
+        return Err("requested timezone differs from the workspace observation registry".into());
     }
+    fs::create_dir_all(workspace.join("work")).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -718,8 +726,8 @@ pub(super) fn operational_document(
         ObservedDocument, PreparationDocument,
     };
     let run = config.run.clone().unwrap_or_default();
-    if run.timestep_hours != 1 || run.forecast_days == 0 {
-        return Err("Use run.timestep_hours = 1 and a positive run.forecast_days".into());
+    if run.timestep_hours != 1 {
+        return Err("Use run.timestep_hours = 1".into());
     }
     let engine = config.engine.clone().unwrap_or_default();
     let spatial = config.spatial.clone().unwrap_or_default();
@@ -773,8 +781,8 @@ pub(super) fn operational_document(
         step_seconds: 3600,
         historical_first_end: label(first),
         historical_last_end: label(local),
-        forecast_first_end: label(forecast_first),
-        forecast_last_end: label(forecast_last),
+        forecast_first_end: (run.forecast_days > 0).then(|| label(forecast_first)),
+        forecast_last_end: (run.forecast_days > 0).then(|| label(forecast_last)),
         observed: ObservedDocument {
             historical_rainfall: run.historical_rainfall.clone(),
             revision: None,
@@ -785,7 +793,7 @@ pub(super) fn operational_document(
             replacement_ids: replacements,
         },
         geometry: GeometryDocument {
-            mini_gtp: input_dir.join("MINI.gtp"),
+            mini_gtp: input_dir.join(&crate::model::regional().geometry),
         },
         grid: GridDocument {
             bbox: spatial.bounds.ok_or("Set spatial.bounds")?,
@@ -800,6 +808,7 @@ pub(super) fn operational_document(
             station_ids: levels,
         },
         engine: EngineDocument {
+            definition: "regional-rsh".into(),
             executable: engine
                 .executable
                 .map_or_else(|| default_engine().into(), PathBuf::from),

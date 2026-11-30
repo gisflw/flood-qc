@@ -115,7 +115,7 @@ fn catchments(path: &Path, last_id: i32) {
 }
 
 fn fixture(dir: &Path) -> InundationProcessRequest {
-    let scenario_dir = dir.join("results/reference");
+    let scenario_dir = dir.join("reference");
     fs::create_dir_all(&scenario_dir).unwrap();
     let mut manifest = serde_json::json!({"state":"completed","recipe":{},"inputs":[],"scenarios":[{"id":"reference","state":"completed"}],"created_at":"2025-03-05T10:00:00-03:00"});
     manifest["recipe"] = serde_json::to_value(
@@ -236,7 +236,7 @@ fn rejects_invalid_rasters_and_unavailable_source_without_publishing() {
     let dir = tempfile::tempdir_in("runs").unwrap();
     let request = fixture(dir.path());
     let control = OperationControl::default();
-    let scenario = dir.path().join("results/reference");
+    let scenario = dir.path().join("reference");
     for (shift, epsg, error) in [
         (0.000001, Some(4618), "same pixel grid"),
         (0., Some(4326), "same pixel grid"),
@@ -340,7 +340,7 @@ fn workspace_inundation_derives_and_reuses_aligned_catchments() {
         [0, 1, 255, 1, 0, 1]
     );
     assert_eq!(process().unwrap().status, InundationProcessStatus::Reused);
-    assert_eq!(fs::read_dir(root.join("cache/spatial")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(root.join("work/.spatial")).unwrap().count(), 1);
 }
 
 #[test]

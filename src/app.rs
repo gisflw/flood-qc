@@ -127,11 +127,12 @@ pub use self::source_acquisition::{
 mod input_sets;
 pub use self::input_sets::{
     capture_run_inputs, capture_workspace_inputs, current_workspace_inputs,
-    discard_workspace_inputs, execute_input_set, save_workspace_inputs,
+    discard_workspace_inputs, execute_input_set, save_registered_inputs, save_workspace_inputs,
 };
 mod registry;
 pub use self::registry::register_imerg_acquisition;
 pub use self::registry::{
-    imerg_choices, keep_workspace_results, prune_workspace_history, register_workspace_imerg,
-    retained_workspace_results,
+    MeteorologicalStationInput, engine_geometry_file, imerg_choices, keep_workspace_results,
+    prune_workspace_history, register_meteorological_grid, register_meteorological_station,
+    register_workspace_imerg, retained_workspace_results,
 };

@@ -42,13 +42,15 @@ pub enum Action {
     ForecastChoices,
     ImergChoices,
     RegisterImerg(PathBuf),
-    PreviewForecast(RunScenario),
+    PreviewForecast(Box<RunScenario>),
     Workflow(super::workflows::Task),
 }
 
 pub enum Outcome {
     Configuration(Box<WorkspaceConfig>, Option<Box<OperationalRun>>),
     Completed,
+    Captured(String),
+    InputsDiscarded,
     Run(Box<OperationalRunReport>),
     Choices {
         window: [String; 4],
@@ -113,6 +115,9 @@ pub struct Runners {
     scenario_choice: String,
     preview: Option<(RunSetupRevision, ForecastPreview)>,
     preview_step: usize,
+    pending_replacement: Option<(Action, String)>,
+    replacement: Option<mgb_ops::store::CacheReplacement>,
+    captured_input: Option<String>,
 }
 
 impl Runners {
@@ -141,7 +146,32 @@ impl Runners {
     pub fn discard_inputs(&mut self, ctx: &egui::Context) {
         self.start(Action::DiscardInputs, ctx);
     }
-    pub fn input_retention_dialog(&mut self, _ctx: &egui::Context, _pt: bool) {}
+    pub fn input_retention_dialog(&mut self, ctx: &egui::Context, pt: bool) {
+        let Some((_, id)) = &self.pending_replacement else {
+            return;
+        };
+        let id = id.clone();
+        let mut decision = None;
+        let mut cancel = false;
+        egui::Window::new(text(pt, "Replace active experiment", "Substituir experimento ativo")).collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.label(format!("{}: {id}", text(pt, "Active experiment", "Experimento ativo")));
+            ui.label(text(pt, "Retain its recipe and required inputs for replay, or discard the experiment. Results remain disposable.", "Retenha a receita e os dados necessários para reproduzir, ou descarte o experimento. Os resultados são temporários."));
+            if ui.button(text(pt, "Retain recipe and inputs", "Reter receita e dados")).clicked() { decision = Some(mgb_ops::store::RetentionDecision::Retain); }
+            if ui.button(text(pt, "Discard experiment", "Descartar experimento")).clicked() { decision = Some(mgb_ops::store::RetentionDecision::Discard); }
+            cancel = ui.button(text(pt, "Cancel", "Cancelar")).clicked();
+        });
+        if cancel {
+            self.pending_replacement = None;
+        } else if let Some(decision) = decision
+            && let Some((action, id)) = self.pending_replacement.take()
+        {
+            self.replacement = Some(mgb_ops::store::CacheReplacement {
+                expected_active: Some(id),
+                decision,
+            });
+            self.start(action, ctx);
+        }
+    }
 
     pub fn localized_status(&self, pt: bool) -> String {
         match self.status.as_str() {
@@ -175,6 +205,28 @@ impl Runners {
             self.status = "Open a workspace first".into();
             return;
         };
+        if matches!(
+            &action,
+            Action::Run | Action::Workflow(super::workflows::Task::Regenerate(..))
+        ) {
+            let current = match mgb_ops::store::active_experiment_id(session.workspace()) {
+                Ok(id) => id,
+                Err(error) => {
+                    self.status = error;
+                    return;
+                }
+            };
+            if let Some(choice) = &self.replacement {
+                if choice.expected_active != current {
+                    self.replacement = None;
+                    self.status = "Active experiment changed; review the replacement again".into();
+                    return;
+                }
+            } else if let Some(id) = current {
+                self.pending_replacement = Some((action, id));
+                return;
+            }
+        }
         let (guard, setup) = match session.start_job_with_setup() {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -188,7 +240,11 @@ impl Runners {
         let config_path = self.config_path.clone();
         let config = self.config.clone();
         let baseline = self.baseline.clone();
-        let control = mgb_ops::app::OperationControl::default();
+        let captured_input = self.captured_input.clone();
+        let control = match self.replacement.take() {
+            Some(choice) => mgb_ops::app::OperationControl::default().with_replacement(choice),
+            None => mgb_ops::app::OperationControl::default(),
+        };
         let operation_control = control.clone();
         let automation = match &action {
             Action::Workflow(task) if task.needs_automation_control() => {
@@ -232,12 +288,20 @@ impl Runners {
                         Ok(Outcome::Configuration(Box::new(config), run))
                     }
                     Action::SaveInputs(destination) => {
-                        mgb_ops::app::save_workspace_inputs(workspace, &destination)?;
+                        if let Some(id) = captured_input.as_deref() {
+                            mgb_ops::app::save_registered_inputs(workspace, id, &destination)?;
+                        } else {
+                            mgb_ops::app::save_workspace_inputs(workspace, &destination)?;
+                        }
                         Ok(Outcome::Completed)
                     }
                     Action::DiscardInputs => {
-                        mgb_ops::app::discard_workspace_inputs(workspace)?;
-                        Ok(Outcome::Completed)
+                        if let Some(id) = captured_input.as_deref() {
+                            mgb_ops::app::keep_workspace_results(workspace, id, false)?;
+                        } else {
+                            mgb_ops::app::discard_workspace_inputs(workspace)?;
+                        }
+                        Ok(Outcome::InputsDiscarded)
                     }
                     Action::SaveConfig => {
                         let config = config.ok_or("Open a workspace first")?;
@@ -288,9 +352,10 @@ impl Runners {
                     }
                     Action::CaptureInputs => {
                         let operation = setup.ok_or("Open the run form first")?.operation;
-                        mgb_ops::app::capture_run_inputs(&operation, &operation_control)
-                            .map_err(|e| e.to_string())?;
-                        Ok(Outcome::Completed)
+                        let captured =
+                            mgb_ops::app::capture_run_inputs(&operation, &operation_control)
+                                .map_err(|e| e.to_string())?;
+                        Ok(Outcome::Captured(captured.id))
                     }
                     Action::Run => {
                         let operation = setup.ok_or("Open the run form first")?.operation;
@@ -363,6 +428,15 @@ impl Runners {
             Err(error) => {
                 self.cleanup_failed = error.to_lowercase().contains("cleanup");
                 self.status = error;
+                None
+            }
+            Ok(Outcome::InputsDiscarded) => {
+                self.captured_input = None;
+                None
+            }
+            Ok(Outcome::Captured(id)) => {
+                self.status = format!("Captured experiment inputs: {id}");
+                self.captured_input = Some(id);
                 None
             }
             Ok(Outcome::Configuration(config, operation)) => {
@@ -761,7 +835,7 @@ impl Runners {
                     .button(text(pt, "Preview scenario", "Prévia do cenário"))
                     .clicked()
                 {
-                    preview_action = Some(Action::PreviewForecast(scenario.clone()));
+                    preview_action = Some(Action::PreviewForecast(Box::new(scenario.clone())));
                 }
             });
         }
@@ -788,6 +862,7 @@ impl Runners {
                 .clicked()
             {
                 selections.push(RunScenario {
+                    inputs: None,
                     id: next_id(&selections),
                     base: ScenarioBase::Zero,
                     edits: vec![],
@@ -807,6 +882,7 @@ impl Runners {
             {
                 let id = selections.last().unwrap().id.clone();
                 selections.push(RunScenario {
+                    inputs: None,
                     id: next_id(&selections),
                     base: ScenarioBase::Scenario { id },
                     edits: vec![],
@@ -844,6 +920,7 @@ impl Runners {
             .clicked()
         {
             selections.push(RunScenario {
+                inputs: None,
                 id: next_id(&selections),
                 base: ScenarioBase::Forecast {
                     forecast: self.scenario_choice.clone(),
@@ -935,7 +1012,6 @@ impl Runners {
             ui.label(match progress.stage {
                 mgb_ops::app::OperationStage::Acquisition => text(pt, "Acquisition", "Aquisição"),
                 mgb_ops::app::OperationStage::Preparation => text(pt, "Preparation", "Preparação"),
-                mgb_ops::app::OperationStage::History => text(pt, "History", "Histórico"),
                 mgb_ops::app::OperationStage::Scenarios => text(pt, "Scenarios", "Cenários"),
                 mgb_ops::app::OperationStage::Finalization => {
                     text(pt, "Finalization", "Finalização")
@@ -995,8 +1071,12 @@ fn show_acquisition(ui: &mut egui::Ui, pt: bool, report: &AcquisitionReport) {
                 if let Some(error) = &station.error {
                     ui.label(error);
                 }
-                for path in station.csv.iter().chain(&station.raw_xml) {
-                    ui.label(path.display().to_string());
+                if station.canonical_revision.is_some() {
+                    ui.label(text(
+                        pt,
+                        "Observations are available for review and simulation.",
+                        "As observações estão disponíveis para revisão e simulação.",
+                    ));
                 }
             });
         }
@@ -1027,10 +1107,7 @@ fn show_acquisition(ui: &mut egui::Ui, pt: bool, report: &AcquisitionReport) {
                 if let Some(id) = &forecast.asset_id {
                     ui.label(id);
                 }
-                for path in [&forecast.retained_source, &forecast.native_artifact]
-                    .into_iter()
-                    .flatten()
-                {
+                for path in [&forecast.native_artifact].into_iter().flatten() {
                     ui.label(path.display().to_string());
                 }
             },

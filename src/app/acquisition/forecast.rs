@@ -233,7 +233,6 @@ impl Download<'_> {
         outcome.cycle_utc = Some(cycle);
         outcome.reused = reused;
         outcome.asset_id = Some(asset.asset_id);
-        outcome.retained_source = Some(self.workspace.join(asset.retained_source));
         outcome.native_artifact = Some(self.workspace.join(asset.native_artifact));
         outcome.valid_from = grid.timeline.bounds.first().map(|bound| bound.start);
         outcome.valid_to = grid.timeline.bounds.last().map(|bound| bound.end);
@@ -288,7 +287,6 @@ pub(super) fn acquire(
             cycle_utc: None,
             reused: false,
             asset_id: None,
-            retained_source: None,
             native_artifact: None,
             valid_from: None,
             valid_to: None,
@@ -391,8 +389,8 @@ mod tests {
         });
         let client = ProviderClient::new().unwrap().test_ecmwf(endpoint);
         let config = ForecastDocument {
-            catalog: "forecasts".into(),
-            artifact_root: "forecasts".into(),
+            catalog: "assets/registry.sqlite".into(),
+            artifact_root: "assets/objects/forecast".into(),
             providers: vec![ForecastProvider::Ecmwf],
             model_bbox: [-52., -30., -51., -29.],
             lookback_cycles: 2,
@@ -428,10 +426,12 @@ mod tests {
             ] if outcome.error.is_some()
         );
         assert!(followed_retry);
-        let entries: Vec<_> = std::fs::read_dir(root.join("forecasts"))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(entries, ["access.lock"]);
+        assert!(
+            !root.join("assets/objects/forecast").exists()
+                || std::fs::read_dir(root.join("assets/objects/forecast"))
+                    .unwrap()
+                    .next()
+                    .is_none()
+        );
     }
 }

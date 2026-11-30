@@ -7,9 +7,9 @@ provenance and reproducible experiments. The tool must support general model
 simulations as well as forecasting, without a separate storage design for each
 variable or processing stage.
 
-This is the target plan, not implemented behavior. It records what needs to
-change, why, and the intended final organization. Detailed specifications and
-implementation mechanics are outside this document. Existing ownership and
+This plan records the agreed target organization and its reasons. Delivery
+status and validation belong to the [implementation specification](../changes/workspace-data-and-model-contract.md);
+detailed implementation mechanics are outside this document. Existing ownership and
 engineering rules remain in the [architecture](../../docs/architecture.md) and
 [repository rules](../../docs/contracts/rules-exceptions.md).
 
@@ -82,8 +82,8 @@ The workspace user supplies the model input folder, not individual model
 filenames or a filename mapping. Engine definitions belong to the tool at the
 API level, outside the workspace configuration and the user's setup duties.
 
-Prepare for more than one MGB engine version, including the engine currently
-being migrated. Names may differ between versions without changing workspace
+Prepare for more than one MGB engine version, including the engine preserved in
+the regional reference. Names may differ between versions without changing workspace
 setup. Differences in engine behavior are deferred; their detailed handling is
 outside this plan.
 
@@ -127,8 +127,14 @@ configured state set when saving or using a state. Their presence does not imply
 that the selected engine supports restart. Keep useful execution logs with the
 scenario's diagnostics.
 
-Remove `Previsao.meta` and all `_prev` output streams from the target workflow,
-including prerequisite checks, preparation, result reading and retained products.
+Remove user-supplied `Previsao.meta`, forecast-specific preparation and all
+`_prev` output streams from the target workflow, including prerequisite checks,
+result reading and retained products. The qualified regional executable always
+parses `Previsao.meta`: its tool-owned adapter must generate transient startup
+controls with horizon zero and a start one timestep after the last simulation
+label. Setting the mode to zero alone is insufficient. This required file is an
+engine detail, not an application forecast horizon or an additional run; see the
+[engine qualification](../../references/regression/rs-hourly/rust-qualification.md#complete-scenario-engine-contract).
 Ordinary simulation outputs must cover the entire requested interval. Raw
 time-series outputs are temporary inputs to NetCDF conversion and validation,
 then discarded; selected restart state remains a scientific input.

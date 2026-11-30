@@ -13,17 +13,17 @@ use serde::Serialize;
 use super::OperationControl;
 use crate::adapters::{
     BndmetProduct, ProviderError, SourceClient, hourly_bndmet_rain, hourly_bndmet_wind,
-    imerg_catalog, imerg_hour_depth, observation_csv, parse_bndmet, parse_ons, read_imerg_granule,
+    imerg_catalog, imerg_hour_depth, parse_bndmet, parse_ons, read_imerg_granule,
 };
 use crate::store::{
-    GridSeries, IntervalAxis, Provenance, TimeInterval, WindObservations, digest_file,
-    sync_directory, write_grid_series, write_new_atomic,
+    DatasetSource, GridSeries, IntervalAxis, ObservationStore, ObservationValue, Provenance,
+    TimeInterval, WindObservations, digest_file, write_grid_series, write_new_atomic,
 };
 
 #[derive(Clone, Debug)]
 pub struct SourceAcquisitionRequest {
     pub source: AcquisitionSource,
-    pub output: PathBuf,
+    pub workspace: PathBuf,
     pub time_zone: Tz,
 }
 
@@ -50,10 +50,11 @@ pub enum AcquisitionSource {
 
 #[derive(Debug, Default, Serialize)]
 pub struct SourceAcquisitionReport {
-    pub originals: Vec<PathBuf>,
-    pub normalized: Vec<PathBuf>,
+    pub registered: Vec<PathBuf>,
+    pub revisions: Vec<i64>,
     pub issues: Vec<String>,
-    pub metadata: PathBuf,
+    pub cancelled: bool,
+    pub error: Option<String>,
 }
 
 fn codes(input: &[String]) -> Result<BTreeSet<String>, String> {
@@ -97,7 +98,10 @@ fn secret(name: &str, prefix: &str) -> Result<HeaderValue, String> {
 }
 
 struct Attempt<'a> {
-    output: &'a Path,
+    output: PathBuf,
+    workspace: &'a Path,
+    _temporary: tempfile::TempDir,
+    sources: Vec<DatasetSource>,
     zone: Tz,
     control: &'a OperationControl,
     client: SourceClient,
@@ -111,15 +115,26 @@ impl<'a> Attempt<'a> {
     ) -> Result<Self, String> {
         control.check().map_err(|e| e.to_string())?;
         let client = SourceClient::new().map_err(|e| e.to_string())?;
-        fs::create_dir(&request.output).map_err(|e| {
-            format!(
-                "create new output directory {}: {e}",
-                request.output.display()
-            )
-        })?;
-        fs::create_dir(request.output.join("raw")).map_err(|e| e.to_string())?;
+        super::workspace::initialize_assets(&request.workspace, request.time_zone)?;
+        fs::create_dir_all(request.workspace.join("downloads")).map_err(|e| e.to_string())?;
+        for entry in fs::read_dir(request.workspace.join("downloads")).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if entry.file_name().to_string_lossy().starts_with(".source-")
+                && entry.file_type().map_err(|e| e.to_string())?.is_dir()
+            {
+                fs::remove_dir_all(entry.path()).map_err(|e| e.to_string())?;
+            }
+        }
+        let temporary = tempfile::Builder::new()
+            .prefix(".source-")
+            .tempdir_in(request.workspace.join("downloads"))
+            .map_err(|e| e.to_string())?;
+        fs::create_dir(temporary.path().join("raw")).map_err(|e| e.to_string())?;
         Ok(Self {
-            output: &request.output,
+            output: temporary.path().into(),
+            workspace: &request.workspace,
+            _temporary: temporary,
+            sources: Vec::new(),
             zone: request.time_zone,
             control,
             client,
@@ -147,18 +162,42 @@ impl<'a> Attempt<'a> {
         }
     }
 
-    fn original(&mut self, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    fn original(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        provider: &str,
+        start: Option<String>,
+        end: Option<String>,
+    ) -> Result<PathBuf, String> {
         let path = self.output.join("raw").join(name);
         write_new_atomic(&path, bytes)?;
-        self.report.originals.push(path.clone());
+        let (sha256, byte_length) = digest_file(&path)?;
+        self.sources.push(DatasetSource {
+            provider: provider.into(),
+            source_id: name.into(),
+            sha256,
+            byte_length,
+            request_start: start,
+            request_end: end,
+        });
         Ok(path)
     }
-
-    fn normalized(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
+    fn register_observations(
+        &mut self,
+        provider: &str,
+        code: &str,
+        variable: &str,
+        rows: &[(chrono::NaiveDateTime, Option<ObservationValue>)],
+        sources: &[DatasetSource],
+    ) -> Result<(), String> {
         self.control.check().map_err(|e| e.to_string())?;
-        let path = self.output.join(name);
-        write_new_atomic(&path, bytes)?;
-        self.report.normalized.push(path);
+        let mut store = ObservationStore::open_writable(&super::observation_assets(self.workspace))
+            .map_err(|e| e.to_string())?;
+        let revision = store
+            .register_provider_observations(provider, code, variable, rows, sources)
+            .map_err(|e| e.to_string())?;
+        self.report.revisions.push(revision);
         Ok(())
     }
 
@@ -176,6 +215,8 @@ impl<'a> Attempt<'a> {
             &[BndmetProduct::Rain]
         };
         for station in stations {
+            let source_start = self.sources.len();
+            let mut conflict = false;
             let mut readings = [BTreeMap::new(), BTreeMap::new()];
             let mut start = first;
             loop {
@@ -184,6 +225,7 @@ impl<'a> Attempt<'a> {
                     .checked_add_days(Days::new(29))
                     .map_or(last, |date| date.min(last));
                 for (index, product) in products.iter().copied().enumerate() {
+                    let source_before = self.sources.len();
                     let code = product.code();
                     let data = self.fetch(|| self.client.bndmet(key, &station, code, start, end));
                     let result = match data {
@@ -191,17 +233,34 @@ impl<'a> Attempt<'a> {
                             self.original(
                                 &format!("{station}-{code}-{start}--{end}.json"),
                                 &bytes,
+                                "inmet",
+                                Some(start.to_string()),
+                                Some(end.to_string()),
                             )?;
                             parse_bndmet(&bytes, &station, product, start, end)
                         }
                         Err(error) => Err(error),
                     };
                     match result {
-                        Ok(values) => readings[index].extend(values),
-                        Err(error) => self
-                            .report
-                            .issues
-                            .push(format!("BNDMET {station} {code} {start}..{end}: {error}")),
+                        Ok(values) => {
+                            for (at, value) in values {
+                                if readings[index]
+                                    .insert(at, value)
+                                    .is_some_and(|prior| prior != value)
+                                {
+                                    conflict = true;
+                                    self.report.issues.push(format!(
+                                        "BNDMET {station} {code}: conflicting duplicate {at}"
+                                    ));
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            self.sources.truncate(source_before);
+                            self.report
+                                .issues
+                                .push(format!("BNDMET {station} {code} {start}..{end}: {error}"));
+                        }
                     }
                 }
                 if end == last {
@@ -209,11 +268,15 @@ impl<'a> Attempt<'a> {
                 }
                 start = end.succ_opt().ok_or("BNDMET date overflow")?;
             }
+            if conflict {
+                continue;
+            }
+            let sources = self.sources[source_start..].to_vec();
             let result = if wind {
-                self.save_wind(&station, &readings[0], &readings[1])
+                self.save_wind(&station, &readings[0], &readings[1], sources)
             } else {
                 let [rain, _] = readings;
-                self.save_rain(&station, rain)
+                self.save_rain(&station, rain, &sources)
             };
             if let Err(error) = result {
                 self.report
@@ -229,6 +292,7 @@ impl<'a> Attempt<'a> {
         station: &str,
         speed: &BTreeMap<DateTime<Utc>, Option<f64>>,
         direction: &BTreeMap<DateTime<Utc>, Option<f64>>,
+        sources: Vec<DatasetSource>,
     ) -> Result<(), String> {
         let samples = hourly_bndmet_wind(station, speed, direction, self.zone)?;
         if !samples.iter().any(|sample| sample.wind.is_some()) {
@@ -239,28 +303,31 @@ impl<'a> Attempt<'a> {
             samples,
         };
         wind.validate().map_err(|e| e.to_string())?;
-        self.normalized(
-            &format!("wind-{station}.toml"),
-            toml::to_string_pretty(&wind)
-                .map_err(|e| e.to_string())?
-                .as_bytes(),
-        )
+        self.control.check().map_err(|e| e.to_string())?;
+        let path = crate::store::register_station_wind(
+            self.workspace,
+            &format!("inmet:{station}"),
+            &wind,
+            sources,
+        )?;
+        self.report.registered.push(path);
+        Ok(())
     }
-
     fn save_rain(
         &mut self,
         station: &str,
         readings: BTreeMap<DateTime<Utc>, Option<f64>>,
+        sources: &[DatasetSource],
     ) -> Result<(), String> {
         let rows = hourly_bndmet_rain(readings, self.zone)?;
-        if !rows.iter().any(|(_, value)| value.is_some()) {
-            return Err("no rainfall observations in the requested range".into());
+        if !rows.iter().any(|(_, v)| v.is_some()) {
+            return Err("no rainfall observations in requested range".into());
         }
-        let bytes = observation_csv(
-            rows.into_iter()
-                .map(|(at, value)| ("inmet", station, at, "rain", value)),
-        )?;
-        self.normalized(&format!("rain-{station}.csv"), &bytes)
+        let rows = rows
+            .into_iter()
+            .map(|(at, v)| (at, v.map(ObservationValue::RainMm)))
+            .collect::<Vec<_>>();
+        self.register_observations("inmet", station, "rain", &rows, sources)
     }
 
     fn ons(
@@ -275,11 +342,21 @@ impl<'a> Attempt<'a> {
         let mut conflicted = BTreeSet::new();
         loop {
             self.control.check().map_err(|e| e.to_string())?;
+            let source_before = self.sources.len();
             let result = match self.fetch(|| self.client.ons(month)) {
                 Ok(bytes) => {
                     self.original(
                         &format!("DADOS_HIDROLOGICOS_HO_{}.csv", month.format("%Y_%m")),
                         &bytes,
+                        "ons",
+                        Some(month.to_string()),
+                        Some(
+                            (month
+                                .checked_add_months(Months::new(1))
+                                .ok_or("ONS month overflow")?
+                                - TimeDelta::days(1))
+                            .to_string(),
+                        ),
                     )?;
                     parse_ons(&bytes, &reservoirs, first, last, self.zone)
                 }
@@ -313,10 +390,12 @@ impl<'a> Attempt<'a> {
                         }
                     }
                 }
-                Err(error) => self
-                    .report
-                    .issues
-                    .push(format!("ONS {}: {error}", month.format("%Y-%m"))),
+                Err(error) => {
+                    self.sources.truncate(source_before);
+                    self.report
+                        .issues
+                        .push(format!("ONS {}: {error}", month.format("%Y-%m")));
+                }
             }
             if month == last_month {
                 break;
@@ -342,20 +421,60 @@ impl<'a> Attempt<'a> {
                 ));
                 continue;
             }
-            let names = [format!("{id}:inflow"), format!("{id}:outflow")];
-            let bytes =
-                observation_csv(rows.into_iter().flat_map(|((_, at), (inflow, outflow))| {
-                    [
-                        ("ons", names[0].as_str(), *at, "flow", *inflow),
-                        ("ons", names[1].as_str(), *at, "flow", *outflow),
-                    ]
-                }))?;
-            self.normalized(&format!("flow-{id}.csv"), &bytes)?;
+            let sources = self.sources.clone();
+            for (component, index) in [("inflow", 0), ("outflow", 1)] {
+                let samples = rows
+                    .iter()
+                    .map(|((_, at), (inflow, outflow))| {
+                        (*at, if index == 0 { *inflow } else { *outflow })
+                    })
+                    .map(|(at, v)| (at, v.map(ObservationValue::FlowM3s)))
+                    .collect::<Vec<_>>();
+                if let Err(error) = self.register_observations(
+                    "ons",
+                    &format!("{id}:{component}"),
+                    "flow",
+                    &samples,
+                    &sources,
+                ) {
+                    self.report
+                        .issues
+                        .push(format!("ONS {id} {component}: {error}"));
+                }
+            }
         }
         Ok(())
     }
 
     fn imerg(
+        &mut self,
+        key: &HeaderValue,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        bbox: [f64; 4],
+    ) -> Result<(), String> {
+        if start.time().num_seconds_from_midnight() != 0
+            || end.time().num_seconds_from_midnight() != 0
+        {
+            return Err("IMERG registration requires complete UTC days".into());
+        }
+        let mut at = start;
+        while at < end {
+            self.control.check().map_err(|e| e.to_string())?;
+            let next = at + TimeDelta::days(1);
+            let timeline = imerg_timeline(at, next, bbox, chrono_tz::UTC)?;
+            if let Err(error) = self.imerg_day(key, at, next, bbox, timeline) {
+                self.control.check().map_err(|e| e.to_string())?;
+                self.report
+                    .issues
+                    .push(format!("IMERG {}: {error}", at.date_naive()));
+            }
+            at = next;
+        }
+        Ok(())
+    }
+
+    fn imerg_day(
         &mut self,
         key: &HeaderValue,
         start: DateTime<Utc>,
@@ -369,8 +488,15 @@ impl<'a> Attempt<'a> {
             (end - TimeDelta::milliseconds(1)).to_rfc3339()
         );
         let catalog = self.fetch(|| self.client.imerg_catalog(&temporal))?;
-        self.original("cmr-granules.json", &catalog)?;
+        self.original(
+            &format!("cmr-{}.json", start.format("%Y%m%d")),
+            &catalog,
+            "nasa",
+            Some(start.to_rfc3339()),
+            Some(end.to_rfc3339()),
+        )?;
         let granules = imerg_catalog(&catalog, start, end)?;
+        let source_start = self.sources.len();
         let mut grid = None;
         let mut values = Vec::new();
         let mut valid = Vec::new();
@@ -383,7 +509,13 @@ impl<'a> Attempt<'a> {
                 let bytes = self
                     .fetch(|| self.client.imerg_granule(&granule.url, key))
                     .map_err(|e| format!("IMERG {}: {e}", granule.id))?;
-                let path = self.original(&granule.id, &bytes)?;
+                let path = self.original(
+                    &granule.id,
+                    &bytes,
+                    "nasa",
+                    Some(half.to_rfc3339()),
+                    Some((half + TimeDelta::minutes(30)).to_rfc3339()),
+                )?;
                 sources.push((granule.id.clone(), digest_file(&path)?.0));
                 fields.push(
                     read_imerg_granule(bytes, bbox)
@@ -409,6 +541,7 @@ impl<'a> Attempt<'a> {
                 source_ids: sources.iter().map(|(id, _)| id.clone()).collect(),
                 processing: serde_json::json!({
                     "product": "GPM_3IMERGHHE.07",
+                    "operation_timezone": self.zone.name(),
                     "half_hour_rate_units": "mm/hr",
                     "hour_depth": "sum of both half-hour rates multiplied by 0.5 hours",
                     "missing": "missing if either half hour is missing at the cell",
@@ -419,7 +552,7 @@ impl<'a> Attempt<'a> {
         self.control.check().map_err(|e| e.to_string())?;
         let staged = tempfile::Builder::new()
             .prefix(".imerg-")
-            .tempdir_in(self.output)
+            .tempdir_in(&self.output)
             .map_err(|e| e.to_string())?;
         let source = staged.path().join("imerg.nc");
         write_grid_series(&source, &series).map_err(|e| e.to_string())?;
@@ -427,10 +560,14 @@ impl<'a> Attempt<'a> {
             .and_then(|file| file.sync_all())
             .map_err(|e| e.to_string())?;
         self.control.check().map_err(|e| e.to_string())?;
-        let output = self.output.join("imerg.nc");
-        fs::hard_link(source, &output).map_err(|e| e.to_string())?;
-        sync_directory(self.output)?;
-        self.report.normalized.push(output);
+        let id = crate::store::register_imerg_day_with_sources(
+            self.workspace,
+            &source,
+            self.sources[source_start..].to_vec(),
+        )?;
+        self.report
+            .registered
+            .push(crate::store::registered_imerg_path(self.workspace, &id)?);
         Ok(())
     }
 }
@@ -489,63 +626,176 @@ fn imerg_timeline(
     Ok(axis)
 }
 
-/// Acquire and normalize standalone inputs into a new directory.
+/// Acquire, normalize and register canonical datasets; temporary downloads are discarded.
 pub fn acquire_source(
     request: &SourceAcquisitionRequest,
     control: &OperationControl,
 ) -> Result<SourceAcquisitionReport, String> {
-    let attempt = match &request.source {
-        AcquisitionSource::Bndmet {
-            first_date,
-            last_date,
-            stations,
-            wind,
-        } => {
-            check_dates(*first_date, *last_date)?;
-            let stations = codes(stations)?;
-            let key = secret("INMET_API_KEY", "")?;
-            let mut attempt = Attempt::new(request, control)?;
-            attempt.bndmet(&key, *first_date, *last_date, stations, *wind)?;
-            attempt
+    let _lock =
+        super::operation::lock_workspace_job(&request.workspace).map_err(|e| e.to_string())?;
+    let mut attempt = Attempt::new(request, control)?;
+    let result = (|| -> Result<(), String> {
+        match &request.source {
+            AcquisitionSource::Bndmet {
+                first_date,
+                last_date,
+                stations,
+                wind,
+            } => {
+                check_dates(*first_date, *last_date)?;
+                let stations = codes(stations)?;
+                let key = secret("INMET_API_KEY", "")?;
+                attempt.bndmet(&key, *first_date, *last_date, stations, *wind)
+            }
+            AcquisitionSource::OnsHourly {
+                first_date,
+                last_date,
+                reservoirs,
+            } => {
+                check_dates(*first_date, *last_date)?;
+                let reservoirs = codes(reservoirs)?;
+                attempt.ons(*first_date, *last_date, reservoirs)
+            }
+            AcquisitionSource::ImergEarly { start, end, bbox } => {
+                imerg_timeline(*start, *end, *bbox, chrono_tz::UTC)?;
+                let key = secret("EARTHDATA_TOKEN", "Bearer ")?;
+                attempt.imerg(&key, *start, *end, *bbox)
+            }
         }
-        AcquisitionSource::OnsHourly {
-            first_date,
-            last_date,
-            reservoirs,
-        } => {
-            check_dates(*first_date, *last_date)?;
-            let reservoirs = codes(reservoirs)?;
-            let mut attempt = Attempt::new(request, control)?;
-            attempt.ons(*first_date, *last_date, reservoirs)?;
+    })();
+    attempt.report.cancelled = control.check().is_err();
+    attempt.report.error = result.err();
+    Ok(attempt.report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn provider_values_are_registered_and_downloads_disappear_even_after_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = "2026-11-22".parse::<NaiveDate>().unwrap();
+        let request = SourceAcquisitionRequest {
+            workspace: dir.path().into(),
+            time_zone: chrono_tz::UTC,
+            source: AcquisitionSource::Bndmet {
+                first_date: day,
+                last_date: day,
+                stations: vec!["A801".into()],
+                wind: false,
+            },
+        };
+        let control = OperationControl::default();
+        let mut attempt = Attempt::new(&request, &control).unwrap();
+        let raw = br#"[["2026-11-22T09:00:00Z",0],["2026-11-22T10:00:00Z",2]]"#;
+        attempt
+            .original(
+                "A801-I175.json",
+                raw,
+                "inmet",
+                Some(day.to_string()),
+                Some(day.to_string()),
+            )
+            .unwrap();
+        let sources = attempt.sources.clone();
+        let rain = parse_bndmet(raw, "A801", BndmetProduct::Rain, day, day).unwrap();
+        attempt.save_rain("A801", rain, &sources).unwrap();
+        let at = day.and_hms_opt(9, 0, 0).unwrap();
+        attempt
+            .register_observations(
+                "ons",
+                "R:inflow",
+                "flow",
+                &[(at, Some(ObservationValue::FlowM3s(-3.5)))],
+                &[DatasetSource {
+                    provider: "ons".into(),
+                    ..sources[0].clone()
+                }],
+            )
+            .unwrap();
+        attempt
+            .register_observations(
+                "ons",
+                "R:outflow",
+                "flow",
+                &[(at, Some(ObservationValue::FlowM3s(0.)))],
+                &[DatasetSource {
+                    provider: "ons".into(),
+                    ..sources[0].clone()
+                }],
+            )
+            .unwrap();
+        let speed = BTreeMap::from([
+            (at.and_utc(), Some(0.)),
+            ((at + TimeDelta::hours(1)).and_utc(), Some(2.)),
+        ]);
+        let direction = BTreeMap::from([(at.and_utc(), Some(360.))]);
+        attempt
+            .save_wind("A801", &speed, &direction, sources.clone())
+            .unwrap();
+        let wind = crate::store::read_station_wind(&attempt.report.registered[0]).unwrap();
+        assert_eq!(wind.samples[0].wind.unwrap().speed_mps, 0.);
+        assert_eq!(wind.samples[1].wind, None);
+        let registered = attempt.report.registered[0].clone();
+        let revision = attempt.report.revisions[0];
+        control.cancel();
+        assert!(
             attempt
-        }
-        AcquisitionSource::ImergEarly { start, end, bbox } => {
-            let timeline = imerg_timeline(*start, *end, *bbox, request.time_zone)?;
-            let key = secret("EARTHDATA_TOKEN", "Bearer ")?;
-            let mut attempt = Attempt::new(request, control)?;
-            attempt.imerg(&key, *start, *end, *bbox, timeline)?;
-            attempt
-        }
-    };
-    control.check().map_err(|e| e.to_string())?;
-    let mut report = attempt.report;
-    report.metadata = request.output.join("acquisition.toml");
-    let relative_paths = |paths: &[PathBuf]| {
-        paths
-            .iter()
-            .map(|path| path.strip_prefix(&request.output).unwrap().to_path_buf())
-            .collect::<Vec<_>>()
-    };
-    let document = serde_json::json!({
-        "time_zone": request.time_zone.name(),
-        "source": request.source,
-        "originals": relative_paths(&report.originals),
-        "normalized": relative_paths(&report.normalized),
-        "issues": report.issues,
-    });
-    crate::store::write_new_atomic(
-        &report.metadata,
-        &crate::store::draft_record_bytes(&report.metadata, &document)?,
-    )?;
-    Ok(report)
+                .save_wind("A801", &speed, &direction, sources)
+                .is_err()
+        );
+        drop(attempt);
+        assert!(registered.is_file());
+        assert!(
+            fs::read_dir(dir.path().join("downloads"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        let store = ObservationStore::open_revision(
+            &super::super::observation_assets(dir.path()),
+            revision,
+        )
+        .unwrap();
+        assert!(
+            store
+                .series_choices()
+                .unwrap()
+                .iter()
+                .any(|(_, s, v)| s == "inmet:A801" && v == "rain")
+        );
+        let latest =
+            ObservationStore::open_read_only(&super::super::observation_assets(dir.path()))
+                .unwrap();
+        assert_eq!(latest.acquisition_provenance().unwrap().len(), 3);
+        assert_eq!(
+            latest
+                .series_choices()
+                .unwrap()
+                .iter()
+                .filter(|(_, s, _)| s.starts_with("ons:R:"))
+                .count(),
+            2
+        );
+    }
+    #[test]
+    fn acquisition_rejects_a_timezone_different_from_existing_station_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        super::super::workspace::initialize_assets(dir.path(), chrono_tz::UTC).unwrap();
+        let day = "2026-11-22".parse().unwrap();
+        let request = SourceAcquisitionRequest {
+            workspace: dir.path().into(),
+            time_zone: chrono_tz::America::Sao_Paulo,
+            source: AcquisitionSource::OnsHourly {
+                first_date: day,
+                last_date: day,
+                reservoirs: vec!["R".into()],
+            },
+        };
+        assert!(
+            acquire_source(&request, &Default::default())
+                .unwrap_err()
+                .contains("timezone differs")
+        );
+    }
 }

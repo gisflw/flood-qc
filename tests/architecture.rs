@@ -338,6 +338,9 @@ impl<'ast> Visit<'ast> for Gate {
                     (self.owner == "interface"
                         && self.source.as_deref() == Some(Path::new("bin/desktop/icons.rs"))
                         && literal.value() == "../../../assets/desktop/br.ufrgs.hge.MgbOps.desktop")
+                        || (self.owner == "model"
+                            && self.source.as_deref() == Some(Path::new("model/definition.rs"))
+                            && literal.value() == "../../assets/engines/regional-rsh.toml")
                         || (self.owner == "store"
                             && self.source.as_deref()
                                 == Some(Path::new("store/observations/relational.rs"))
@@ -492,6 +495,7 @@ impl<'ast> Visit<'ast> for Gate {
                         "version",
                         "subcommand",
                         "help",
+                        "value_name",
                         "about",
                     ];
                     if !path_keys.contains(&key.as_str()) && !plain_keys.contains(&key.as_str()) {
@@ -518,11 +522,16 @@ impl<'ast> Visit<'ast> for Gate {
     }
 }
 fn contains_bang(tokens: proc_macro2::TokenStream) -> bool {
-    tokens.into_iter().any(|token| match token {
-        proc_macro2::TokenTree::Punct(p) => p.as_char() == '!',
-        proc_macro2::TokenTree::Group(g) => contains_bang(g.stream()),
-        _ => false,
-    })
+    let tokens = tokens.into_iter().collect::<Vec<_>>();
+    tokens.iter().any(|token|matches!(token,proc_macro2::TokenTree::Group(g) if contains_bang(g.stream())))
+        || tokens.windows(3).any(|parts|matches!(parts,
+            [proc_macro2::TokenTree::Ident(_),proc_macro2::TokenTree::Punct(p),proc_macro2::TokenTree::Group(_)] if p.as_char()=='!'))
+}
+
+#[test]
+fn logical_not_is_an_expression_and_nested_macro_invocations_still_fail() {
+    assert!(check("app", "fn x(value: bool) { assert!(!value); }").is_empty());
+    assert!(!check("app", "fn x() { assert!(unknown!()); }").is_empty());
 }
 fn private_modules(items: &[Item]) -> Vec<String> {
     items

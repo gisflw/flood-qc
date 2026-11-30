@@ -9,6 +9,7 @@ use std::{
 };
 
 pub(crate) struct EnginePlan {
+    pub definition: super::EngineDefinition,
     pub executable: PathBuf,
     pub cwd: PathBuf,
     pub input: PathBuf,
@@ -268,6 +269,7 @@ mod tests {
         .unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
         let plan = EnginePlan {
+            definition: super::super::regional().clone(),
             executable,
             cwd: root.clone(),
             input: root.clone(),

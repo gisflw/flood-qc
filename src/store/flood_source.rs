@@ -27,7 +27,7 @@ impl FloodSource {
         let minis = self.mini_ids.len();
         let mut seen = HashSet::new();
         if self.historical_count == 0
-            || self.historical_count >= times
+            || self.historical_count > times
             || minis == 0
             || times.checked_mul(minis) != Some(self.depth_m.len())
             || self.channel_depth_m.len() != minis

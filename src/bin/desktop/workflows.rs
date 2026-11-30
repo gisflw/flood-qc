@@ -1557,7 +1557,7 @@ pub(super) fn baseline_geometry(project: &super::data::Project) -> PathBuf {
         .and_then(|config| config.engine)
         .and_then(|engine| engine.input_dir)
         .unwrap_or_else(|| "model/Input".into());
-    project.workspace.join(input).join("MINI.gtp")
+    mgb_ops::app::engine_geometry_file(&project.workspace.join(input))
 }
 
 fn destination(ui: &mut egui::Ui, label: String, path: &mut PathBuf) {

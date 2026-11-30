@@ -550,6 +550,7 @@ struct Monitoring {
     run: Option<Arc<RunSummary>>,
     run_selection_ready: bool,
     active_run: Result<Option<PathBuf>, String>,
+    active_run_id: Option<String>,
     comparison_runs: Vec<PathBuf>,
     run_check: Instant,
     rainfall: [RainfallView; 2],
@@ -613,6 +614,7 @@ impl Monitoring {
             run: None,
             run_selection_ready: false,
             active_run: Ok(None),
+            active_run_id: None,
             comparison_runs: Vec::new(),
             run_check: Instant::now(),
             rainfall: Default::default(),
@@ -746,19 +748,14 @@ impl Monitoring {
             return;
         };
         self.run_check = Instant::now() + Duration::from_secs(2);
-        if let Ok(kept) = mgb_ops::app::retained_workspace_results(&project.workspace) {
-            self.comparison_runs
-                .retain(|path| !path.starts_with(project.workspace.join("results")));
-            for path in kept {
-                if !self.comparison_runs.contains(&path) {
-                    self.comparison_runs.push(path);
-                }
-            }
-        }
         let active = mgb_ops::app::discover_trials(&project.workspace)
             .map(|roots| roots.into_iter().next())
             .map_err(|error| error.to_string());
-        let changed = self.active_run != active;
+        let identity = mgb_ops::store::active_experiment_id(&project.workspace)
+            .ok()
+            .flatten();
+        let changed = self.active_run != active || self.active_run_id != identity;
+        self.active_run_id = identity;
         let following_active = project.session.run_selection() == RunSelection::Active;
         self.active_run = active;
         if changed && following_active {

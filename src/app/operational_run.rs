@@ -32,6 +32,8 @@ pub struct RunParameters {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunScenario {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<crate::store::ScenarioInputs>,
     pub id: String,
     pub base: ScenarioBase,
     #[serde(default)]
@@ -60,6 +62,7 @@ impl RunScenario {
             serde_json::from_str(value).map_err(|error: serde_json::Error| error.to_string())?
         } else if value == "zero" {
             Self {
+                inputs: None,
                 id: "zero".into(),
                 base: ScenarioBase::Zero,
                 edits: vec![],
@@ -77,6 +80,7 @@ impl RunScenario {
                 .take(64)
                 .collect();
             Self {
+                inputs: None,
                 id,
                 base: ScenarioBase::Forecast {
                     forecast: value.into(),
@@ -367,8 +371,8 @@ impl OperationalRun {
         Ok([
             document.historical_first_end,
             document.historical_last_end,
-            document.forecast_first_end,
-            document.forecast_last_end,
+            document.forecast_first_end.unwrap_or_default(),
+            document.forecast_last_end.unwrap_or_default(),
         ])
     }
 
@@ -390,11 +394,14 @@ impl OperationalRun {
             Some(self.reference()),
             self.opened_at,
         )?;
+        let Some(last) = document.forecast_last_end.as_deref() else {
+            return Ok(Vec::new());
+        };
         catalog
             .covering_assets(
                 reference.to_utc(),
                 time(&document.reference_time)?,
-                time(&document.forecast_last_end)?,
+                time(last)?,
                 self.time_zone(),
             )
             .map_err(|error| error.to_string())
@@ -518,6 +525,7 @@ impl OperationalRun {
                 }
             };
             documents.push(ScenarioDocument {
+                inputs: scenario.inputs.clone(),
                 id: scenario.id.clone(),
                 asset_id,
                 base: base.clone(),
@@ -621,8 +629,18 @@ impl OperationalRun {
         let time =
             |label| super::request::timestamp("forecast", label).map_err(|error| error.to_string());
         let timeline = super::request::axis(
-            time(&document.forecast_first_end)?,
-            time(&document.forecast_last_end)?,
+            time(
+                document
+                    .forecast_first_end
+                    .as_deref()
+                    .ok_or("scenario has no forecast period")?,
+            )?,
+            time(
+                document
+                    .forecast_last_end
+                    .as_deref()
+                    .ok_or("scenario has no forecast period")?,
+            )?,
             &document.time_zone,
             "forecast",
         )
@@ -824,6 +842,7 @@ impl OperationalRun {
         lock: &std::fs::File,
         report: &mut Option<AcquisitionReport>,
     ) -> Result<ExecutionReport, OperationError> {
+        control.validate_replacement(&self.workspace)?;
         *report = self.acquire_locked(control)?;
         let engine = self
             .document(Vec::new(), false)
