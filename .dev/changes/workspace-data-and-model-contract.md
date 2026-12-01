@@ -53,6 +53,25 @@ future provider-specific integrations, new interpolation recipes and forcing
 remain outside this plan. Existing frozen expectations were preserved, including
 the documented historical execution-environment discrepancy.
 
+## Test-build simplification
+
+Test-build consolidation retains all assertions and the standalone external
+qualification targets. On the local Linux HDD run, default build and test time
+decreased from 14m02s to 4m25s, and generated executable
+size decreased from 24.3 GB to 4.5 GB. The revised build reused warmed source and
+build-script caches; these measurements do not establish another machine's speedup.
+The [validation rules](../../docs/contracts/rules-exceptions.md#validation-and-evidence)
+avoid duplicate default/desktop checks for ordinary edits while retaining both
+configurations for dependency, feature and build-configuration changes.
+The default and desktop suites passed with the same 215/290 passing and 7/10
+ignored tests. Both Clippy configurations, formatting and three repeats of all
+24 operation tests at 20 threads passed. External regional and graphics
+qualification was not repeated for this test infrastructure change. Both release
+binaries rebuilt and CLI help/version passed. Desktop startup reached window
+initialization but no X11/Wayland display was available; Windows and graphics
+hardware remain unverified. The updated handoff preserves incremental debug
+artifacts between tasks.
+
 ## Review acceptance gaps
 
 Two correctness gaps remain from the current branch review:

@@ -138,7 +138,7 @@ fn canonical_comparisons_are_isolated_and_csv_is_atomic() {
     let mut manifest = OperationManifest {
         preparation_sha256: None,
         state: "completed".into(),
-        recipe: toml::from_str(include_str!("fixtures/recipe.toml")).unwrap(),
+        recipe: toml::from_str(include_str!("../fixtures/recipe.toml")).unwrap(),
         inputs: vec![],
         scenarios: ["good", "bad", "reference", "offset", "mini", "coordinates"]
             .iter()

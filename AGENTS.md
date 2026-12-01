@@ -71,11 +71,12 @@ run an unrestricted `cargo clean` or remove the whole directory.
 
 ## Handoff
 
-After finishing the work and required validation, delete only the debug build
-and build release versions of both the operating desktop and CLI:
+Preserve debug build artifacts for incremental development. Perform scoped
+cleanup only when explicitly requested; never remove the whole `target/` tree.
+After finishing the work and required validation, build release versions of both
+the operating desktop and CLI:
 
 ```sh
-cargo clean --profile dev
 cargo build --locked --release --features desktop --bins
 ```
 
@@ -90,6 +91,6 @@ mgb-ops --help
 mgb-ops-desktop /selected/workspace
 ```
 
-Do not run a debug build after this final cleanup. Preserve external data under
-`target/`, and leave disposable validation outputs under `runs/` . After merging PRs, reconcile the local checkout and preserve pending work  
-before reporting the repository state.
+Preserve external data under `target/`, and leave disposable validation outputs
+under `runs/`. After merging PRs, reconcile the local checkout and preserve pending
+work before reporting the repository state.

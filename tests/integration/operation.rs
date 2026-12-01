@@ -4,14 +4,34 @@ use mgb_ops::{
     Station, StationOffset,
 };
 use std::{fs, path::Path, process::Command};
-static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn serialize_fixture() -> std::sync::MutexGuard<'static, ()> {
-    // Each test owns its workspace. A failed fixture must not block the rest.
-    TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn install_engine(root: &Path) {
+    static ENGINE: std::sync::OnceLock<(Vec<u8>, fs::Permissions)> = std::sync::OnceLock::new();
+    let (bytes, permissions) = ENGINE.get_or_init(|| {
+        fs::create_dir_all("runs").unwrap();
+        let dir = tempfile::tempdir_in("runs").unwrap();
+        let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/engine_helper.rs");
+        assert!(
+            Command::new("rustc")
+                .args(["--edition=2024"])
+                .arg(helper)
+                .arg("-o")
+                .arg(dir.path().join("engine"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let executable = dir.path().join("engine");
+        (
+            fs::read(&executable).unwrap(),
+            fs::metadata(&executable).unwrap().permissions(),
+        )
+    });
+    // Each workspace gets its own bytes and permissions; the compilation directory
+    // is removed after initialization, rather than leaked by a static TempDir.
+    fs::write(root.join("engine"), bytes).unwrap();
+    fs::set_permissions(root.join("engine"), permissions.clone()).unwrap();
 }
+
 fn time(value: &str) -> NaiveDateTime {
     NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S").unwrap()
 }
@@ -46,17 +66,7 @@ fn fixture(root: &Path) -> ObservationBatch {
         fs::write(root.join("Input").join(name), b"fixture").unwrap();
     }
     fs::write(root.join("Input/FCORPLU.txt"), b"fixture").unwrap();
-    let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/engine_helper.rs");
-    assert!(
-        Command::new("rustc")
-            .args(["--edition=2024"])
-            .arg(helper)
-            .arg("-o")
-            .arg(root.join("engine"))
-            .status()
-            .unwrap()
-            .success()
-    );
+    install_engine(root);
     let mut db = ObservationStore::create(&root.join("observations"), "UTC").unwrap();
     let station = Station {
         station_id: "s".into(),
@@ -175,7 +185,6 @@ nearest_stations = 1
 
 #[test]
 fn prepared_snapshot_is_reusable_and_scenarios_are_isolated() {
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let path = dir.path().canonicalize().unwrap();
@@ -250,7 +259,6 @@ fn cli_streams_live_engine_output_without_holding_up_publication() {
         process::Stdio,
         time::{Duration, Instant},
     };
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     fs::create_dir_all("runs").unwrap();
     let directory = tempfile::tempdir_in("runs").unwrap();
     let root = directory.path().canonicalize().unwrap();
@@ -386,7 +394,6 @@ fn cli_streams_live_engine_output_without_holding_up_publication() {
 
 #[test]
 fn optional_flood_source_retains_exact_depth_and_reports_invalid_scenarios() {
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let path = dir.path().canonicalize().unwrap();
@@ -501,7 +508,6 @@ fn optional_flood_source_retains_exact_depth_and_reports_invalid_scenarios() {
 
 #[test]
 fn run_bundle_round_trips_and_regenerates_without_original_sources() {
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let source = dir.path().canonicalize().unwrap();
@@ -711,7 +717,6 @@ fn run_bundle_round_trips_and_regenerates_without_original_sources() {
 
 #[test]
 fn failed_scenario_archives_sibling_outcome_and_lock_rejects_overlap() {
-    let _guard = serialize_fixture();
     use std::fs::OpenOptions;
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
@@ -826,7 +831,6 @@ fn failed_scenario_archives_sibling_outcome_and_lock_rejects_overlap() {
 
 #[test]
 fn malformed_output_archives_completed_siblings_and_bounded_log_tails() {
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let path = dir.path().canonicalize().unwrap();
@@ -875,7 +879,6 @@ fn malformed_output_archives_completed_siblings_and_bounded_log_tails() {
 
 #[test]
 fn final_manifest_failure_reaps_children_and_archives_attempt() {
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let path = dir.path().canonicalize().unwrap();
@@ -914,7 +917,6 @@ fn final_manifest_failure_reaps_children_and_archives_attempt() {
 fn lock_is_contended_by_another_process() {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let path = dir.path().canonicalize().unwrap();
@@ -953,7 +955,6 @@ fn lock_is_contended_by_another_process() {
 
 #[test]
 fn prepared_input_rejects_corrupt_json_paths_links_and_hashes() {
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let path = dir.path().canonicalize().unwrap();
@@ -1050,7 +1051,6 @@ fn prepared_input_rejects_corrupt_json_paths_links_and_hashes() {
 #[test]
 fn spawn_failure_is_retained_as_failed_history() {
     use std::os::unix::fs::PermissionsExt;
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let path = dir.path().canonicalize().unwrap();
@@ -1087,7 +1087,6 @@ fn spawn_failure_is_retained_as_failed_history() {
 #[test]
 fn readonly_baseline_is_copied_to_writable_private_inputs() {
     use std::os::unix::fs::PermissionsExt;
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let path = dir.path().canonicalize().unwrap();
@@ -1154,7 +1153,6 @@ fn supplied_instructions_match_registered_and_frozen_execution() {
     };
     use mgb_ops::{ObservationReplacement, ReplacementKind};
     use sha2::{Digest, Sha256};
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let path = dir.path().canonicalize().unwrap();
@@ -1272,7 +1270,6 @@ fn supplied_instructions_match_registered_and_frozen_execution() {
 #[test]
 fn cancellation_reaps_engines_archives_outcomes_and_releases_lock() {
     use std::time::{Duration, Instant};
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -1349,7 +1346,6 @@ fn cancellation_reaps_engines_archives_outcomes_and_releases_lock() {
 
 #[test]
 fn cancelled_preparation_does_not_publish_partial_tree_and_tail_is_bounded() {
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -1377,7 +1373,6 @@ fn cancelled_preparation_does_not_publish_partial_tree_and_tail_is_bounded() {
 #[test]
 fn cli_sigint_cancels_history_and_reaps_child() {
     use std::time::{Duration, Instant};
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -1453,7 +1448,6 @@ fn cli_sigint_cancels_history_and_reaps_child() {
 #[test]
 fn cancellation_during_preparation_removes_staging_and_preserves_existing_preparation() {
     use std::time::{Duration, Instant};
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -1511,7 +1505,6 @@ fn cancellation_during_preparation_removes_staging_and_preserves_existing_prepar
 #[test]
 fn cancellation_during_finalization_preserves_the_publication_boundary() {
     use std::time::{Duration, Instant};
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -1590,7 +1583,6 @@ fn cancellation_during_finalization_preserves_the_publication_boundary() {
 #[test]
 fn failed_worker_tree_is_removed_after_workers_stop_and_lock_releases() {
     use std::time::{Duration, Instant};
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -1652,7 +1644,6 @@ fn workspace_parameters_resolve_cycles_and_freeze_forecast_corrections_once() {
         RegularGridSpec, TimeInterval,
     };
 
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let fixture_dir = tempfile::tempdir_in("runs").unwrap();
     let root = fixture_dir.path().canonicalize().unwrap();
@@ -1895,7 +1886,6 @@ fn execute_replacing_inputs(
 
 #[test]
 fn independent_historical_scenarios_replay_in_a_new_workspace_without_original_sources() {
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let base = dir.path().canonicalize().unwrap();
@@ -2010,7 +2000,6 @@ fn independent_historical_scenarios_replay_in_a_new_workspace_without_original_s
 
 #[test]
 fn registered_inputs_are_reused_and_retained_without_a_decision() {
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -2069,7 +2058,6 @@ fn registered_inputs_are_reused_and_retained_without_a_decision() {
 
 #[test]
 fn history_pruning_preserves_kept_replay_and_reclaims_only_unreferenced_versions() {
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -2199,7 +2187,6 @@ fn history_pruning_preserves_kept_replay_and_reclaims_only_unreferenced_versions
 
 #[test]
 fn derived_scenario_failure_retains_captured_inputs_before_engine_execution() {
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -2271,7 +2258,6 @@ fn registered_imerg_runs_are_pinned_and_exported_for_replay() {
     use mgb_ops::store::HistoricalRainfall;
     use mgb_ops::store::{GridSeries, IntervalAxis, Provenance, RegularGridSpec, TimeInterval};
 
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let fixture_dir = tempfile::tempdir_in("runs").unwrap();
     let source = fixture_dir.path().join("source");

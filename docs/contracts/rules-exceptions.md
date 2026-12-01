@@ -191,22 +191,29 @@ document and apply these rules to delegated work too.
 
 ## Validation and evidence
 
-Use the locked dependency graph and selected toolchain. For Rust changes run:
+Use the locked dependency graph and selected toolchain. For Rust changes without
+desktop changes run:
 
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-cargo test --locked --test architecture
 ```
 
-For desktop changes also run:
+For desktop changes use this sequence instead:
 
 ```sh
 cargo clippy --locked --features desktop --all-targets -- -D warnings
 cargo test --locked --features desktop
-cargo build --locked --features desktop --bin mgb-ops-desktop
 ```
+
+Run formatting once for either sequence. Both test commands include the
+architecture gate and build the binaries used by integration tests. A separate
+architecture invocation or development build is needed only for a focused check.
+When changing dependencies, feature declarations or build configuration, validate
+both default and desktop configurations; their resolved graphs can differ.
+Focused tests are useful during iteration; complete the applicable sequence before
+handoff. External engine/data and graphics qualifications remain explicit checks.
 
 Clippy uses its default group plus `dbg_macro`, `todo` and `unimplemented`.
 Lint exceptions must be narrowly scoped and give a concrete reason. Documentation
@@ -233,8 +240,8 @@ experiments, including scripts, logs and review outputs, belong under this
 repository's gitignored `runs/`; remove them after review. Preserve accepted
 frozen reference artifacts separately.
 
-After validation, follow the [handoff](../../AGENTS.md#handoff): remove only debug
-build artifacts, build both release binaries, and provide working terminal
-commands. Never remove the entire `target/` tree while it holds external
-workspaces or frozen data. Report checks and material qualification limits
+After validation, follow the [handoff](../../AGENTS.md#handoff): preserve the
+incremental debug cache, build both release binaries, and provide working terminal
+commands. Perform scoped cleanup only when explicitly requested. Never remove the
+entire `target/` tree while it holds external workspaces or frozen data. Report checks and material qualification limits
 accurately, and reconcile the local checkout after merging its PRs.

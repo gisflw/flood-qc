@@ -165,7 +165,7 @@ fn trial(root: &Path) {
     let mut manifest = OperationManifest {
         preparation_sha256: None,
         state: "completed".into(),
-        recipe: toml::from_str(include_str!("fixtures/recipe.toml")).unwrap(),
+        recipe: toml::from_str(include_str!("../fixtures/recipe.toml")).unwrap(),
         inputs: vec![],
         scenarios: ["forecast", "upper"]
             .into_iter()

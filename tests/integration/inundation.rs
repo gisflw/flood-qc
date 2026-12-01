@@ -7,7 +7,7 @@ use mgb_ops::store::{FLOOD_MASK_FILE, InundationLevel, InundationMask, digest_fi
 use rust_hdf5::H5File;
 use std::{fs, path::Path};
 
-#[path = "support/hdf.rs"]
+#[path = "../support/hdf.rs"]
 mod hdf;
 use terrio::{DataType, Raster, RasterConfig, RasterWriteOptions, raster::RasterData};
 
@@ -84,7 +84,7 @@ fn fixture(dir: &Path) -> InundationProcessRequest {
     fs::create_dir_all(&scenario_dir).unwrap();
     let mut manifest = serde_json::json!({"state":"completed","recipe":{},"inputs":[],"scenarios":[{"id":"reference","state":"completed"}],"created_at":"2025-03-05T10:00:00-03:00"});
     manifest["recipe"] = serde_json::to_value(
-        toml::from_str::<mgb_ops::store::ExecutionRecipe>(include_str!("fixtures/recipe.toml"))
+        toml::from_str::<mgb_ops::store::ExecutionRecipe>(include_str!("../fixtures/recipe.toml"))
             .unwrap(),
     )
     .unwrap();

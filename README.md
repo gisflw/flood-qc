@@ -16,8 +16,6 @@ Linux is the validation platform; Windows remains unverified.
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-cargo test --locked --test architecture
-cargo build
 ```
 
 Build an optimized CLI in `target/release/`, or add `desktop` to build both binaries.
@@ -27,11 +25,31 @@ cargo build --locked --release
 cargo build --locked --release --features desktop --bins
 ```
 
-After validation, follow the [release handoff](AGENTS.md#handoff) to remove debug
-build artifacts and leave both release binaries ready for terminal use.
+After validation, follow the [release handoff](AGENTS.md#handoff) to leave both
+release binaries ready for terminal use and preserve the incremental debug cache.
 
+For desktop work, use `--features desktop` on Clippy and test instead of repeating
+both sequences. The [validation rules](docs/contracts/rules-exceptions.md#validation-and-evidence)
+specify when both feature configurations are needed. `cargo test` also builds the
+binaries used by CLI tests; a separate development build is unnecessary.
+
+Use focused checks while editing:
+
+```sh
+cargo test --locked --lib analysis::
+cargo test --locked --test integration operation::
+cargo test --locked --test architecture
+cargo test --locked --features desktop --bin mgb-ops-desktop
+```
+
+Ordinary integration suites are modules in `tests/integration/`, linked into one
+executable. Add a module to `tests/integration/main.rs` when adding a suite.
+Development and test builds keep limited debug information to reduce disk I/O;
+set `CARGO_PROFILE_DEV_DEBUG=2` (or `CARGO_PROFILE_TEST_DEBUG=2` for tests)
+for full debugger information.
 Routine checks use synthetic fixtures and do not require Python, regional data,
 provider access, or MGB. The architecture gate also runs under `cargo test`.
+External-data and graphics qualifications remain explicit ignored checks.
 
 ## Usage
 
