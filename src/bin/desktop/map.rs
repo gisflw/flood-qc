@@ -2369,13 +2369,11 @@ mod tests {
         assert!(cache.basin.is_none());
     }
     #[test]
-    fn old_and_new_layer_styles_round_trip() {
-        let mut layer: LayerControl =
-            serde_json::from_str(r#"{"kind":"rivers","visible":true,"opacity":0.85}"#).unwrap();
-        assert_eq!(layer.display_color(), color("rivers"));
-        assert_eq!(layer.width, None);
-        let outline_only = !layer.filled;
-        assert!(outline_only);
+    fn layer_styles_round_trip() {
+        let mut layer = default_layers()
+            .into_iter()
+            .find(|l| l.kind == "rivers")
+            .unwrap();
         layer.color = Some([10, 20, 30, 255]);
         layer.width = Some(3.);
         layer.filled = true;

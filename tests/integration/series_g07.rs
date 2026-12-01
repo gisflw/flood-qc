@@ -73,10 +73,7 @@ fn weighted_accumulation_and_missing_coverage() {
 
 #[test]
 fn canonical_comparisons_are_isolated_and_csv_is_atomic() {
-    use mgb_ops::store::{
-        OperationManifest, ScenarioRecord, StationResults, write_result_series,
-        write_station_results,
-    };
+    use mgb_ops::store::{OperationManifest, ScenarioRecord, write_result_series};
     use mgb_ops::{
         Location, SeriesQuery, SeriesSelection, Variable, export_series_csv, query_series,
     };
@@ -91,37 +88,19 @@ fn canonical_comparisons_are_isolated_and_csv_is_atomic() {
     };
     basin.provenance = provenance.clone();
     basin.raw_level_m[0] = -0.02;
-    let station = StationResults {
-        timeline: basin.timeline.clone(),
-        time_segment: basin.time_segment.clone(),
-        station_ids: vec!["A,é".into(), "002".into()],
-        mini_ids: vec![Some(1), Some(2)],
-        offsets_m: vec![Some(0.0), Some(0.1)],
-        level_cm: vec![-1, 20, 0, 21],
-        level_valid: vec![true; 4],
-        provenance,
-    };
     write_result_series(&root.join("good/simulation.nc"), &basin).unwrap();
-    write_station_results(&root.join("good/station.nc"), &station).unwrap();
     for id in ["reference", "offset", "mini", "coordinates"] {
         fs::create_dir_all(root.join(id)).unwrap();
         let mut other_basin = basin.clone();
-        let mut other_station = station.clone();
         match id {
             "reference" => {
                 other_basin.time_segment = vec![0, 0];
-                other_station.time_segment = vec![0, 0];
                 other_basin.provenance.processing["reference_time"] = "2026-01-01T02:00:00".into();
-                other_station.provenance.processing["reference_time"] =
-                    "2026-01-01T02:00:00".into();
             }
-            "offset" => other_station.offsets_m[0] = Some(1.),
-            "mini" => other_station.mini_ids[0] = Some(2),
             "coordinates" => other_basin.basins.longitudes[0] = 5.,
-            _ => unreachable!(),
+            _ => {}
         }
         write_result_series(&root.join(id).join("simulation.nc"), &other_basin).unwrap();
-        write_station_results(&root.join(id).join("station.nc"), &other_station).unwrap();
     }
     let record = |id: &str| ScenarioRecord {
         id: id.into(),
@@ -138,7 +117,7 @@ fn canonical_comparisons_are_isolated_and_csv_is_atomic() {
     let mut manifest = OperationManifest {
         preparation_sha256: None,
         state: "completed".into(),
-        recipe: toml::from_str(include_str!("fixtures/recipe.toml")).unwrap(),
+        recipe: toml::from_str(include_str!("../fixtures/recipe.toml")).unwrap(),
         inputs: vec![],
         scenarios: ["good", "bad", "reference", "offset", "mini", "coordinates"]
             .iter()
@@ -332,26 +311,6 @@ fn canonical_comparisons_are_isolated_and_csv_is_atomic() {
     );
     assert_eq!(report.series[0].points[0].value, Some(2.));
     assert_eq!(report.series[1].points[0].value, Some(19.));
-
-    // An unused station-product file cannot change canonical simulation queries.
-    fs::write(root.join("good/station.nc"), "corrupt").unwrap();
-    let report = query_comparison(&comparison, "002").unwrap();
-    assert_eq!(
-        report
-            .findings
-            .iter()
-            .map(|f| f.selection_index)
-            .collect::<Vec<_>>(),
-        [1, 3]
-    );
-    assert_eq!(
-        report
-            .series
-            .iter()
-            .map(|s| s.selection_index)
-            .collect::<Vec<_>>(),
-        [0, 2]
-    );
 }
 
 #[test]

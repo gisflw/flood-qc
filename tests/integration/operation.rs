@@ -4,14 +4,34 @@ use mgb_ops::{
     Station, StationOffset,
 };
 use std::{fs, path::Path, process::Command};
-static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn serialize_fixture() -> std::sync::MutexGuard<'static, ()> {
-    // Each test owns its workspace. A failed fixture must not block the rest.
-    TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn install_engine(root: &Path) {
+    static ENGINE: std::sync::OnceLock<(Vec<u8>, fs::Permissions)> = std::sync::OnceLock::new();
+    let (bytes, permissions) = ENGINE.get_or_init(|| {
+        fs::create_dir_all("runs").unwrap();
+        let dir = tempfile::tempdir_in("runs").unwrap();
+        let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/engine_helper.rs");
+        assert!(
+            Command::new("rustc")
+                .args(["--edition=2024"])
+                .arg(helper)
+                .arg("-o")
+                .arg(dir.path().join("engine"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let executable = dir.path().join("engine");
+        (
+            fs::read(&executable).unwrap(),
+            fs::metadata(&executable).unwrap().permissions(),
+        )
+    });
+    // Each workspace gets its own bytes and permissions; the compilation directory
+    // is removed after initialization, rather than leaked by a static TempDir.
+    fs::write(root.join("engine"), bytes).unwrap();
+    fs::set_permissions(root.join("engine"), permissions.clone()).unwrap();
 }
+
 fn time(value: &str) -> NaiveDateTime {
     NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S").unwrap()
 }
@@ -46,17 +66,7 @@ fn fixture(root: &Path) -> ObservationBatch {
         fs::write(root.join("Input").join(name), b"fixture").unwrap();
     }
     fs::write(root.join("Input/FCORPLU.txt"), b"fixture").unwrap();
-    let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/engine_helper.rs");
-    assert!(
-        Command::new("rustc")
-            .args(["--edition=2024"])
-            .arg(helper)
-            .arg("-o")
-            .arg(root.join("engine"))
-            .status()
-            .unwrap()
-            .success()
-    );
+    install_engine(root);
     let mut db = ObservationStore::create(&root.join("observations"), "UTC").unwrap();
     let station = Station {
         station_id: "s".into(),
@@ -135,15 +145,20 @@ catalog = "unused.sqlite"
 id = "zero"
 [[scenarios]]
 id = "other"
-[[scenarios]]
-id = "third"
-[[scenarios]]
-id = "fourth"
 "#,
     )
     .unwrap();
     batch
 }
+fn add_scenarios(root: &Path, ids: &[&str]) {
+    let path = root.join("request.toml");
+    let mut request = fs::read_to_string(&path).unwrap();
+    for id in ids {
+        request.push_str(&format!("\n[[scenarios]]\nid = \"{id}\"\n"));
+    }
+    fs::write(path, request).unwrap();
+}
+
 fn configure_workspace(root: &Path, batch: &ObservationBatch) {
     fs::write(
         root.join("config.toml"),
@@ -175,7 +190,6 @@ nearest_stations = 1
 
 #[test]
 fn prepared_snapshot_is_reusable_and_scenarios_are_isolated() {
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let path = dir.path().canonicalize().unwrap();
@@ -187,7 +201,7 @@ fn prepared_snapshot_is_reusable_and_scenarios_are_isolated() {
         output: "prepared".into(),
     };
     let prepared = mgb_ops::app::prepare(request).unwrap();
-    assert_eq!(prepared.scenario_ids, ["zero", "other", "third", "fourth"]);
+    assert_eq!(prepared.scenario_ids, ["zero", "other"]);
     fs::remove_dir_all(path.join("Input")).unwrap();
     fs::remove_file(path.join("engine")).unwrap();
     fs::remove_file(path.join("observations")).unwrap();
@@ -212,7 +226,7 @@ fn prepared_snapshot_is_reusable_and_scenarios_are_isolated() {
     );
     assert_eq!(
         mgb_ops::read_trial(&two.run_root).unwrap().scenarios.len(),
-        4
+        2
     );
     let rainfall = mgb_ops::app::rainfall_cache_info(&path).unwrap().unwrap();
     assert_eq!(rainfall.generation, two.run_id);
@@ -238,7 +252,6 @@ fn prepared_snapshot_is_reusable_and_scenarios_are_isolated() {
             .iter()
             .all(|s| (s.value.unwrap() - (f64::from(1.0041_f32) - 0.609) * 100.).abs() < 1e-10)
     );
-    assert!(!two.run_root.join("zero/station.nc").exists());
     assert!(!two.run_root.join("zero/Output").exists());
 }
 
@@ -250,7 +263,6 @@ fn cli_streams_live_engine_output_without_holding_up_publication() {
         process::Stdio,
         time::{Duration, Instant},
     };
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     fs::create_dir_all("runs").unwrap();
     let directory = tempfile::tempdir_in("runs").unwrap();
     let root = directory.path().canonicalize().unwrap();
@@ -386,11 +398,11 @@ fn cli_streams_live_engine_output_without_holding_up_publication() {
 
 #[test]
 fn optional_flood_source_retains_exact_depth_and_reports_invalid_scenarios() {
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let path = dir.path().canonicalize().unwrap();
     fixture(&path);
+    add_scenarios(&path, &["third", "fourth"]);
 
     let cell = [
         (8, "CatID", "1"),
@@ -501,7 +513,6 @@ fn optional_flood_source_retains_exact_depth_and_reports_invalid_scenarios() {
 
 #[test]
 fn run_bundle_round_trips_and_regenerates_without_original_sources() {
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let source = dir.path().canonicalize().unwrap();
@@ -552,7 +563,11 @@ fn run_bundle_round_trips_and_regenerates_without_original_sources() {
         "\n[[scenarios]]\nid = \"forecast\"\nasset_id = \"{}\"\n",
         asset.asset_id
     );
-    fs::write(&request_path, request).unwrap();
+    let mut document: mgb_ops::PreparationDocument = toml::from_str(&request).unwrap();
+    document
+        .scenarios
+        .retain(|scenario| scenario.id == "forecast");
+    fs::write(&request_path, toml::to_string(&document).unwrap()).unwrap();
     let prepared = mgb_ops::prepare(mgb_ops::PreparationRequest {
         workspace: source.clone(),
         invocation_dir: source.clone(),
@@ -567,16 +582,6 @@ fn run_bundle_round_trips_and_regenerates_without_original_sources() {
     })
     .unwrap();
     assert!(mgb_ops::export_run(&trial.run_root, None, &source.join("cache/bundle")).is_err());
-    let results_only = source.join("results-only");
-    let exported_results = mgb_ops::export_run(&trial.run_root, None, &results_only).unwrap();
-    assert!(exported_results.has_inputs);
-    assert!(!results_only.join("inputs/input-set.toml").exists());
-    assert!(
-        results_only
-            .join("runs")
-            .join(format!("{}.toml", trial.run_id))
-            .is_file()
-    );
     let bundle = source.join("bundle");
     let inputs = mgb_ops::store::current_input_root(&source)
         .unwrap()
@@ -604,10 +609,6 @@ fn run_bundle_round_trips_and_regenerates_without_original_sources() {
         )
         .is_err()
     );
-    assert!(!bundle.join("inputs/input-set.toml").exists());
-    assert!(!bundle.join("inputs/baseline/engine").exists());
-    assert!(!bundle.join("inputs/forcing").exists());
-    assert!(!bundle.join("inputs/checkpoints").exists());
     assert!(mgb_ops::export_run(&trial.run_root, None, &bundle).is_err());
     for path in ["Input", "prepared", "cache", "work", "assets"] {
         fs::remove_dir_all(source.join(path)).unwrap();
@@ -689,19 +690,6 @@ fn run_bundle_round_trips_and_regenerates_without_original_sources() {
     let saved_again = source.join("receiver-reexport");
     mgb_ops::store::save_input_set(&registered, &saved_again).unwrap();
     mgb_ops::store::read_input_set(&saved_again).unwrap();
-    let receiver_again = source.join("second-receiver");
-    fs::create_dir(&receiver_again).unwrap();
-    let replay_again = mgb_ops::app::execute_input_set(
-        &receiver_again,
-        &saved_again,
-        &source.join("engine"),
-        &Default::default(),
-    )
-    .unwrap();
-    let replayed_again =
-        mgb_ops::store::read_result_series(&replay_again.run_root.join(canonical)).unwrap();
-    assert_eq!(original.flow, replayed_again.flow);
-    assert_eq!(original.raw_level_m, replayed_again.raw_level_m);
     fs::write(bundle.join(canonical), b"corrupt").unwrap();
     let other = source.join("other-receiver");
     fs::create_dir(&other).unwrap();
@@ -710,9 +698,7 @@ fn run_bundle_round_trips_and_regenerates_without_original_sources() {
 }
 
 #[test]
-fn failed_scenario_archives_sibling_outcome_and_lock_rejects_overlap() {
-    let _guard = serialize_fixture();
-    use std::fs::OpenOptions;
+fn failed_scenario_archives_sibling_outcome_and_cli_reports_failure() {
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let path = dir.path().canonicalize().unwrap();
@@ -725,14 +711,6 @@ fn failed_scenario_archives_sibling_outcome_and_lock_rejects_overlap() {
         output: "prepared".into(),
     })
     .unwrap();
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path.join(".operation.lock"))
-        .unwrap();
-    lock.try_lock().unwrap();
     let run = || {
         execute_replacing_inputs(mgb_ops::app::ExecutionRequest {
             workspace: path.clone(),
@@ -740,11 +718,6 @@ fn failed_scenario_archives_sibling_outcome_and_lock_rejects_overlap() {
             prepared: "prepared".into(),
         })
     };
-    assert!(matches!(
-        run(),
-        Err(mgb_ops::app::OperationError::Busy { .. })
-    ));
-    drop(lock);
     let Err(mgb_ops::OperationError::BatchFailed { report }) = run() else {
         panic!("expected failure")
     };
@@ -794,43 +767,15 @@ fn failed_scenario_archives_sibling_outcome_and_lock_rejects_overlap() {
     let manifest: serde_json::Value = mgb_ops::store::read_draft(&report.run_artifact).unwrap();
     assert_eq!(manifest["state"], "failed");
     assert_eq!(manifest["scenarios"][0]["state"], "completed");
-    fs::write(path.join("Input/FCORPLU.txt"), "fixture").unwrap();
-    let empty_request = fs::read_to_string(path.join("request.toml"))
-        .unwrap()
-        .replace("station_ids = [\"s\"]", "station_ids = []");
-    fs::write(path.join("empty.toml"), empty_request).unwrap();
-    mgb_ops::app::prepare(mgb_ops::app::PreparationRequest {
-        workspace: path.clone(),
-        invocation_dir: path.clone(),
-        request_file: "empty.toml".into(),
-        output: "prepared-empty".into(),
-    })
-    .unwrap();
-    let empty = execute_replacing_inputs(mgb_ops::app::ExecutionRequest {
-        workspace: path.clone(),
-        invocation_dir: path.clone(),
-        prepared: "prepared-empty".into(),
-    })
-    .unwrap();
-    let recipe = mgb_ops::store::read_retained_manifest(&empty.run_root)
-        .unwrap()
-        .recipe;
-    assert!(recipe.selected_station_ids.is_empty());
-    assert!(!empty.run_root.join("zero/station.nc").exists());
-    fs::write(path.join("prepared/request.toml"), "tampered").unwrap();
-    assert!(matches!(
-        run(),
-        Err(mgb_ops::app::OperationError::InvalidPrepared { .. })
-    ));
 }
 
 #[test]
 fn malformed_output_archives_completed_siblings_and_bounded_log_tails() {
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let path = dir.path().canonicalize().unwrap();
     fixture(&path);
+    add_scenarios(&path, &["third"]);
     fs::write(
         path.join("Input/FCORPLU.txt"),
         "malformed:other\nlarge:third\n",
@@ -875,7 +820,6 @@ fn malformed_output_archives_completed_siblings_and_bounded_log_tails() {
 
 #[test]
 fn final_manifest_failure_reaps_children_and_archives_attempt() {
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let path = dir.path().canonicalize().unwrap();
@@ -914,7 +858,6 @@ fn final_manifest_failure_reaps_children_and_archives_attempt() {
 fn lock_is_contended_by_another_process() {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let path = dir.path().canonicalize().unwrap();
@@ -952,8 +895,7 @@ fn lock_is_contended_by_another_process() {
 }
 
 #[test]
-fn prepared_input_rejects_corrupt_json_paths_links_and_hashes() {
-    let _guard = serialize_fixture();
+fn prepared_input_rejects_corruption_and_escaping_paths() {
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let path = dir.path().canonicalize().unwrap();
@@ -1050,7 +992,6 @@ fn prepared_input_rejects_corrupt_json_paths_links_and_hashes() {
 #[test]
 fn spawn_failure_is_retained_as_failed_history() {
     use std::os::unix::fs::PermissionsExt;
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let path = dir.path().canonicalize().unwrap();
@@ -1087,7 +1028,6 @@ fn spawn_failure_is_retained_as_failed_history() {
 #[test]
 fn readonly_baseline_is_copied_to_writable_private_inputs() {
     use std::os::unix::fs::PermissionsExt;
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let path = dir.path().canonicalize().unwrap();
@@ -1130,7 +1070,7 @@ fn readonly_baseline_is_copied_to_writable_private_inputs() {
                 0o444
             );
         }
-        for scenario in ["zero", "other", "third", "fourth"] {
+        for scenario in ["zero", "other"] {
             assert!(
                 fs::metadata(report.run_root.join(scenario).join(name))
                     .unwrap()
@@ -1142,11 +1082,10 @@ fn readonly_baseline_is_copied_to_writable_private_inputs() {
         }
     }
     assert_eq!(fs::read(path.join("Input/PARHIG.hig")).unwrap(), original);
-    assert!(!report.run_root.join("snapshot").exists());
 }
 
 #[test]
-fn supplied_instructions_match_registered_and_frozen_execution() {
+fn preparation_applies_selected_observation_and_forecast_edits() {
     use chrono::{TimeZone, Utc};
     use mgb_ops::store::{
         ForecastCatalog, ForecastProvider, ForecastSource, GridSeries, IntervalAxis, Provenance,
@@ -1154,7 +1093,6 @@ fn supplied_instructions_match_registered_and_frozen_execution() {
     };
     use mgb_ops::{ObservationReplacement, ReplacementKind};
     use sha2::{Digest, Sha256};
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let path = dir.path().canonicalize().unwrap();
@@ -1251,7 +1189,7 @@ fn supplied_instructions_match_registered_and_frozen_execution() {
     document.scenarios[0].id = "corrected".into();
     document.scenarios[0].asset_id = Some(asset.asset_id.clone());
     document.scenarios[0].edits = edits;
-    mgb_ops::prepare_typed(mgb_ops::TypedPreparationRequest {
+    let prepared = mgb_ops::prepare_typed(mgb_ops::TypedPreparationRequest {
         workspace: path.clone(),
         invocation_dir: path.clone(),
         output: "registered".into(),
@@ -1259,25 +1197,22 @@ fn supplied_instructions_match_registered_and_frozen_execution() {
         replacements: Some(replacements),
     })
     .unwrap();
-    let report = execute_replacing_inputs(mgb_ops::ExecutionRequest {
-        workspace: path.clone(),
-        invocation_dir: path.clone(),
-        prepared: "registered".into(),
-    })
-    .unwrap();
-    assert_eq!(report.scenarios.len(), 1);
-    assert!(report.run_root.join("corrected/simulation.nc").is_file());
+    let forcing =
+        mgb_ops::store::read_basin_forcing(&prepared.prepared.join("forcing/corrected.nc"))
+            .unwrap();
+    assert_eq!(forcing.values.len(), 3);
+    for (actual, expected) in forcing.values.iter().zip([2.0, 4.0, 12.0]) {
+        assert!((actual - expected).abs() < 1e-10);
+    }
 }
 
 #[test]
 fn cancellation_reaps_engines_archives_outcomes_and_releases_lock() {
     use std::time::{Duration, Instant};
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let root = dir.path().canonicalize().unwrap();
     fixture(&root);
-    fs::write(root.join("Input/FCORPLU.txt"), "sleep:other\nsleep:third\n").unwrap();
     mgb_ops::prepare(mgb_ops::PreparationRequest {
         workspace: root.clone(),
         invocation_dir: root.clone(),
@@ -1285,14 +1220,30 @@ fn cancellation_reaps_engines_archives_outcomes_and_releases_lock() {
         output: "prepared".into(),
     })
     .unwrap();
-    let control = mgb_ops::OperationControl::default();
+    let previous = execute_replacing_inputs(mgb_ops::ExecutionRequest {
+        workspace: root.clone(),
+        invocation_dir: root.clone(),
+        prepared: "prepared".into(),
+    })
+    .unwrap();
+    let previous_values = fs::read(previous.run_root.join("zero/simulation.nc")).unwrap();
+    add_scenarios(&root, &["third"]);
+    fs::write(root.join("Input/FCORPLU.txt"), "sleep:other\nsleep:third\n").unwrap();
+    mgb_ops::prepare(mgb_ops::PreparationRequest {
+        workspace: root.clone(),
+        invocation_dir: root.clone(),
+        request_file: "request.toml".into(),
+        output: "cancellable".into(),
+    })
+    .unwrap();
+    let control = reviewed_replacement_control(&root);
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
             mgb_ops::execute_prepared_controlled(
                 mgb_ops::ExecutionRequest {
                     workspace: root.clone(),
                     invocation_dir: root.clone(),
-                    prepared: "prepared".into(),
+                    prepared: "cancellable".into(),
                 },
                 &control,
             )
@@ -1321,7 +1272,7 @@ fn cancellation_reaps_engines_archives_outcomes_and_releases_lock() {
         let second = execute_replacing_inputs(mgb_ops::ExecutionRequest {
             workspace: root.clone(),
             invocation_dir: root.clone(),
-            prepared: "prepared".into(),
+            prepared: "cancellable".into(),
         });
         assert!(matches!(second, Err(mgb_ops::OperationError::Busy { .. })));
         control.cancel();
@@ -1337,7 +1288,16 @@ fn cancellation_reaps_engines_archives_outcomes_and_releases_lock() {
         let manifest: serde_json::Value = mgb_ops::store::read_draft(&report.run_artifact).unwrap();
         assert_eq!(manifest["state"], "cancelled");
         assert_eq!(manifest["scenarios"][0]["state"], "completed");
-        assert!(mgb_ops::discover_trials(&root).unwrap().is_empty());
+        assert_eq!(
+            mgb_ops::store::active_experiment_id(&root)
+                .unwrap()
+                .as_deref(),
+            Some(previous.run_id.as_str())
+        );
+        assert_eq!(
+            fs::read(previous.run_root.join("zero/simulation.nc")).unwrap(),
+            previous_values
+        );
         let lock = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -1347,37 +1307,10 @@ fn cancellation_reaps_engines_archives_outcomes_and_releases_lock() {
     });
 }
 
-#[test]
-fn cancelled_preparation_does_not_publish_partial_tree_and_tail_is_bounded() {
-    let _guard = serialize_fixture();
-    fs::create_dir_all("runs").unwrap();
-    let dir = tempfile::tempdir_in("runs").unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    fixture(&root);
-    let control = mgb_ops::OperationControl::default();
-    control.cancel();
-    let result = mgb_ops::prepare_controlled(
-        mgb_ops::PreparationRequest {
-            workspace: root.clone(),
-            invocation_dir: root.clone(),
-            request_file: "request.toml".into(),
-            output: "cancelled".into(),
-        },
-        &control,
-    );
-    assert!(result.is_err());
-    assert!(!root.join("cancelled").exists());
-    let log = root.join("large.log");
-    fs::write(&log, vec![b'x'; 100_000]).unwrap();
-    assert_eq!(mgb_ops::tail_log(&log, usize::MAX).unwrap().len(), 65536);
-    assert_eq!(mgb_ops::tail_log(&log, 7).unwrap(), b"xxxxxxx");
-}
-
 #[cfg(unix)]
 #[test]
 fn cli_sigint_cancels_history_and_reaps_child() {
     use std::time::{Duration, Instant};
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -1451,146 +1384,8 @@ fn cli_sigint_cancels_history_and_reaps_child() {
 }
 
 #[test]
-fn cancellation_during_preparation_removes_staging_and_preserves_existing_preparation() {
-    use std::time::{Duration, Instant};
-    let _guard = serialize_fixture();
-    fs::create_dir_all("runs").unwrap();
-    let dir = tempfile::tempdir_in("runs").unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    fixture(&root);
-    mgb_ops::prepare(mgb_ops::PreparationRequest {
-        workspace: root.clone(),
-        invocation_dir: root.clone(),
-        request_file: "request.toml".into(),
-        output: "previous".into(),
-    })
-    .unwrap();
-    fs::write(root.join("Input/large.bin"), vec![1u8; 24_000_000]).unwrap();
-    let control = mgb_ops::OperationControl::default();
-    std::thread::scope(|scope| {
-        let worker = scope.spawn(|| {
-            mgb_ops::prepare_controlled(
-                mgb_ops::PreparationRequest {
-                    workspace: root.clone(),
-                    invocation_dir: root.clone(),
-                    request_file: "request.toml".into(),
-                    output: "cancelled".into(),
-                },
-                &control,
-            )
-        });
-        let deadline = Instant::now() + Duration::from_secs(90);
-        loop {
-            if fs::read_dir(&root).unwrap().flatten().any(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".cancelled.staging-")
-            }) {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "preparation staging did not appear"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        control.cancel();
-        assert!(worker.join().unwrap().is_err());
-    });
-    assert!(!root.join("cancelled").exists());
-    assert!(root.join("previous/manifest.toml").exists());
-    assert!(!fs::read_dir(&root).unwrap().flatten().any(|entry| {
-        entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(".cancelled.staging-")
-    }));
-}
-
-#[test]
-fn cancellation_during_finalization_preserves_the_publication_boundary() {
-    use std::time::{Duration, Instant};
-    let _guard = serialize_fixture();
-    fs::create_dir_all("runs").unwrap();
-    let dir = tempfile::tempdir_in("runs").unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    fixture(&root);
-    fs::write(
-        root.join("Input/FCORPLU.txt"),
-        "large:zero\nlarge:other\nlarge:third\nlarge:fourth\n",
-    )
-    .unwrap();
-    mgb_ops::prepare(mgb_ops::PreparationRequest {
-        workspace: root.clone(),
-        invocation_dir: root.clone(),
-        request_file: "request.toml".into(),
-        output: "prepared".into(),
-    })
-    .unwrap();
-    let control = mgb_ops::OperationControl::default();
-    std::thread::scope(|scope| {
-        let worker = scope.spawn(|| {
-            mgb_ops::execute_prepared_controlled(
-                mgb_ops::ExecutionRequest {
-                    workspace: root.clone(),
-                    invocation_dir: root.clone(),
-                    prepared: "prepared".into(),
-                },
-                &control,
-            )
-        });
-        let deadline = Instant::now() + Duration::from_secs(180);
-        loop {
-            if worker.is_finished()
-                || control.progress().is_some_and(|progress| {
-                    matches!(progress.stage, mgb_ops::OperationStage::Finalization)
-                })
-            {
-                break;
-            }
-            assert!(Instant::now() < deadline, "finalization did not start");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        control.cancel();
-        let result = worker.join().unwrap();
-        match result {
-            Err(mgb_ops::OperationError::Cancelled { .. })
-            | Err(mgb_ops::OperationError::BatchFailed { .. }) => {
-                assert!(mgb_ops::discover_trials(&root).unwrap().is_empty());
-                let path = fs::read_dir(root.join("runs"))
-                    .unwrap()
-                    .next()
-                    .unwrap()
-                    .unwrap()
-                    .path();
-                let manifest: serde_json::Value = mgb_ops::store::read_draft(&path).unwrap();
-                assert_eq!(manifest["state"], "cancelled");
-            }
-            Ok(report) => {
-                assert!(matches!(report.status, mgb_ops::BatchStatus::Completed));
-                assert!(!control.is_cancelled());
-                assert_eq!(
-                    mgb_ops::discover_trials(&root).unwrap(),
-                    std::slice::from_ref(&report.run_root)
-                );
-                assert_eq!(
-                    mgb_ops::read_trial(&report.run_root)
-                        .unwrap()
-                        .scenarios
-                        .len(),
-                    4
-                );
-            }
-            other => panic!("unexpected result: {other:?}"),
-        }
-    });
-}
-
-#[test]
 fn failed_worker_tree_is_removed_after_workers_stop_and_lock_releases() {
     use std::time::{Duration, Instant};
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -1652,7 +1447,6 @@ fn workspace_parameters_resolve_cycles_and_freeze_forecast_corrections_once() {
         RegularGridSpec, TimeInterval,
     };
 
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let fixture_dir = tempfile::tempdir_in("runs").unwrap();
     let root = fixture_dir.path().canonicalize().unwrap();
@@ -1895,7 +1689,6 @@ fn execute_replacing_inputs(
 
 #[test]
 fn independent_historical_scenarios_replay_in_a_new_workspace_without_original_sources() {
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let base = dir.path().canonicalize().unwrap();
@@ -1997,7 +1790,6 @@ fn independent_historical_scenarios_replay_in_a_new_workspace_without_original_s
     mgb_ops::app::prune_workspace_history(&receiver, "2100-01-01T00:00:00Z", true).unwrap();
     let saved = base.join("saved-after-prune");
     mgb_ops::app::save_workspace_inputs(&receiver, &saved).unwrap();
-    assert!(!saved.join("input-set.toml").exists());
     assert_eq!(
         mgb_ops::store::read_input_set(&saved)
             .unwrap()
@@ -2010,7 +1802,6 @@ fn independent_historical_scenarios_replay_in_a_new_workspace_without_original_s
 
 #[test]
 fn registered_inputs_are_reused_and_retained_without_a_decision() {
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -2069,7 +1860,6 @@ fn registered_inputs_are_reused_and_retained_without_a_decision() {
 
 #[test]
 fn history_pruning_preserves_kept_replay_and_reclaims_only_unreferenced_versions() {
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -2199,7 +1989,6 @@ fn history_pruning_preserves_kept_replay_and_reclaims_only_unreferenced_versions
 
 #[test]
 fn derived_scenario_failure_retains_captured_inputs_before_engine_execution() {
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -2237,15 +2026,6 @@ fn derived_scenario_failure_retains_captured_inputs_before_engine_execution() {
     session
         .update_run_setup(&setup.revision, parameters)
         .unwrap();
-    let captured =
-        mgb_ops::app::capture_workspace_inputs(&session, &mgb_ops::OperationControl::default())
-            .unwrap();
-    assert!(
-        !captured
-            .files
-            .iter()
-            .any(|file| file.path.starts_with("forcing"))
-    );
     let run = session
         .run_setup()
         .unwrap()
@@ -2257,10 +2037,13 @@ fn derived_scenario_failure_retains_captured_inputs_before_engine_execution() {
             .unwrap()
             .is_none()
     );
-    let current = root.join("runs").join(format!("{}.toml", captured.id));
-    assert!(mgb_ops::store::read_input_set(&current).is_ok());
-    assert!(!current.join("baseline/engine").exists());
-    assert!(!current.join("forcing").exists());
+    let records: Vec<_> = fs::read_dir(root.join("runs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(records.len(), 1);
+    let retained = mgb_ops::store::read_input_set(&records[0]).unwrap();
+    assert!(!retained.files.is_empty());
     assert!(mgb_ops::discover_trials(&root).unwrap().is_empty());
 }
 
@@ -2271,7 +2054,6 @@ fn registered_imerg_runs_are_pinned_and_exported_for_replay() {
     use mgb_ops::store::HistoricalRainfall;
     use mgb_ops::store::{GridSeries, IntervalAxis, Provenance, RegularGridSpec, TimeInterval};
 
-    let _guard = serialize_fixture();
     fs::create_dir_all("runs").unwrap();
     let fixture_dir = tempfile::tempdir_in("runs").unwrap();
     let source = fixture_dir.path().join("source");

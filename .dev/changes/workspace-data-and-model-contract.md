@@ -32,26 +32,47 @@ upstream Terrio contribution.
 | 6. Experiment retention | Explicit API/CLI/desktop/automation choice; flat publication/read leases; durable cache/prune recovery; capture/export | Stale-choice and concurrent-reader checks, subprocess crash boundaries, repeated recovery, prune/replay and portable-input bundle regression |
 | 7. Other variables | BNDMET wind, satellite observations and signed declared scalar station/grid intake | Paired wind and signed temperature fixtures with zero, missingness, bounds/statistics and provenance revisions |
 
-Validation passed with the locked graph: 215 default tests and
-290 desktop-enabled tests, including all 12 architecture checks. Formatting,
-diff whitespace, both default/desktop Clippy checks with warnings denied and
-the explicit desktop development build passed. Seven default and ten desktop
-tests remain explicitly ignored for external references, native qualification
-or graphics; ordinary test success
-does not turn those into platform evidence. The separate regional qualification
-covers complete ordinary execution, portable replay, state capture and resource
+Current automated validation and runtime measurements are recorded under
+[test-suite simplification](#test-suite-simplification). Ordinary test success
+establishes neither external-provider qualification nor graphics/platform evidence.
+The separate regional qualification covers complete ordinary execution, portable replay, state capture and resource
 measurements. Independent scenarios also pass export, deletion of the entire
 original workspace, receiver replay, pruning and another export.
 
-After debug-profile cleanup, both desktop-enabled release binaries built. The
-CLI passed version/help checks. Desktop
-startup reached window initialization but could not open a window because no
-X11/Wayland display was supplied. Operator graphics hardware and Windows remain
-unverified. No debug build followed cleanup.
+Both desktop-enabled release binaries built and the CLI passed version/help
+checks. Desktop startup reached window initialization but could not open a window
+because no X11/Wayland display was supplied. Operator graphics hardware and Windows
+remain unverified. Incremental debug artifacts are retained for development.
 Live BNDMET/ONS/IMERG and new temperature providers are not claimed by fixtures;
 future provider-specific integrations, new interpolation recipes and forcing
 remain outside this plan. Existing frozen expectations were preserved, including
 the documented historical execution-environment discrepancy.
+
+## Test-suite simplification
+
+Ordinary integration suites share one executable, use smaller scenario fixtures
+and reuse the compiled engine fixture. The design cleanup removes retired-product
+and old-preference fixtures, source-text and exact dependency-version guards,
+duplicate execution paths and timing-dependent cancellation tests. Scientific
+checks now assert expected fixture values; the controlled cancellation test
+verifies that the previous active result survives a cancelled replacement.
+Runtime behavior, storage formats and frozen scientific expectations are unchanged.
+
+Locked desktop validation passed with 283 tests and ten explicit ignored checks,
+including all 11 architecture tests. Desktop Clippy with warnings denied,
+formatting and a targeted default-feature preparation check passed.
+The full desktop command took 2m52s with a warm build cache; its integration
+section took 2m17s, so durable filesystem workflows remain the main test cost.
+No external regional/provider or graphics qualification was repeated.
+The [validation rules](../../docs/contracts/rules-exceptions.md#validation-and-evidence)
+select the applicable default or desktop sequence, with both configurations
+required for dependency, feature or build-configuration changes.
+
+Before this design cleanup, the initial build consolidation reduced local default
+build/test time from 14m02s to 4m25s and generated executable size from 24.3 GB to
+4.5 GB. That comparison reused warmed source/build-script caches; it does not
+establish another machine's speedup. The current timing also benefits from the
+preserved incremental cache.
 
 ## Review acceptance gaps
 

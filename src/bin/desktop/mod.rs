@@ -3827,25 +3827,17 @@ mod interface_tests {
         let class_key = format!("StartupWMClass={WINDOW_APP_ID}");
         assert!(entry.contains(&icon_key));
         assert!(entry.contains(&class_key));
-        let legacy: Display = serde_json::from_str(
-            r#"{"config":"region/config.toml","run":"region/data/runs/run-1",
-                 "layout":{"dock":{"Tabs":{"pages":["Map","Data"],"active":1}},
-                           "left":false,"tabs":["Files",{"Form":"Prepare"}]},
-                 "operation_zone":"America/Sao_Paulo","basemap":2}"#,
-        )
-        .unwrap();
-        assert_eq!(legacy.config, PathBuf::from("region/config.toml"));
-        assert!(serde_json::to_value(&legacy).unwrap().get("run").is_none());
-        assert_eq!(legacy.basemap, 2);
-        assert_eq!(legacy.layout.focused_tab(), Some(SideTab::Map));
-        assert!(legacy.layout.is_open(SideTab::Data));
     }
     #[test]
     fn rainfall_preferences_copy_applied_left_settings_only_on_first_comparison() {
-        let legacy = r#"{"rainfall_scenario":"left","hours":-18,"explicit":true,
-                        "start":"2026-01-01T02:00:00","end":"2026-01-01T05:00:00",
-                        "upstream":false}"#;
-        let mut display: Display = serde_json::from_str(legacy).unwrap();
+        let mut display = Display {
+            rainfall_scenario: "left".into(),
+            hours: -18,
+            explicit: true,
+            start: "2026-01-01T02:00:00".into(),
+            end: "2026-01-01T05:00:00".into(),
+            ..Default::default()
+        };
         assert_eq!(display.map_mode, map::Mode::Single);
         assert_eq!(display.swipe, 0.5);
         assert!(display.right_rainfall.is_none());

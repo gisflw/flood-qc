@@ -882,19 +882,8 @@ mod tests {
             raw_level_valid: vec![true; 4],
             provenance: provenance.clone(),
         };
-        let station = canonical::StationResults {
-            timeline,
-            time_segment: vec![0, 0, 1, 1],
-            station_ids: vec!["002".into()],
-            mini_ids: vec![Some(1)],
-            offsets_m: vec![Some(0.)],
-            level_cm: vec![-2, -1, 0, 1],
-            level_valid: vec![true; 4],
-            provenance,
-        };
         std::fs::create_dir_all(root.join("good")).unwrap();
         canonical::write_result_series(&root.join("good/simulation.nc"), &basin).unwrap();
-        canonical::write_station_results(&root.join("good/station.nc"), &station).unwrap();
         let scenario = |id: &str, state: &str| canonical::ScenarioRecord {
             id: id.into(),
             state: state.into(),

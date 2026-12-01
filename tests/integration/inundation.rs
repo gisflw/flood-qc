@@ -7,7 +7,7 @@ use mgb_ops::store::{FLOOD_MASK_FILE, InundationLevel, InundationMask, digest_fi
 use rust_hdf5::H5File;
 use std::{fs, path::Path};
 
-#[path = "support/hdf.rs"]
+#[path = "../support/hdf.rs"]
 mod hdf;
 use terrio::{DataType, Raster, RasterConfig, RasterWriteOptions, raster::RasterData};
 
@@ -84,7 +84,7 @@ fn fixture(dir: &Path) -> InundationProcessRequest {
     fs::create_dir_all(&scenario_dir).unwrap();
     let mut manifest = serde_json::json!({"state":"completed","recipe":{},"inputs":[],"scenarios":[{"id":"reference","state":"completed"}],"created_at":"2025-03-05T10:00:00-03:00"});
     manifest["recipe"] = serde_json::to_value(
-        toml::from_str::<mgb_ops::store::ExecutionRecipe>(include_str!("fixtures/recipe.toml"))
+        toml::from_str::<mgb_ops::store::ExecutionRecipe>(include_str!("../fixtures/recipe.toml"))
             .unwrap(),
     )
     .unwrap();
@@ -113,12 +113,6 @@ fn processes_and_reuses_a_compressed_scenario_mask() {
     assert_eq!(report.status, InundationProcessStatus::Created);
     assert_eq!((report.historical_count, report.forecast_count), (1, 3));
     let mask = InundationMask::open(&report.path).unwrap();
-    assert!(
-        H5File::open(&report.path)
-            .unwrap()
-            .attr("schema_version")
-            .is_err()
-    );
     assert_eq!(mask.metadata().epsg, 4618);
     assert_eq!(mask.metadata().timeline.time_zone, "America/Sao_Paulo");
     assert_eq!(mask.metadata().timeline.bounds[0].start.hour(), 10);
@@ -320,7 +314,7 @@ fn workspace_inundation_derives_and_reuses_aligned_catchments() {
 }
 
 #[test]
-fn masks_validate_coordinate_and_scientific_units_without_a_version_field() {
+fn masks_validate_coordinate_and_scientific_units() {
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let report = process_inundation(fixture(dir.path()), &OperationControl::default()).unwrap();
