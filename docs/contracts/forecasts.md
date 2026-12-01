@@ -38,7 +38,8 @@ fields to the first grid.
 Changed grids, malformed messages and unsupported multi-field messages fail.
 
 A forecast version identifies provider, model, product, UTC cycle, physical
-grid, operation timezone and source identity. Its readable ID includes a digest.
+grid, operation timezone and source identity. Its immutable ID includes a digest;
+the catalog resolves its [descriptive filename](workspace.md#operating-layout).
 Repeated registration of the same version reuses it after verification; revised
 source data creates a new version and leaves prior versions available. Selection
 of a product and cycle uses the newest registered matching version.

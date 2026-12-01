@@ -34,6 +34,86 @@ fn series(
     }
 }
 #[test]
+fn station_filenames_preserve_existing_files_and_retained_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("registry.sqlite");
+    let mut store = ObservationStore::create(&path, "UTC").unwrap();
+    let objects = dir.path().join("objects/observed");
+    std::fs::create_dir_all(&objects).unwrap();
+    let label = "rain_a-20260101t010000-20260101t010000";
+    let occupied = objects.join(format!("{label}.nc"));
+    std::fs::write(&occupied, b"pre-existing file").unwrap();
+    let at = time("2026-01-01T01:00:00");
+    let mut batch = ObservationBatch {
+        stations: vec![station()],
+        series: vec![series("rain:a", "rain", "mm", Some(3600))],
+        samples: vec![ObservationSample {
+            series_id: "rain:a".into(),
+            observed_at: at,
+            value: Some(ObservationValue::RainMm(1.0)),
+        }],
+        ..Default::default()
+    };
+    let first = store.register_canonical_batch(&batch, &[]).unwrap();
+    let original = std::fs::read(objects.join(format!("{label}-2.nc"))).unwrap();
+    assert_eq!(store.register_canonical_batch(&batch, &[]).unwrap(), first);
+    batch.samples[0].value = Some(ObservationValue::RainMm(2.0));
+    store.register_canonical_batch(&batch, &[]).unwrap();
+    assert!(objects.join(format!("{label}-3.nc")).is_file());
+    assert_eq!(
+        std::fs::read(objects.join(format!("{label}-2.nc"))).unwrap(),
+        original
+    );
+    assert_eq!(std::fs::read(&occupied).unwrap(), b"pre-existing file");
+    let selection = ObservationSelection {
+        provider_codes: vec![],
+        station_ids: vec!["s".into()],
+    };
+    let axis = IntervalAxis {
+        time_zone: "UTC".into(),
+        bounds: vec![TimeInterval {
+            start: at - chrono::Duration::hours(1),
+            end: at,
+        }],
+    };
+    let read = |store: &ObservationStore| {
+        store
+            .read_selection(&selection, &axis, &[])
+            .unwrap()
+            .0
+            .samples
+    };
+    assert_eq!(
+        read(&ObservationStore::open_revision(&path, first).unwrap())[0].value,
+        Some(ObservationValue::RainMm(1.0))
+    );
+    assert_eq!(read(&store)[0].value, Some(ObservationValue::RainMm(2.0)));
+    std::fs::remove_file(objects.join(format!("{label}-2.nc"))).unwrap();
+    store
+        .register_canonical_batch(
+            &ObservationBatch {
+                series: vec![series("rain_a", "rain", "mm", Some(3600))],
+                samples: vec![ObservationSample {
+                    series_id: "rain_a".into(),
+                    observed_at: at,
+                    value: Some(ObservationValue::RainMm(3.0)),
+                }],
+                ..Default::default()
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(objects.join(format!("{label}-4.nc")).is_file());
+    assert!(!objects.join(format!("{label}-2.nc")).exists());
+    assert!(
+        ObservationStore::open_revision(&path, first)
+            .unwrap()
+            .read_selection(&selection, &axis, &[])
+            .is_err()
+    );
+}
+
+#[test]
 fn integer_levels_null_and_atomic_rollback() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("observations");

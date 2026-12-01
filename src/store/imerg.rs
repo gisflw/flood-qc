@@ -188,3 +188,119 @@ pub fn registered_imerg_choices(workspace: &Path) -> Result<Vec<String>, String>
     choices.sort();
     Ok(choices)
 }
+pub(crate) fn imerg_member(index: usize) -> std::path::PathBuf {
+    Path::new("sources/imerg").join(format!("day-{}.nc", index + 1))
+}
+
+pub(crate) fn captured_imerg_members(root: &Path, ids: &[String]) -> Result<Vec<PathBuf>, String> {
+    let snapshot_root = root
+        .ancestors()
+        .find(|parent| parent.join("sources/datasets.sqlite").is_file())
+        .ok_or("captured IMERG dataset catalog is unavailable")?;
+    let prefix = root
+        .strip_prefix(snapshot_root)
+        .map_err(|e| e.to_string())?;
+    let members =
+        super::file_catalog::snapshot_members(&snapshot_root.join("sources/datasets.sqlite"))?;
+    ids.iter()
+        .map(|id| {
+            let mut selected = members.iter().filter(|(path, object)| {
+                object.object_id == *id
+                    && object.collection == "observed"
+                    && object.metadata.kind == "imerg_day"
+                    && path
+                        .strip_prefix(prefix)
+                        .is_ok_and(|p| p.starts_with("sources/imerg"))
+            });
+            let (path, object) = selected
+                .next()
+                .ok_or("selected IMERG day is absent from captured catalog")?;
+            if selected.next().is_some() {
+                return Err("ambiguous captured IMERG member".into());
+            }
+            if digest_file(&snapshot_root.join(path))?
+                != (object.file.sha256.clone(), object.file.size)
+            {
+                return Err("captured IMERG payload differs from catalog".into());
+            }
+            path.strip_prefix(prefix)
+                .map(Path::to_path_buf)
+                .map_err(|e| e.to_string())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod captured_member_tests {
+    use super::*;
+
+    #[test]
+    fn captured_paths_follow_catalog_bindings_for_any_filename_and_scenario() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path();
+        std::fs::create_dir(workspace.join("assets")).unwrap();
+        super::super::ObservationStore::create(&workspace.join("assets/registry.sqlite"), "UTC")
+            .unwrap();
+        // This fixture exercises path/integrity binding, independently of NetCDF decoding.
+        let source = workspace.join("payload");
+        std::fs::write(&source, b"selected immutable payload").unwrap();
+        let object = super::super::file_catalog::register_revision(
+            workspace,
+            &source,
+            "observed",
+            "imerg-day",
+            "nc",
+            super::super::DatasetMetadata {
+                kind: "imerg_day".into(),
+                provider: None,
+                variable: None,
+                units: None,
+                operation_timezone: Some("UTC".into()),
+                first_at: None,
+                last_at: None,
+                sources: vec![],
+            },
+        )
+        .unwrap();
+        for (index, (scope, filename)) in [
+            (Path::new(""), format!("{}.nc", object.object_id)),
+            (Path::new(""), "readable-day.nc".into()),
+            (
+                Path::new("scenario-inputs/rain"),
+                format!("{}.nc", object.object_id),
+            ),
+            (Path::new("scenario-inputs/rain"), "readable-day.nc".into()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let portable = workspace.join(format!("portable-{index}"));
+            let member = scope.join("sources/imerg").join(filename);
+            let payload = portable.join(&member);
+            std::fs::create_dir_all(payload.parent().unwrap()).unwrap();
+            std::fs::copy(&source, &payload).unwrap();
+            super::super::file_catalog::snapshot_objects(
+                workspace,
+                &portable.join("sources/datasets.sqlite"),
+                &[(
+                    member.clone(),
+                    super::super::RegisteredFile {
+                        path: member.clone(),
+                        object: "observed".into(),
+                        member: Some(object.file.path.file_name().unwrap().into()),
+                    },
+                )],
+            )
+            .unwrap();
+            let root = portable.join(scope);
+            assert_eq!(
+                captured_imerg_members(&root, std::slice::from_ref(&object.object_id)).unwrap(),
+                [member.strip_prefix(scope).unwrap()]
+            );
+            std::fs::write(payload, b"changed").unwrap();
+            assert!(
+                captured_imerg_members(&root, std::slice::from_ref(&object.object_id)).is_err()
+            );
+        }
+    }
+}

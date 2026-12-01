@@ -4,6 +4,8 @@ pub use self::geometry::{
     MiniTopology, read_basin_geometry, read_mini_topology, validate_mini_topology,
 };
 mod file_catalog;
+mod file_names;
+pub(crate) use self::imerg::{captured_imerg_members, imerg_member};
 mod forecast;
 pub use self::file_catalog::{
     DatasetMetadata, DatasetObject, DatasetSource, registered_dataset_objects,

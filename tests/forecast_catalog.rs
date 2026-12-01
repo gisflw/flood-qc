@@ -81,6 +81,14 @@ fn revised_forecasts_keep_previous_versions() {
     revised.source_id = format!("{:x}", identity.finalize());
     updated.provenance.source_ids = vec![revised.source_id.clone()];
     let second = c.register_native_force(&src, &revised, &updated).unwrap();
+    assert_eq!(
+        first.native_artifact.file_name().unwrap(),
+        "noaa-gfs-fc-20260720t000000z.nc"
+    );
+    assert_eq!(
+        second.native_artifact.file_name().unwrap(),
+        "noaa-gfs-fc-20260720t000000z-2.nc"
+    );
     assert_ne!(first.asset_id, second.asset_id);
     assert!(first.asset_id.starts_with("noaa-gfs-fc-20260720T000000Z-"));
     assert_eq!(c.asset_choices().unwrap().len(), 2);
@@ -162,6 +170,7 @@ fn canonical_snapshot_contains_native_and_inline_selection() {
     assert_ne!(updated.source_id, asset.source_id);
     assert_eq!(catalog.asset_choices().unwrap().len(), 2);
     assert_eq!(catalog.load_native(&asset.asset_id).unwrap().1.values, [3.]);
+    let first = asset.clone();
     let asset = updated;
     let snapshot = dir.path().join("snapshot");
     let snapshot_catalog = snapshot.join("sources/forecasts");
@@ -180,6 +189,44 @@ fn canonical_snapshot_contains_native_and_inline_selection() {
     )
     .unwrap();
     assert_eq!(reopened.load_native(&asset.asset_id).unwrap().1, native);
+    let receiver_root = dir.path().join("receiver");
+    std::fs::create_dir(&receiver_root).unwrap();
+    let mut receiver = ForecastCatalog::open(
+        &receiver_root,
+        root,
+        std::path::Path::new("assets/objects/forecast"),
+    )
+    .unwrap();
+    native.values[0] = 9.;
+    std::fs::remove_file(&input).unwrap();
+    write_grid_series(&input, &native).unwrap();
+    let occupied = receiver.register_canonical(&input, &metadata).unwrap();
+    let imported = receiver
+        .register_canonical(&dir.path().join(&asset.native_artifact), &metadata)
+        .unwrap();
+    assert_eq!(imported.asset_id, asset.asset_id);
+    assert_ne!(imported.native_artifact, occupied.native_artifact);
+    assert_eq!(
+        receiver.load_native(&occupied.asset_id).unwrap().1.values,
+        [9.]
+    );
+    assert_eq!(
+        receiver.load_native(&imported.asset_id).unwrap().1.values,
+        [5.]
+    );
+    let imported_first = receiver
+        .register_canonical(&dir.path().join(&first.native_artifact), &metadata)
+        .unwrap();
+    assert_eq!(imported_first.asset_id, first.asset_id);
+    assert_ne!(imported_first.native_artifact, first.native_artifact);
+    assert_eq!(
+        receiver
+            .load_native(&imported_first.asset_id)
+            .unwrap()
+            .1
+            .values,
+        [3.]
+    );
 }
 
 #[test]

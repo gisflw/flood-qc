@@ -93,8 +93,13 @@ workspace/
 └── work/                          Disposable preparation, workers and recovery
 ```
 
-Scientific object names are descriptive immutable identities; file checksums
-verify their bytes. Station values and metadata publish through scientific
+Scientific files have descriptive names without checksums or registry revision
+numbers. Station sample names identify their series and time bounds; forecast
+names identify provider, model, product and cycle. A numeric suffix distinguishes
+occupied names without overwriting retained files. The registry maps immutable
+identities to files and records scientific revisions, checksums and byte lengths;
+readers resolve that metadata instead of deriving identity from a filename.
+Station values and metadata publish through scientific
 revisions. Typed SQLite also catalogs flat forecast, observed-grid and model
 objects. Provider originals are temporary; user-supplied import files remain
 untouched. Canonical scientific arrays use NetCDF-4 backed by HDF5. Extra

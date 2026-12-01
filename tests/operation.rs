@@ -616,6 +616,23 @@ fn run_bundle_round_trips_and_regenerates_without_original_sources() {
     fs::remove_file(source.join("forecast.nc")).unwrap();
     let target = source.join("receiver");
     fs::create_dir(&target).unwrap();
+    let mut occupied_grid = native.clone();
+    occupied_grid.values.fill(9.);
+    let occupied_source = target.join("other-forecast.nc");
+    write_grid_series(&occupied_source, &occupied_grid).unwrap();
+    let mut receiver_catalog =
+        ForecastCatalog::open(&target, catalog_path, Path::new("assets/objects/forecast")).unwrap();
+    let occupied_forecast = receiver_catalog
+        .register_canonical(
+            &occupied_source,
+            &CanonicalForecastMetadata {
+                provider: "fixture".into(),
+                model: "native".into(),
+                product: "rain".into(),
+                cycle_utc: time("2026-01-01T02:00:00").and_utc(),
+            },
+        )
+        .unwrap();
     let destination = target.join("saved-run");
     let imported = mgb_ops::import_run_to(&target, &bundle, &destination).unwrap();
     assert_eq!(imported.root, destination);
@@ -656,6 +673,35 @@ fn run_bundle_round_trips_and_regenerates_without_original_sources() {
     assert_eq!(original.timeline, replay.timeline);
     assert_eq!(original.flow, replay.flow);
     assert_eq!(original.raw_level_m, replay.raw_level_m);
+    let restored = receiver_catalog.load_native(&asset.asset_id).unwrap().0;
+    assert_ne!(restored.native_artifact, asset.native_artifact);
+    assert_eq!(
+        receiver_catalog
+            .load_native(&occupied_forecast.asset_id)
+            .unwrap()
+            .1
+            .values,
+        occupied_grid.values
+    );
+    let registered = mgb_ops::store::current_input_root(&target)
+        .unwrap()
+        .unwrap();
+    let saved_again = source.join("receiver-reexport");
+    mgb_ops::store::save_input_set(&registered, &saved_again).unwrap();
+    mgb_ops::store::read_input_set(&saved_again).unwrap();
+    let receiver_again = source.join("second-receiver");
+    fs::create_dir(&receiver_again).unwrap();
+    let replay_again = mgb_ops::app::execute_input_set(
+        &receiver_again,
+        &saved_again,
+        &source.join("engine"),
+        &Default::default(),
+    )
+    .unwrap();
+    let replayed_again =
+        mgb_ops::store::read_result_series(&replay_again.run_root.join(canonical)).unwrap();
+    assert_eq!(original.flow, replayed_again.flow);
+    assert_eq!(original.raw_level_m, replayed_again.raw_level_m);
     fs::write(bundle.join(canonical), b"corrupt").unwrap();
     let other = source.join("other-receiver");
     fs::create_dir(&other).unwrap();
@@ -2307,12 +2353,14 @@ fn registered_imerg_runs_are_pinned_and_exported_for_replay() {
         .unwrap()
         .unwrap();
     for id in [&previous_id, &current_id] {
+        let registered = mgb_ops::store::registered_imerg_path(&source, id).unwrap();
         assert!(
             selected
                 .objects
                 .iter()
                 .any(|object| object.object == "observed"
-                    && object.member.as_deref() == Some(Path::new(&format!("{id}.nc"))))
+                    && object.member.as_deref().and_then(Path::file_name)
+                        == registered.file_name())
         );
     }
     assert!(mgb_ops::store::registered_imerg(&source, &current_id).is_ok());

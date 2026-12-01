@@ -585,6 +585,8 @@ mod tests {
             ],
         };
         let path = register_scalar_station(dir.path(), &data, vec![source.clone()]).unwrap();
+        assert_eq!(path.file_name().unwrap(), "temperature-s.nc");
+        let original_temperature = path.clone();
         assert_eq!(read_scalar_station(&path).unwrap(), data);
         let repeated = register_scalar_station(dir.path(), &data, vec![source.clone()]).unwrap();
         assert_eq!(repeated, path);
@@ -621,6 +623,12 @@ mod tests {
                 .unwrap()
                 .all(|e| e.unwrap().path().is_file())
         );
+        let mut revised_source = source.clone();
+        revised_source.source_id = "corrected-temperature.csv".into();
+        let revised = register_scalar_station(dir.path(), &data, vec![revised_source]).unwrap();
+        assert_eq!(revised.file_name().unwrap(), "temperature-s-2.nc");
+        assert_eq!(read_scalar_station(&original_temperature).unwrap(), data);
+        assert_eq!(read_scalar_station(&revised).unwrap(), data);
         let mut bad = wind;
         bad.samples[0].wind.as_mut().unwrap().direction_degrees = 361.;
         let invalid = register_station_wind(dir.path(), "s", &bad, vec![source]).is_err();

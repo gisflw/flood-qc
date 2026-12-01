@@ -50,6 +50,11 @@ pub struct DatasetObject {
     pub metadata: DatasetMetadata,
 }
 
+pub(super) struct ObjectIdentity<'a> {
+    pub id: &'a str,
+    pub label: &'a str,
+}
+
 fn valid_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 240
@@ -178,7 +183,9 @@ pub(super) fn register_revision(
     metadata: DatasetMetadata,
 ) -> Result<DatasetObject, String> {
     let (sha256, size) = digest_file(source)?;
-    let objects = registered_dataset_objects(workspace)?;
+    let _guard = guard(workspace, true)?;
+    recover(workspace)?;
+    let objects = objects(workspace)?;
     if let Some(existing) = objects.iter().find(|o| {
         o.collection == collection
             && o.file.sha256 == sha256
@@ -197,7 +204,15 @@ pub(super) fn register_revision(
             format!("{base}-r{revision}")
         };
         if objects.iter().all(|o| o.object_id != id) {
-            return register(workspace, source, collection, &id, extension, metadata);
+            return register_expected_locked(
+                workspace,
+                source,
+                collection,
+                ObjectIdentity { id: &id, label },
+                extension,
+                metadata,
+                Some((&sha256, size)),
+            );
         }
         revision = revision.checked_add(1).ok_or("dataset revision overflow")?;
     }
@@ -280,6 +295,9 @@ pub(super) fn recover(workspace: &Path) -> Result<(), String> {
         .iter()
         .any(|object| object.object_id == install.object_id)
         && target.exists()
+        && root.join(&install.staging).join("payload").exists()
+        && same_file::is_same_file(&target, root.join(&install.staging).join("payload"))
+            .map_err(|error| error.to_string())?
     {
         fs::remove_file(target).map_err(|error| error.to_string())?;
     }
@@ -300,6 +318,7 @@ pub(super) fn recover(workspace: &Path) -> Result<(), String> {
     clean_staging(workspace)
 }
 
+#[cfg(test)]
 pub(super) fn register(
     workspace: &Path,
     source: &Path,
@@ -308,17 +327,40 @@ pub(super) fn register(
     extension: &str,
     metadata: DatasetMetadata,
 ) -> Result<DatasetObject, String> {
-    register_expected(workspace, source, collection, id, extension, metadata, None)
+    register_expected(
+        workspace,
+        source,
+        collection,
+        ObjectIdentity { id, label: id },
+        extension,
+        metadata,
+        None,
+    )
 }
 pub(super) fn register_expected(
     workspace: &Path,
     source: &Path,
     collection: &str,
-    id: &str,
+    identity: ObjectIdentity<'_>,
     extension: &str,
     metadata: DatasetMetadata,
     expected: Option<(&str, u64)>,
 ) -> Result<DatasetObject, String> {
+    let _guard = guard(workspace, true)?;
+    register_expected_locked(
+        workspace, source, collection, identity, extension, metadata, expected,
+    )
+}
+fn register_expected_locked(
+    workspace: &Path,
+    source: &Path,
+    collection: &str,
+    identity: ObjectIdentity<'_>,
+    extension: &str,
+    metadata: DatasetMetadata,
+    expected: Option<(&str, u64)>,
+) -> Result<DatasetObject, String> {
+    let ObjectIdentity { id, label } = identity;
     if !valid_name(id)
         || !valid_name(extension)
         || !["model", "observed"].contains(&collection)
@@ -337,7 +379,6 @@ pub(super) fn register_expected(
     }
     let root = workspace.join("assets/objects").join(collection);
     fs::create_dir_all(&root).map_err(|error| error.to_string())?;
-    let _guard = guard(workspace, true)?;
     if workspace
         .join("work/.prune-publication.toml")
         .try_exists()
@@ -364,7 +405,6 @@ pub(super) fn register_expected(
         verify(workspace, &existing)?;
         return Ok(existing);
     }
-    let filename = format!("{id}.{extension}");
     let staged = tempfile::Builder::new()
         .prefix(".object-")
         .tempdir_in(&root)
@@ -379,24 +419,34 @@ pub(super) fn register_expected(
         .map_err(|error| error.to_string())?;
     publication_boundary("object_staged");
     let journal = workspace.join("assets/.object-publication.toml");
-    write_draft(
-        &journal,
-        &Install {
-            object_id: id.into(),
-            collection: collection.into(),
-            filename: filename.clone(),
-            staging: staged
-                .path()
-                .file_name()
-                .ok_or("missing object stage")?
-                .to_string_lossy()
-                .into_owned(),
-        },
-    )?;
-    sync_directory(&workspace.join("assets"))?;
-    publication_boundary("object_intent");
+    let reserved = ObservationStore::with_catalog(&database(workspace), false, |connection| {
+        pollster::block_on(super::file_names::registered(connection, collection))
+    })?;
+    let filename = loop {
+        let filename = super::file_names::available(&root, label, extension, &reserved)?;
+        write_draft(
+            &journal,
+            &Install {
+                object_id: id.into(),
+                collection: collection.into(),
+                filename: filename.clone(),
+                staging: staged
+                    .path()
+                    .file_name()
+                    .ok_or("missing object stage")?
+                    .to_string_lossy()
+                    .into_owned(),
+            },
+        )?;
+        sync_directory(&workspace.join("assets"))?;
+        publication_boundary("object_intent");
+        match fs::hard_link(&payload, root.join(&filename)) {
+            Ok(()) => break filename,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    };
     let result = (|| {
-        fs::hard_link(&payload, root.join(&filename)).map_err(|error| error.to_string())?;
         sync_directory(&root)?;
         publication_boundary("object_payload");
         let object = DatasetObject {
@@ -714,6 +764,14 @@ mod publication_tests {
             fs::create_dir(workspace.join("assets")).unwrap();
             ObservationStore::create(&database(workspace), "UTC").unwrap();
             fs::write(workspace.join("source"), b"original model input").unwrap();
+            let occupied = [
+                workspace.join("assets/objects/model/test.hig"),
+                workspace.join("assets/objects/forecast/test-test-fc-20260101t000000z.nc"),
+            ];
+            for path in &occupied {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, b"pre-existing file").unwrap();
+            }
             let grid = crate::store::GridSeries {
                 timeline: crate::store::IntervalAxis {
                     time_zone: "UTC".into(),
@@ -796,6 +854,9 @@ mod publication_tests {
                 fs::read(workspace.join("source")).unwrap(),
                 b"original model input"
             );
+            for path in occupied {
+                assert_eq!(fs::read(path).unwrap(), b"pre-existing file", "{phase}");
+            }
         }
     }
     #[test]
@@ -812,7 +873,10 @@ mod publication_tests {
             workspace,
             &source,
             "model",
-            "test",
+            ObjectIdentity {
+                id: "test",
+                label: "test",
+            },
             "hig",
             metadata(),
             Some((&expected.0, expected.1)),

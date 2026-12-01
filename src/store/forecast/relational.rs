@@ -51,7 +51,7 @@ pub(super) fn record(catalog: &ForecastCatalog, id: &str) -> Result<AssetRecord,
         let mut rows = connection.query("SELECT source_id,registered_at,provider,model,product,cycle_utc,file_name,native_sha256,native_byte_length,source_format,source_sha256,source_byte_length,operation_timezone,valid_from,valid_to,crop_west,crop_south,crop_east,crop_north,grid_resolution FROM forecast_asset WHERE asset_id=?1", [id]).await.map_err(|error| error.to_string())?;
         let row = rows.next().await.map_err(|error| error.to_string())?.ok_or("forecast is not registered")?;
         let filename = string(&row, 6)?;
-        if filename != format!("{id}.nc") { return Err("invalid forecast object filename".into()); }
+        if !super::valid_forecast_filename(&filename) { return Err("invalid forecast object filename".into()); }
         let native_artifact = catalog.root.join(filename);
         let native_sha256 = string(&row, 7)?;
         let native_byte_length = unsigned(&row, 8)?;
@@ -96,7 +96,12 @@ pub(super) fn insert(
         ForecastNormalization::Canonical(_) => grid.grid.requested_bbox,
         ForecastNormalization::Grib(value) => value.crop_bbox,
     };
-    let native_filename = format!("{}.nc", record.asset_id);
+    let native_filename = record
+        .native_artifact
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| super::valid_forecast_filename(name))
+        .ok_or_else(|| invalid("invalid forecast object filename"))?;
     let values = vec![
         text(&record.asset_id),
         text(&record.source_id),
@@ -105,7 +110,7 @@ pub(super) fn insert(
         text(&record.model),
         text(&record.product),
         text(&record.cycle_utc),
-        text(&native_filename),
+        text(native_filename),
         text(&record.native_sha256),
         Value::Integer(
             i64::try_from(record.native_byte_length).map_err(|error| invalid(error.to_string()))?,

@@ -1380,15 +1380,17 @@ fn capture_imerg(
     };
     let directory = stage.join("sources/imerg");
     fs::create_dir_all(&directory).map_err(|e| source_error(stage, e))?;
-    for id in object_ids {
+    for (index, id) in object_ids.iter().enumerate() {
         let source = crate::store::registered_imerg_path(workspace, id)
             .map_err(|e| source_error(workspace, e))?;
-        copy_staged_tree(&source, &directory.join(format!("{id}.nc")))
+        copy_staged_tree(&source, &stage.join(crate::store::imerg_member(index)))
             .map_err(|e| source_error(&source, e))?;
     }
-    load_captured_imerg(
+    read_imerg_members(
         stage,
-        accepted.document.observed.historical_rainfall.clone(),
+        &(0..object_ids.len())
+            .map(crate::store::imerg_member)
+            .collect::<Vec<_>>(),
         accepted,
     )
 }
@@ -1397,10 +1399,19 @@ fn load_captured_imerg(
     selection: super::HistoricalRainfall,
     accepted: &ValidatedRequest,
 ) -> Result<Option<crate::store::GridSeries>, OperationError> {
-    use chrono::TimeZone;
     let super::HistoricalRainfall::Imerg { object_ids } = selection else {
         return Ok(None);
     };
+    let members = crate::store::captured_imerg_members(root, &object_ids)
+        .map_err(|e| source_error(root, e))?;
+    read_imerg_members(root, &members, accepted)
+}
+fn read_imerg_members(
+    root: &Path,
+    members: &[PathBuf],
+    accepted: &ValidatedRequest,
+) -> Result<Option<crate::store::GridSeries>, OperationError> {
+    use chrono::TimeZone;
     let zone: chrono_tz::Tz = accepted
         .document
         .time_zone
@@ -1408,8 +1419,8 @@ fn load_captured_imerg(
         .map_err(|e| source_error(root, e))?;
     let mut combined: Option<crate::store::GridSeries> = None;
     let mut frames = std::collections::BTreeMap::new();
-    for id in object_ids {
-        let path = root.join("sources/imerg").join(format!("{id}.nc"));
+    for member in members {
+        let path = root.join(member);
         let native = crate::store::read_grid_series(&path).map_err(|e| source_error(&path, e))?;
         if native.timeline.time_zone != "UTC" || native.timeline.bounds.len() != 24 {
             return Err(source_error(

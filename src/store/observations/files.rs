@@ -116,7 +116,15 @@ fn recover_one(database: &Path, directory: &Path, journal: &Path) -> Result<(), 
             Ok::<_, ObservationError>(rows.next().await.map_err(io_error)?.is_some())
         })?;
         if !committed {
-            match fs::remove_file(directory.join(format!("{id}.nc"))) {
+            let target = directory.join(format!("{id}.nc"));
+            let staged = directory.join(&pending.staging).join(format!("{id}.nc"));
+            if !target.exists()
+                || !staged.exists()
+                || !same_file::is_same_file(&target, &staged).map_err(io_error)?
+            {
+                continue;
+            }
+            match fs::remove_file(target) {
                 Ok(()) => (),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
                 Err(e) => return Err(io_error(e)),

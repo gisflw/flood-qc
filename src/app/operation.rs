@@ -480,14 +480,17 @@ fn validate_recipe(
                 return Err("scenario base must name an earlier scenario".into());
             }
             if let Some(asset) = &scenario.asset_id {
+                let catalog = crate::store::ForecastCatalog::open_read_only(
+                    root,
+                    Path::new("sources/forecasts/registry.sqlite"),
+                )
+                .map_err(|e| e.to_string())?;
+                let path = catalog.native_path(asset).map_err(|e| e.to_string())?;
                 if asset.is_empty()
                     || !asset
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-                    || !root
-                        .join("sources/forecasts/objects/forecast")
-                        .join(format!("{asset}.nc"))
-                        .is_file()
+                    || !root.join(path).is_file()
                 {
                     return Err("invalid frozen forecast selection".into());
                 }

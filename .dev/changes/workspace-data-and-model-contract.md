@@ -170,6 +170,27 @@ This is not a claim of one HDF5 implementation throughout the resolved graph.
 The current contracts establish no classic CDF-1/2/5 input requirement; those
 formats are outside this HDF5-backed canonical profile.
 
+### Readable scientific filenames
+
+The [workspace filename policy](../../docs/contracts/workspace.md#operating-layout)
+is implemented across station batches, generic observed datasets, model inputs,
+forecast publication and portable captures. Checksums and scientific revisions
+remain registry metadata. Existing object identities remain stable while the
+catalog records readable file locations. Registration reuses verified inputs and
+allocates collision suffixes only when a name is occupied.
+
+Forecast recovery, snapshots, pruning and receiver registration resolve the
+catalogued filename. New portable IMERG members follow selection order instead
+of using object IDs as filenames; retained reads resolve their catalog bindings
+without filename-format dispatch, including per-scenario paths. Station
+publication is create-only; recovery
+removes an uncommitted payload only when it is the staged file, preserving an
+unrelated file that occupied the requested name.
+
+Validation of this follow-up is pending. Preserved workspaces remain untouched;
+the earlier regional scientific qualification is not another qualification of
+the new naming and import paths. No storage converter or migration is added.
+
 ### Other dependencies in the Rust consolidation follow-up
 
 The [dependency rules and existing deviations](../../docs/contracts/rules-exceptions.md#existing-deviations-without-approval)

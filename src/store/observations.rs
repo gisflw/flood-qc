@@ -729,6 +729,10 @@ impl ObservationStore {
             None
         };
         let mut records = Vec::new();
+        let database = Db::open(&self.path, false)?;
+        let reserved =
+            pollster::block_on(super::file_names::registered(&database.conn, "observed"))
+                .map_err(io_error)?;
         for (series_id, mut samples) in rows {
             samples.sort_by_key(|s| s.observed_at);
             let series = meta
@@ -750,48 +754,60 @@ impl ObservationStore {
                     })
                     .take(80)
                     .collect();
-                let mut random = [0u8; 8];
-                getrandom::fill(&mut random).map_err(io_error)?;
-                let suffix: String = random.iter().map(|v| format!("{v:02x}")).collect();
-                let object_id = format!("{label}-r{revision}-{suffix}");
-                let staging = installation
-                    .as_ref()
-                    .expect("nonempty sample installation")
-                    .staging_path(&object_id);
-                super::station_netcdf::write_station_samples(
-                    &staging,
-                    &series_id,
-                    &series.variable,
-                    timezone,
-                    batch,
-                )
-                .map_err(io_error)?;
-                let (sha256, byte_length) = super::digest_file(&staging).map_err(io_error)?;
-                File::open(&staging)
-                    .and_then(|f| f.sync_all())
+                let label = format!(
+                    "{label}-{}-{}",
+                    batch[0].observed_at.format("%Y%m%dT%H%M%S"),
+                    batch[batch.len() - 1].observed_at.format("%Y%m%dT%H%M%S")
+                );
+                loop {
+                    let filename =
+                        super::file_names::available(&directory, &label, "nc", &reserved)
+                            .map_err(io_error)?;
+                    let object_id = filename
+                        .strip_suffix(".nc")
+                        .expect("station extension")
+                        .to_owned();
+                    let staging = installation
+                        .as_ref()
+                        .expect("nonempty sample installation")
+                        .staging_path(&object_id);
+                    super::station_netcdf::write_station_samples(
+                        &staging,
+                        &series_id,
+                        &series.variable,
+                        timezone,
+                        batch,
+                    )
                     .map_err(io_error)?;
-                let installed = directory.join(format!("{object_id}.nc"));
-                if installed.exists() {
-                    return Err(error("observation object identity collision"));
+                    let (sha256, byte_length) = super::digest_file(&staging).map_err(io_error)?;
+                    File::open(&staging)
+                        .and_then(|f| f.sync_all())
+                        .map_err(io_error)?;
+                    let installed = directory.join(format!("{object_id}.nc"));
+                    installation
+                        .as_mut()
+                        .expect("nonempty sample installation")
+                        .before_install(&object_id)?;
+                    match fs::hard_link(&staging, &installed) {
+                        Ok(()) => (),
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(error) => return Err(io_error(error)),
+                    }
+                    super::sync_directory(&directory).map_err(io_error)?;
+                    #[cfg(test)]
+                    crash_at_revision(revision, "file");
+                    records.push(relational::DatasetRecord {
+                        object_id,
+                        series_id: series_id.clone(),
+                        variable: series.variable.clone(),
+                        first: batch[0].observed_at,
+                        last: batch[batch.len() - 1].observed_at,
+                        revision,
+                        sha256,
+                        byte_length,
+                    });
+                    break;
                 }
-                installation
-                    .as_mut()
-                    .expect("nonempty sample installation")
-                    .before_install(&object_id)?;
-                fs::rename(&staging, &installed).map_err(io_error)?;
-                super::sync_directory(&directory).map_err(io_error)?;
-                #[cfg(test)]
-                crash_at_revision(revision, "file");
-                records.push(relational::DatasetRecord {
-                    object_id,
-                    series_id: series_id.clone(),
-                    variable: series.variable.clone(),
-                    first: batch[0].observed_at,
-                    last: batch[batch.len() - 1].observed_at,
-                    revision,
-                    sha256,
-                    byte_length,
-                });
             }
         }
         Ok((records, installation))

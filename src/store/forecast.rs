@@ -85,6 +85,13 @@ fn forecast_asset_id(identity: &ForecastIdentity, source_id: &str) -> Result<Str
             .map_err(|e| invalid(e.to_string()))?,
     );
     digest.update(source_id.as_bytes());
+    Ok(format!(
+        "{}-{:x}",
+        forecast_label(identity)?,
+        digest.finalize()
+    ))
+}
+fn forecast_label(identity: &ForecastIdentity) -> Result<String, StoreError> {
     let label = |key: &str| -> Result<String, StoreError> {
         let text = match key {
             "provider" => &identity.provider,
@@ -114,12 +121,11 @@ fn forecast_asset_id(identity: &ForecastIdentity, source_id: &str) -> Result<Str
         .with_timezone(&Utc)
         .format("%Y%m%dT%H%M%SZ");
     Ok(format!(
-        "{}-{}-{}-{}-{:x}",
+        "{}-{}-{}-{}",
         label("provider")?,
         label("model")?,
         label("product")?,
         cycle,
-        digest.finalize()
     ))
 }
 fn valid_asset_id(id: &str) -> bool {
@@ -128,6 +134,9 @@ fn valid_asset_id(id: &str) -> bool {
         && id.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'T' || b == b'Z'
         })
+}
+pub(super) fn valid_forecast_filename(filename: &str) -> bool {
+    filename.strip_suffix(".nc").is_some_and(valid_asset_id)
 }
 fn logical_identity(
     provider: &str,
@@ -387,6 +396,7 @@ struct AssetRecord {
 #[serde(deny_unknown_fields)]
 struct ForecastInstall {
     asset_id: String,
+    filename: String,
     staging: String,
 }
 
@@ -582,16 +592,22 @@ impl ForecastCatalog {
         }
         let intent: ForecastInstall = super::read_draft(&path).map_err(StoreError::Integrity)?;
         if !valid_asset_id(&intent.asset_id)
+            || !valid_forecast_filename(&intent.filename)
             || !intent.staging.starts_with(".forecast-")
             || Path::new(&intent.staging).components().count() != 1
         {
             return Err(invalid("invalid forecast installation intent"));
         }
         let root = self.workspace.join(&self.root);
-        let target = root.join(format!("{}.nc", intent.asset_id));
+        let target = root.join(&intent.filename);
         let committed =
             relational::ids(&self.workspace.join(&self.database))?.contains(&intent.asset_id);
-        if !committed && target.exists() {
+        let payload = root.join(&intent.staging).join("native.nc");
+        if !committed
+            && target.exists()
+            && payload.exists()
+            && same_file::is_same_file(&target, &payload)?
+        {
             fs::remove_file(target)?;
         }
         let stage = root.join(intent.staging);
@@ -635,6 +651,13 @@ impl ForecastCatalog {
     pub(crate) fn check_native_available(&self, id: &str) -> Result<(), StoreError> {
         let _guard = self.access_lock(false)?;
         self.check_native_available_unlocked(id)
+    }
+    pub(super) fn native_path_unlocked(&self, id: &str) -> Result<PathBuf, StoreError> {
+        Ok(self.record(id)?.native_artifact)
+    }
+    pub(crate) fn native_path(&self, id: &str) -> Result<PathBuf, StoreError> {
+        let _guard = self.access_lock(false)?;
+        self.native_path_unlocked(id)
     }
     pub(super) fn check_native_available_unlocked(&self, id: &str) -> Result<(), StoreError> {
         let record = self.record(id)?;
@@ -727,9 +750,21 @@ impl ForecastCatalog {
             ));
         }
 
-        record.native_artifact = self.root.join(format!("{}.nc", record.asset_id));
+        let reserved = super::ObservationStore::with_catalog(&database, false, |connection| {
+            pollster::block_on(super::file_names::registered(connection, "forecast"))
+        })
+        .map_err(StoreError::Integrity)?;
+        let filename = super::file_names::available(
+            &root,
+            &forecast_label(&record.logical_identity)?,
+            "nc",
+            &reserved,
+        )
+        .map_err(StoreError::Integrity)?;
+        record.native_artifact = self.root.join(&filename);
         let intent = ForecastInstall {
             asset_id: record.asset_id.clone(),
+            filename,
             staging: stage
                 .path()
                 .file_name()
@@ -910,9 +945,8 @@ impl ForecastCatalog {
         asset_id: &str,
     ) -> Result<(ForecastAsset, GridSeries), StoreError> {
         let r = self.record(asset_id)?;
-        if r.native_artifact != self.root.join(format!("{asset_id}.nc"))
-            || digest(&resolve(&self.workspace, &r.native_artifact)?)?
-                != (r.native_sha256.clone(), r.native_byte_length)
+        if digest(&resolve(&self.workspace, &r.native_artifact)?)?
+            != (r.native_sha256.clone(), r.native_byte_length)
         {
             return Err(StoreError::Integrity(
                 "native forecast digest mismatch".into(),
@@ -1048,6 +1082,14 @@ impl ForecastCatalog {
         destination: &Path,
         selections: &[ForecastSnapshotSelection],
     ) -> Result<Vec<(ForecastAsset, GridSeries)>, StoreError> {
+        self.snapshot_selected_named(destination, selections, &std::collections::BTreeMap::new())
+    }
+    pub(crate) fn snapshot_selected_named(
+        &self,
+        destination: &Path,
+        selections: &[ForecastSnapshotSelection],
+        filenames: &std::collections::BTreeMap<String, PathBuf>,
+    ) -> Result<Vec<(ForecastAsset, GridSeries)>, StoreError> {
         let _objects =
             super::input_sets::input_read_lock(&self.workspace).map_err(StoreError::Integrity)?;
         let _guard = self.access_lock(false)?;
@@ -1066,9 +1108,22 @@ impl ForecastCatalog {
                 super::ObservationStore::create(&database, &native.timeline.time_zone)
                     .map_err(|error| invalid(error.to_string()))?;
             }
-            let target = destination
-                .join("objects/forecast")
-                .join(format!("{}.nc", asset.asset_id));
+            let filename = filenames
+                .get(&asset.asset_id)
+                .map(PathBuf::as_path)
+                .unwrap_or(Path::new(
+                    asset
+                        .native_artifact
+                        .file_name()
+                        .ok_or_else(|| invalid("missing forecast filename"))?,
+                ));
+            if filename
+                .to_str()
+                .is_none_or(|name| !valid_forecast_filename(name))
+            {
+                return Err(invalid("invalid snapshot forecast filename"));
+            }
+            let target = destination.join("objects/forecast").join(filename);
             if !target.exists() {
                 copy_source(&self.workspace.join(&asset.native_artifact), &target)?;
             }
@@ -1076,8 +1131,7 @@ impl ForecastCatalog {
                 return Err(StoreError::Integrity("snapshot forecast changed".into()));
             }
             if !relational::ids(&database)?.contains(&asset.asset_id) {
-                record.native_artifact =
-                    Path::new("objects/forecast").join(format!("{}.nc", asset.asset_id));
+                record.native_artifact = Path::new("objects/forecast").join(filename);
                 relational::insert(&database, &record, &native)?;
             }
             self.selected_provenance(&asset, &mut native)?;

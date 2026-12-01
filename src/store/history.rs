@@ -423,7 +423,9 @@ pub(crate) fn prune_history(
         catalog
             .check_native_available_unlocked(&choice.asset_id)
             .map_err(|error| error.to_string())?;
-        let relative = Path::new("assets/objects/forecast").join(format!("{}.nc", choice.asset_id));
+        let relative = catalog
+            .native_path_unlocked(&choice.asset_id)
+            .map_err(|e| e.to_string())?;
         registered.insert(relative.clone());
         let created = chrono::DateTime::parse_from_rfc3339(&choice.registered_at)
             .map_err(|error| error.to_string())?

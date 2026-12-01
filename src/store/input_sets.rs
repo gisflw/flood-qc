@@ -200,6 +200,7 @@ fn register_files(
         std::collections::BTreeMap::new()
     };
     let mut imported = std::collections::BTreeMap::new();
+    let mut forecast_files = std::collections::BTreeMap::new();
     for (path, object) in &portable {
         let member = manifest
             .files
@@ -233,7 +234,15 @@ fn register_files(
             workspace,
             &input_member(source, manifest, member)?,
             &object.collection,
-            &object.object_id,
+            super::file_catalog::ObjectIdentity {
+                id: &object.object_id,
+                label: object
+                    .file
+                    .path
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .ok_or("missing dataset filename")?,
+            },
             extension,
             object.metadata,
             Some((&member.sha256, member.size)),
@@ -262,6 +271,12 @@ fn register_files(
         target
             .import_selected(&origin, &ids)
             .map_err(|error| error.to_string())?;
+        for id in &ids {
+            forecast_files.insert(
+                origin.native_path(id).map_err(|e| e.to_string())?,
+                target.native_path(id).map_err(|e| e.to_string())?,
+            );
+        }
     }
     for (id, child) in &manifest.recipe.scenario_inputs {
         let child_root = source.join("scenario-inputs").join(id);
@@ -291,6 +306,19 @@ fn register_files(
                         .collect::<Vec<_>>(),
                 )
                 .map_err(|e| e.to_string())?;
+            for asset in child
+                .document
+                .scenarios
+                .iter()
+                .filter_map(|s| s.asset_id.as_ref())
+            {
+                forecast_files.insert(
+                    Path::new("scenario-inputs")
+                        .join(id)
+                        .join(origin.native_path(asset).map_err(|e| e.to_string())?),
+                    target.native_path(asset).map_err(|e| e.to_string())?,
+                );
+            }
         }
     }
     manifest
@@ -318,23 +346,53 @@ fn register_files(
             continue;
         }
         let local = local_member(&file.path);
-        if let Ok(relative) = local.strip_prefix("sources/forecasts/objects/forecast") {
-            let existing = workspace.join("assets/objects/forecast").join(relative);
-            if super::digest_file(&existing)? != (file.sha256.clone(), file.size) {
+        if local.starts_with("sources/forecasts/objects/forecast") {
+            let relative = forecast_files
+                .get(&file.path)
+                .ok_or("forecast payload is absent from selected catalog")?;
+            if super::digest_file(&workspace.join(relative))? != (file.sha256.clone(), file.size) {
                 return Err("forecast input differs from canonical registration".into());
             }
             objects.push(RegisteredFile {
                 path: file.path.clone(),
                 object: "forecast".into(),
-                member: Some(relative.to_path_buf()),
+                member: Some(
+                    relative
+                        .file_name()
+                        .ok_or("missing forecast filename")?
+                        .into(),
+                ),
             });
             continue;
         }
-        if let Ok(relative) = local.strip_prefix("sources/imerg") {
-            let id = relative
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .ok_or("invalid observed grid identity")?;
+        if local.starts_with("sources/imerg") {
+            let recipe = if file.path.starts_with("scenario-inputs") {
+                let scenario = file
+                    .path
+                    .iter()
+                    .nth(1)
+                    .and_then(|s| s.to_str())
+                    .ok_or("missing input scenario")?;
+                manifest
+                    .recipe
+                    .scenario_inputs
+                    .get(scenario)
+                    .ok_or("missing scenario recipe")?
+                    .as_ref()
+            } else {
+                &manifest.recipe
+            };
+            let super::HistoricalRainfall::Imerg { object_ids } =
+                &recipe.document.observed.historical_rainfall
+            else {
+                return Err("observed grid is absent from recipe".into());
+            };
+            let id = object_ids
+                .iter()
+                .enumerate()
+                .find(|(index, _)| super::imerg_member(*index) == local)
+                .map(|(_, id)| id)
+                .ok_or("observed grid is absent from recipe")?;
             let existing = super::registered_imerg_path(workspace, id)?;
             if super::digest_file(&existing)? != (file.sha256.clone(), file.size) {
                 return Err("observed grid differs from registration".into());
@@ -405,11 +463,14 @@ fn register_files(
                 .and_then(|extension| extension.to_str())
                 .unwrap_or("dat")
         };
-        let stored = super::file_catalog::register(
+        let stored = super::file_catalog::register_expected(
             workspace,
             &src,
             "model",
-            &id,
+            super::file_catalog::ObjectIdentity {
+                id: &id,
+                label: &label,
+            },
             extension,
             super::DatasetMetadata {
                 kind: "model_input".into(),
@@ -421,6 +482,7 @@ fn register_files(
                 last_at: None,
                 sources: Vec::new(),
             },
+            None,
         )?;
         objects.push(RegisteredFile {
             path: file.path.clone(),
@@ -844,6 +906,14 @@ fn snapshot_forecasts(
     manifest: &InputSetManifest,
     destination: &Path,
 ) -> Result<(), String> {
+    snapshot_forecasts_at(root, manifest, destination, Path::new(""))
+}
+fn snapshot_forecasts_at(
+    root: &Path,
+    manifest: &InputSetManifest,
+    destination: &Path,
+    prefix: &Path,
+) -> Result<(), String> {
     for (id, child) in &manifest.recipe.scenario_inputs {
         let mut selected = manifest.clone();
         selected.recipe = child.as_ref().clone();
@@ -853,10 +923,11 @@ fn snapshot_forecasts(
         } else {
             root.to_path_buf()
         };
-        snapshot_forecasts(
+        snapshot_forecasts_at(
             &child_source,
             &selected,
             &destination.join("scenario-inputs").join(id),
+            &prefix.join("scenario-inputs").join(id),
         )?;
     }
     if manifest.recipe.observation_registry_id.is_none()
@@ -897,12 +968,34 @@ fn snapshot_forecasts(
     };
     let source = super::ForecastCatalog::open_read_only(&workspace, &catalog)
         .map_err(|error| error.to_string())?;
+    let mut filenames = std::collections::BTreeMap::new();
+    for id in &ids {
+        let native = source.native_path(id).map_err(|e| e.to_string())?;
+        if let Some(member) = manifest.objects.iter().find(|member| {
+            member.object == "forecast"
+                && member.member.as_ref().and_then(|p| p.file_name()) == native.file_name()
+                && member
+                    .path
+                    .strip_prefix(prefix)
+                    .is_ok_and(|p| p.starts_with("sources/forecasts/objects/forecast"))
+        }) {
+            filenames.insert(
+                id.clone(),
+                member
+                    .path
+                    .file_name()
+                    .ok_or("missing forecast member name")?
+                    .into(),
+            );
+        }
+    }
     source
-        .snapshot_selected_values(
+        .snapshot_selected_named(
             &destination.join("sources/forecasts"),
             &ids.into_iter()
                 .map(|asset_id| super::ForecastSnapshotSelection { asset_id })
                 .collect::<Vec<_>>(),
+            &filenames,
         )
         .map_err(|error| error.to_string())?;
     Ok(())
