@@ -53,6 +53,24 @@ future provider-specific integrations, new interpolation recipes and forcing
 remain outside this plan. Existing frozen expectations were preserved, including
 the documented historical execution-environment discrepancy.
 
+## Review acceptance gaps
+
+Two correctness gaps remain from the current branch review:
+
+- Initial run-ID reservation creates `runs/<id>.toml` before writing and
+  syncing its contents. Interruption or a write failure can leave an incomplete
+  record which subsequent cache recovery cannot parse, blocking execution and
+  pruning. Publish the initial record atomically and qualify interruption before
+  its contents become durable. The existing reservation test covers only a
+  fully written record. A disposable empty-record probe reproduced pruning's
+  parse failure.
+- Canonical observation registration replaces revised rainfall samples without
+  invalidating their previous automatic QC flags. A corrected BNDMET rain value
+  can therefore remain excluded in observation review until preparation refreshes
+  QC. Clear flags for changed samples while preserving historical revisions and
+  qualify corrected-value review before preparation. This finding follows the
+  registration and review code paths; a dedicated reproduction remains pending.
+
 ## Canonical intake and publication
 
 All intake follows acquisition, normalization and automatic registration.
