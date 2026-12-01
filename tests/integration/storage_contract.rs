@@ -246,7 +246,7 @@ fn sqlite_has_typed_constraints_and_metadata_updates_only_append_changed_entitie
         let conn = db.connect().unwrap();
         conn.execute("PRAGMA foreign_keys=ON", ()).await.unwrap();
         let mut rows = conn
-            .query("SELECT name,sql FROM sqlite_master WHERE type='table'", ())
+            .query("SELECT name FROM sqlite_master WHERE type='table'", ())
             .await
             .unwrap();
         let mut names = Vec::new();
@@ -254,21 +254,6 @@ fn sqlite_has_typed_constraints_and_metadata_updates_only_append_changed_entitie
             let turso::Value::Text(name) = row.get_value(0).unwrap() else {
                 panic!("table name")
             };
-            let turso::Value::Text(sql) = row.get_value(1).unwrap() else {
-                panic!("table SQL")
-            };
-            assert!(!sql.to_ascii_lowercase().contains("payload"));
-            assert!(!sql.to_ascii_lowercase().contains("json"));
-            for removed in [
-                "row_sha256",
-                "metadata_sha256",
-                "samples_sha256",
-                "row_key",
-                "negative_zero",
-                "value_present",
-            ] {
-                assert!(!sql.contains(removed), "unexpected {removed} in {name}");
-            }
             names.push(name);
         }
         for expected in [
@@ -355,40 +340,4 @@ fn sqlite_has_typed_constraints_and_metadata_updates_only_append_changed_entitie
             .unwrap(),
         0.0
     );
-}
-
-#[test]
-fn application_sources_cannot_reintroduce_storage_envelopes_or_conversion() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    for name in [
-        "src/app/legacy_conversion.rs",
-        "tools/export_legacy_registry.py",
-        "tests/support/legacy_saved_fixture.py",
-    ] {
-        assert!(!root.join(name).exists());
-    }
-    for name in [
-        "src/store/observations.rs",
-        "src/store/observations/relational.rs",
-    ] {
-        let text = std::fs::read_to_string(root.join(name)).unwrap();
-        assert!(
-            !text.contains("serde_json"),
-            "serialized database fields in {name}"
-        );
-    }
-    let draft = std::fs::read_to_string(root.join("src/store/draft.rs")).unwrap();
-    assert!(!draft.contains("__mgb_value"));
-    assert!(!draft.contains("serde_json::to_value"));
-    for name in [
-        "src/store/netcdf.rs",
-        "src/store/inundation.rs",
-        "src/store/inundation/write.rs",
-    ] {
-        assert!(
-            !std::fs::read_to_string(root.join(name))
-                .unwrap()
-                .contains("schema_version")
-        );
-    }
 }

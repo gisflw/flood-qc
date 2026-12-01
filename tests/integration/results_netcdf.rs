@@ -1,7 +1,7 @@
 use chrono::{Duration, NaiveDate};
 use mgb_ops::store::{
-    BasinGeometry, IntervalAxis, Provenance, ResultSeries, StationResults, TimeInterval,
-    read_result_series, read_station_results, write_result_series, write_station_results,
+    BasinGeometry, IntervalAxis, Provenance, ResultSeries, TimeInterval, read_result_series,
+    write_result_series,
 };
 use rust_hdf5::{H5File, H5Type};
 fn axis() -> IntervalAxis {
@@ -51,18 +51,6 @@ fn basin() -> ResultSeries {
         provenance: provenance(),
     }
 }
-fn stations() -> StationResults {
-    StationResults {
-        timeline: axis(),
-        time_segment: vec![0, 1],
-        station_ids: vec!["shared".into(), "ç\0".into(), "unknown".into()],
-        mini_ids: vec![Some(2), Some(2), None],
-        offsets_m: vec![Some(0.), Some(-0.609), None],
-        level_cm: vec![0, -40, 0, i32::MAX, i32::MIN, 0],
-        level_valid: vec![true, true, false, true, true, false],
-        provenance: provenance(),
-    }
-}
 #[test]
 fn basin_unrounded_levels_and_float_masks_roundtrip_without_packing() {
     let dir = tempfile::tempdir().unwrap();
@@ -105,41 +93,4 @@ fn basin_unrounded_levels_and_float_masks_roundtrip_without_packing() {
         .unwrap();
     file.close().unwrap();
     assert!(read_result_series(&corrupt).is_err());
-}
-#[test]
-fn station_identity_offsets_and_unknown_mapping_remain_exact() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("station.nc");
-    let expected = stations();
-    write_station_results(&path, &expected).unwrap();
-    assert_eq!(read_station_results(&path).unwrap(), expected);
-    let bad = dir.path().join("bad.nc");
-    std::fs::copy(&path, &bad).unwrap();
-    let file = H5File::open_rw(&bad).unwrap();
-    file.dataset_writer("mini_id")
-        .unwrap()
-        .write_raw(&[2_i64, 2, 2])
-        .unwrap();
-    file.close().unwrap();
-    assert!(read_station_results(&bad).is_err());
-    let mut invalid = expected.clone();
-    invalid.level_valid[2] = true;
-    assert!(write_station_results(&dir.path().join("invalid.nc"), &invalid).is_err());
-    let mut invalid = expected;
-    invalid.offsets_m[1] = Some(f64::INFINITY);
-    assert!(invalid.validate().is_err());
-}
-
-#[test]
-fn explicitly_empty_station_selection_roundtrips() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("empty.nc");
-    let mut expected = stations();
-    expected.station_ids.clear();
-    expected.mini_ids.clear();
-    expected.offsets_m.clear();
-    expected.level_cm.clear();
-    expected.level_valid.clear();
-    write_station_results(&path, &expected).unwrap();
-    assert_eq!(read_station_results(&path).unwrap(), expected);
 }

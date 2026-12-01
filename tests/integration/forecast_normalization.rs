@@ -20,19 +20,42 @@ fn request(provider: ForecastProvider) -> NormalizationRequest {
 }
 #[test]
 fn saved_simple_and_ccsds_grib_normalize_two_native_intervals() {
-    for (name, provider) in [
-        ("noaa", ForecastProvider::Noaa),
-        ("ecmwf", ForecastProvider::Ecmwf),
+    for (name, provider, unit_factor, tolerance) in [
+        ("noaa", ForecastProvider::Noaa, 1.0, 2_f64.powi(-16)),
+        ("ecmwf", ForecastProvider::Ecmwf, 1000.0, 1e-6),
     ] {
         let file = format!("tests/fixtures/forecast/{name}.grib2");
         let result = normalize_saved_forecast(Path::new(&file), &request(provider)).unwrap();
-        assert_eq!(result.messages.len(), 2);
-        assert_eq!(result.native.timeline.bounds.len(), 2);
-        assert_eq!(result.native.grid.latitudes.len(), 2);
-        assert_eq!(result.native.grid.longitudes.len(), 2);
-        assert_eq!(result.native.values.len(), 8);
+        assert_eq!(result.native.grid.latitudes, [0., 0.25]);
+        assert_eq!(result.native.grid.longitudes, [0., 0.25]);
+        let start = request(provider).cycle_utc.naive_utc();
+        assert_eq!(
+            result.native.timeline.bounds,
+            [
+                mgb_ops::TimeInterval {
+                    start,
+                    end: start + chrono::Duration::hours(3)
+                },
+                mgb_ops::TimeInterval {
+                    start: start + chrono::Duration::hours(3),
+                    end: start + chrono::Duration::hours(6)
+                },
+            ]
+        );
+        // Fixture totals at lead 3 and 6 come from the ecCodes generator.
+        // ECMWF metres become mm; NOAA kg/m² is already mm.
+        // NOAA totals use up to 2^-16 mm packing steps; allow that quantization
+        // when differencing the two independently rounded cumulative fields.
+        let expected = [0.001, 0.002, 0.003, 0.004, 0.002, 0.002, 0.003, 0.004];
+        assert_eq!(result.native.values.len(), expected.len());
         assert!(result.native.valid.iter().all(|v| *v));
-        assert!(result.native.values.iter().all(|v| *v >= 0.));
+        for (actual, expected) in result.native.values.iter().zip(expected) {
+            assert!(
+                (actual - expected * unit_factor).abs() <= tolerance,
+                "{name}: expected {}, got {actual}",
+                expected * unit_factor
+            );
+        }
     }
 }
 #[test]

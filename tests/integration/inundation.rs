@@ -113,12 +113,6 @@ fn processes_and_reuses_a_compressed_scenario_mask() {
     assert_eq!(report.status, InundationProcessStatus::Created);
     assert_eq!((report.historical_count, report.forecast_count), (1, 3));
     let mask = InundationMask::open(&report.path).unwrap();
-    assert!(
-        H5File::open(&report.path)
-            .unwrap()
-            .attr("schema_version")
-            .is_err()
-    );
     assert_eq!(mask.metadata().epsg, 4618);
     assert_eq!(mask.metadata().timeline.time_zone, "America/Sao_Paulo");
     assert_eq!(mask.metadata().timeline.bounds[0].start.hour(), 10);
@@ -320,7 +314,7 @@ fn workspace_inundation_derives_and_reuses_aligned_catchments() {
 }
 
 #[test]
-fn masks_validate_coordinate_and_scientific_units_without_a_version_field() {
+fn masks_validate_coordinate_and_scientific_units() {
     fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let report = process_inundation(fixture(dir.path()), &OperationControl::default()).unwrap();

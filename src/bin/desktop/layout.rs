@@ -285,18 +285,6 @@ impl Layout {
         }
     }
 
-    #[cfg(test)]
-    pub fn is_open(&self, tab: SideTab) -> bool {
-        self.dock.with_tab(tab).is_some()
-    }
-
-    #[cfg(test)]
-    pub fn focused_tab(&self) -> Option<SideTab> {
-        self.focused
-            .and_then(|id| self.dock.group(id))
-            .map(|group| group.active)
-    }
-
     pub fn has_columns(&self) -> bool {
         self.dock.has_columns()
     }

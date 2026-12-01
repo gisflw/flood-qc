@@ -631,7 +631,7 @@ fn event(
 fn series_queries_keep_masks_units_and_detect_stale_sources() {
     use crate::store::{
         BasinGeometry, IntervalAxis, OperationManifest, Provenance, ResultSeries, ScenarioRecord,
-        StationResults, TimeInterval, write_result_series, write_station_results,
+        TimeInterval, write_result_series,
     };
     use chrono::{Duration, NaiveDateTime};
 
@@ -681,20 +681,6 @@ fn series_queries_keep_masks_units_and_detect_stale_sources() {
             raw_level_m: vec![1.2, 1.4],
             raw_level_valid: vec![true, true],
             provenance: provenance.clone(),
-        },
-    )
-    .unwrap();
-    write_station_results(
-        &result_dir.join("station.nc"),
-        &StationResults {
-            timeline,
-            time_segment: vec![0, 1],
-            station_ids: vec!["ana:7".into()],
-            mini_ids: vec![Some(7)],
-            offsets_m: vec![Some(1.0)],
-            level_cm: vec![20, 40],
-            level_valid: vec![true, true],
-            provenance,
         },
     )
     .unwrap();

@@ -13,8 +13,8 @@ use mgb_ops::app::{
 use mgb_ops::store::{
     BasinGeometry, IntervalAxis, LevelReference, ObservationBatch, ObservationSample,
     ObservationSeries, ObservationStore, ObservationValue, OperationManifest, Provenance,
-    ResultSeries, ScenarioRecord, Station, StationOffset, StationResults, TimeInterval,
-    read_map_layers, write_result_series, write_station_results,
+    ResultSeries, ScenarioRecord, Station, StationOffset, TimeInterval, read_map_layers,
+    write_result_series,
 };
 
 fn reference() -> NaiveDateTime {
@@ -98,7 +98,7 @@ fn trial(root: &Path) {
     let scenario = root.join("forecast");
     fs::create_dir_all(&scenario).unwrap();
     let reference = reference();
-    let mut provenance = Provenance {
+    let provenance = Provenance {
         source_ids: vec!["fixture".into()],
         processing: serde_json::json!({
             "reference_time": reference.format("%Y-%m-%dT%H:%M:%S").to_string(),
@@ -135,33 +135,15 @@ fn trial(root: &Path) {
         provenance: provenance.clone(),
     };
     write_result_series(&scenario.join("simulation.nc"), &basin).unwrap();
-    provenance.source_ids = vec!["fixture".into()];
-    let mut station = StationResults {
-        timeline,
-        time_segment,
-        station_ids: vec!["s".into()],
-        mini_ids: vec![Some(1)],
-        offsets_m: vec![Some(0.0)],
-        level_cm,
-        level_valid: vec![true; 48],
-        provenance,
-    };
-    write_station_results(&scenario.join("station.nc"), &station).unwrap();
     let upper = root.join("upper");
     fs::create_dir(&upper).unwrap();
     let mut basin = basin;
     for level in &mut basin.raw_level_m[24..] {
         *level += 0.10;
     }
-    for level in &mut station.level_cm[24..] {
-        *level += 10;
-    }
     basin.raw_level_valid[35] = false;
     basin.raw_level_m[35] = 0.;
-    station.level_valid[35] = false;
-    station.level_cm[35] = 0;
     write_result_series(&upper.join("simulation.nc"), &basin).unwrap();
-    write_station_results(&upper.join("station.nc"), &station).unwrap();
     let mut manifest = OperationManifest {
         preparation_sha256: None,
         state: "completed".into(),

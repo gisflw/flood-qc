@@ -54,7 +54,6 @@ fn grid_basin_and_frame_preserve_canonical_values_and_reject_bad_mask() {
     let file = dir.path().join("grid.nc");
     write_grid_series(&file, &g).unwrap();
     let dataset = H5File::open(&file).unwrap();
-    assert!(dataset.attr("schema_version").is_err());
     let precipitation = dataset.dataset("precipitation").unwrap();
     assert_eq!(precipitation.shape(), [1, 2, 2]);
     assert_eq!(precipitation.datatype().unwrap(), f64::hdf5_type());

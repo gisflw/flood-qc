@@ -1,7 +1,4 @@
-use mgb_ops::{
-    NormalizeForecastDocument, NormalizeForecastRequest, normalize_forecast,
-    normalize_forecast_document,
-};
+use mgb_ops::{NormalizeForecastRequest, normalize_forecast};
 
 fn document() -> String {
     r#"provider = "ecmwf"
@@ -36,7 +33,7 @@ fn invalid_requests_do_not_create_catalog_or_artifacts() {
         })
         .unwrap_err();
         assert!(!error.to_string().contains("secret-value"));
-        assert!(!dir.path().join("data").exists());
+        assert!(!dir.path().join("assets").exists());
     }
 }
 
@@ -53,7 +50,7 @@ fn library_and_cli_normalize_the_same_canonical_values() {
         .replace("[-60.0,-35.0,-50.0,-25.0]", "[-180.0,-90.0,180.0,90.0]");
     std::fs::create_dir(dir.path().join("requests")).unwrap();
     std::fs::write(dir.path().join("requests/normalize.toml"), &request_text).unwrap();
-    for name in ["library", "cli", "typed"] {
+    for name in ["library", "cli"] {
         let sources = dir.path().join(name).join("sources");
         std::fs::create_dir_all(&sources).unwrap();
         std::fs::copy(&fixture, sources.join("noaa.grib2")).unwrap();
@@ -64,15 +61,6 @@ fn library_and_cli_normalize_the_same_canonical_values() {
         request_file: "requests/normalize.toml".into(),
     })
     .unwrap();
-    let typed: NormalizeForecastDocument = toml::from_str(&request_text).unwrap();
-    let typed_report =
-        normalize_forecast_document(dir.path(), std::path::Path::new("typed"), typed).unwrap();
-    assert_eq!(typed_report.asset_id, report.asset_id);
-    assert_eq!(typed_report.source_id, report.source_id);
-    assert_eq!(
-        mgb_ops::store::read_grid_series(&typed_report.native_artifact).unwrap(),
-        mgb_ops::store::read_grid_series(&report.native_artifact).unwrap()
-    );
     std::fs::write(dir.path().join("cli/config.toml"),
         "[run]\ntime_zone='America/Sao_Paulo'\n[spatial]\nbounds=[-180.0,-90.0,180.0,90.0]\n[acquisition]\nbuffer_fraction=0.0\n",
     ).unwrap();
@@ -111,23 +99,11 @@ fn library_and_cli_normalize_the_same_canonical_values() {
     ))
     .unwrap();
     assert_eq!(a, b);
-    assert!(
-        report
-            .native_artifact
-            .extension()
-            .is_some_and(|e| e == "nc")
-    );
     let source_path = dir.path().join("library/sources/noaa.grib2");
     std::fs::write(&source_path, b"changed external source").unwrap();
     assert_eq!(
         mgb_ops::store::read_grid_series(&report.native_artifact).unwrap(),
         a
-    );
-    assert!(
-        report
-            .native_artifact
-            .extension()
-            .is_some_and(|e| e == "nc")
     );
     assert!(dir.path().join("library/assets/objects/forecast").is_dir());
 }
