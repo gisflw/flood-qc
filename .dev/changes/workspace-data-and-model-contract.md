@@ -32,8 +32,8 @@ upstream Terrio contribution.
 | 6. Experiment retention | Explicit API/CLI/desktop/automation choice; flat publication/read leases; durable cache/prune recovery; capture/export | Stale-choice and concurrent-reader checks, subprocess crash boundaries, repeated recovery, prune/replay and portable-input bundle regression |
 | 7. Other variables | BNDMET wind, satellite observations and signed declared scalar station/grid intake | Paired wind and signed temperature fixtures with zero, missingness, bounds/statistics and provenance revisions |
 
-Validation passed with the locked graph: 213 default tests and
-288 desktop-enabled tests, including all 12 architecture checks. Formatting,
+Validation passed with the locked graph: 215 default tests and
+290 desktop-enabled tests, including all 12 architecture checks. Formatting,
 diff whitespace, both default/desktop Clippy checks with warnings denied and
 the explicit desktop development build passed. Seven default and ten desktop
 tests remain explicitly ignored for external references, native qualification
@@ -44,7 +44,7 @@ measurements. Independent scenarios also pass export, deletion of the entire
 original workspace, receiver replay, pruning and another export.
 
 After debug-profile cleanup, both desktop-enabled release binaries built. The
-CLI passed version/help checks and reused the qualified regional mask. Desktop
+CLI passed version/help checks. Desktop
 startup reached window initialization but could not open a window because no
 X11/Wayland display was supplied. Operator graphics hardware and Windows remain
 unverified. No debug build followed cleanup.
@@ -187,9 +187,18 @@ publication is create-only; recovery
 removes an uncommitted payload only when it is the staged file, preserving an
 unrelated file that occupied the requested name.
 
-Validation of this follow-up is pending. Preserved workspaces remain untouched;
-the earlier regional scientific qualification is not another qualification of
-the new naming and import paths. No storage converter or migration is added.
+The required checks passed as recorded in the [delivery status](#delivery-status).
+Fixtures cover occupied and missing catalogued filenames, unchanged intake,
+metadata-only provenance changes and retained station values. Process
+interruption checks preserve pre-existing files at every generic/forecast
+publication boundary. Forecast bundle replay into an occupied receiver, another
+export and a second replay pass. IMERG catalog-binding fixtures cover ID-named
+and arbitrary readable members at root and scenario scopes, rejecting changed
+payloads; the end-to-end IMERG replay also passes.
+
+Preserved workspaces remain untouched. The earlier regional scientific
+qualification was not repeated for this naming follow-up. No storage converter
+or migration is added.
 
 ### Other dependencies in the Rust consolidation follow-up
 
