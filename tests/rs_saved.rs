@@ -343,7 +343,7 @@ asset_id = "{}"
                 .join("results")
                 .join(scenario)
                 .join("flood_source.nc");
-            let flood = terrio::multidim::open(path.to_str().unwrap()).unwrap_or_else(|error| {
+            let flood = rust_hdf5::H5File::open(&path).unwrap_or_else(|error| {
                 let diagnostic =
                     fs::read_to_string(path.with_file_name("flood_source_unavailable.txt"));
                 panic!(
@@ -351,10 +351,17 @@ asset_id = "{}"
                     path.display()
                 );
             });
-            assert_eq!(flood.root.attributes["historical_count"], 241);
-            let depth = flood.array("depth").unwrap();
+            assert_eq!(
+                flood
+                    .attr("historical_count")
+                    .unwrap()
+                    .read_numeric::<i64>()
+                    .unwrap(),
+                241
+            );
+            let depth = flood.dataset("depth").unwrap();
             assert_eq!(depth.shape(), [362, 8649]);
-            let bytes = depth.read().unwrap().bytes;
+            let bytes = depth.read_raw_bytes().unwrap();
             assert_eq!(
                 &bytes[..history_hand.len()],
                 history_hand,
@@ -370,25 +377,19 @@ asset_id = "{}"
 }
 
 fn compare_arrays(actual: &Path, expected: &Path, names: &[&str]) {
-    let actual = terrio::multidim::open(actual.to_str().unwrap()).unwrap();
-    let expected = terrio::multidim::open(expected.to_str().unwrap()).unwrap();
+    let actual = rust_hdf5::H5File::open(actual).unwrap();
+    let expected = rust_hdf5::H5File::open(expected).unwrap();
     for name in names {
-        let actual = actual.array(name).unwrap();
-        let expected = expected.array(name).unwrap();
+        let actual = actual.dataset(name).unwrap();
+        let expected = expected.dataset(name).unwrap();
         assert_eq!(
-            actual.info.data_type, expected.info.data_type,
+            actual.datatype().unwrap(),
+            expected.datatype().unwrap(),
             "{name} type"
         );
-        let actual_shape: Vec<_> = actual.info.dimensions.iter().map(|dim| dim.size).collect();
-        let expected_shape: Vec<_> = expected
-            .info
-            .dimensions
-            .iter()
-            .map(|dim| dim.size)
-            .collect();
-        assert_eq!(actual_shape, expected_shape, "{name} shape");
+        assert_eq!(actual.shape(), expected.shape(), "{name} shape");
         assert!(
-            actual.read().unwrap().bytes == expected.read().unwrap().bytes,
+            actual.read_raw_bytes().unwrap() == expected.read_raw_bytes().unwrap(),
             "{name} values"
         );
     }

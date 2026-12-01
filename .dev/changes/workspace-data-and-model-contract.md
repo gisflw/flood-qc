@@ -16,6 +16,12 @@ replace the earlier station-only foundation; that earlier fresh workspace did
 not qualify this contract. The new [regional qualification](../../references/regression/registry-storage.md#complete-workspace-contract)
 uses this implementation, full ordinary execution and the flat workspace.
 
+The NetCDF/HDF5 dependency consolidation is implemented in the working tree;
+its qualification is recorded in the [follow-up status](#station-file-management-and-netcdf-consolidation).
+Stable appendable station files remain pending. The earlier regional engine run
+does not by itself qualify this I/O change, the station-file follow-up or an
+upstream Terrio contribution.
+
 | Deliverable | Implementation | Acceptance evidence |
 | --- | --- | --- |
 | 1. Canonical intake | Station revisions, paired wind/scalar station NetCDF, IMERG UTC-day registration, flat typed forecast catalog; temporary provider downloads | Provider normalization and publication fixtures, revised/repeated values, missingness, source identity, cancellation and process-interruption tests; fresh live ANA intake |
@@ -26,20 +32,22 @@ uses this implementation, full ordinary execution and the flat workspace.
 | 6. Experiment retention | Explicit API/CLI/desktop/automation choice; flat publication/read leases; durable cache/prune recovery; capture/export | Stale-choice and concurrent-reader checks, subprocess crash boundaries, repeated recovery, prune/replay and portable-input bundle regression |
 | 7. Other variables | BNDMET wind, satellite observations and signed declared scalar station/grid intake | Paired wind and signed temperature fixtures with zero, missingness, bounds/statistics and provenance revisions |
 
-Validation passed with the locked graph in release mode: 209 default tests and
-284 desktop-enabled tests, including all 12 architecture checks. Formatting,
-diff whitespace and both default/desktop Clippy checks with warnings denied
-passed. Seven default and ten desktop tests remain explicitly ignored for
-external references, native qualification or graphics; ordinary test success
+Validation passed with the locked graph: 213 default tests and
+288 desktop-enabled tests, including all 12 architecture checks. Formatting,
+diff whitespace, both default/desktop Clippy checks with warnings denied and
+the explicit desktop development build passed. Seven default and ten desktop
+tests remain explicitly ignored for external references, native qualification
+or graphics; ordinary test success
 does not turn those into platform evidence. The separate regional qualification
 covers complete ordinary execution, portable replay, state capture and resource
 measurements. Independent scenarios also pass export, deletion of the entire
 original workspace, receiver replay, pruning and another export.
 
-After debug-profile cleanup, both desktop-enabled release binaries built and
-the CLI passed version/help checks. Desktop startup reached window initialization
-but could not open a window because no X11/Wayland display was supplied. Operator
-graphics hardware and Windows remain unverified. No debug build followed cleanup.
+After debug-profile cleanup, both desktop-enabled release binaries built. The
+CLI passed version/help checks and reused the qualified regional mask. Desktop
+startup reached window initialization but could not open a window because no
+X11/Wayland display was supplied. Operator graphics hardware and Windows remain
+unverified. No debug build followed cleanup.
 Live BNDMET/ONS/IMERG and new temperature providers are not claimed by fixtures;
 future provider-specific integrations, new interpolation recipes and forcing
 remain outside this plan. Existing frozen expectations were preserved, including
@@ -87,6 +95,80 @@ publishes station samples, coverage and provenance together. CSV import preserve
 the supplied source. Existing selection, quality control and correction behavior
 continues to apply; see [ANA acquisition](../../docs/contracts/acquisition.md#ana-observations)
 and the [observation schema](../../docs/contracts/observations.md#data-model).
+
+### Station-file management and NetCDF consolidation
+
+Implemented locally: canonical station, scalar/wind, grid, forcing, simulation,
+flood-source and mask I/O uses the pinned `rust-hdf5` dependency. The IMERG
+adapter uses it for raw provider HDF5. Native `netcdf` and Terrio's
+`netcdf-hdf5` feature are removed, including their test-fixture routes. Terrio
+continues to supply GRIB, GeoTIFF, vector, rasterization and CRS capabilities.
+The schemas, scientific values and current immutable station batches remain
+unchanged; no application storage migration or converter is introduced.
+
+Store's private schema adapter validates numeric types, dimension-scale identities,
+coordinate order, units, fill and masks. New files finalize before create-only
+publication. Regional masks retain compressed window writes, partial edges,
+unwritten fill and all three resolutions without a whole-mask or encoded-file
+buffer. The backend owns encoding, chunk indexes and compression. The adapter
+covers the application's flat canonical NetCDF-4 profile, rather than arbitrary
+HDF5 layouts.
+
+The [upstream Terrio plan](../plans/terrio-netcdf-hdf5-upstream.md) covers one PR
+for the complete capability: creation, compressed window writes, supported
+reopen/append, streaming output, applicable bindings and validation. Independent
+fixtures and resource measurements can proceed alongside implementation; there
+is no prerequisite PR chain. Terrio should reuse its existing metadata readers
+rather than adopt the local bridge. The upstream PR is open; review, merge and
+application adoption remain pending, as recorded in that plan.
+
+Independent netCDF-C and h5py checks passed for application-produced canonical
+formats, retained ANA station files and every regional mask pixel at all three
+resolutions. The complete frozen four-scenario mask regression also passed with
+unchanged expectations.
+The [I/O qualification record](../../references/regression/registry-storage.md#rust-netcdfhdf5-io-consolidation)
+owns fixture coverage, scoped counts, measured resource tradeoffs and
+independent-decoder identities.
+
+Required default and desktop checks passed, as recorded in the
+[delivery status](#delivery-status). Windows and desktop graphics remain
+separate acceptance.
+One provider's fixtures or a direct backend probe do not qualify another
+provider or its full registration path.
+
+The requested station-file follow-up still replaces per-intake files with one
+stable NetCDF per series: append new timestamps, keep unchanged repeats a no-op,
+and preserve selected revisions when adding corrections. It requires SQLite
+batch/record-range indexes, sliced selection, connection reuse, consistent
+snapshots/exports, file/catalog interruption recovery and retained selections.
+Physical backend append probes do not implement these application semantics.
+Current immutable whole-file identities/checksums must be addressed explicitly
+before that redesign. It remains outside this I/O dependency increment.
+
+The application's NetCDF/HDF5 routes use one direct dependency. The desktop's
+`rsplot` still brings a separate older rust-hdf5 version, and Terrio's core
+raster dependency brings `wbhdf`; neither supplies application NetCDF I/O.
+This is not a claim of one HDF5 implementation throughout the resolved graph.
+The current contracts establish no classic CDF-1/2/5 input requirement; those
+formats are outside this HDF5-backed canonical profile.
+
+### Other dependencies in the Rust consolidation follow-up
+
+The [dependency rules and existing deviations](../../docs/contracts/rules-exceptions.md#existing-deviations-without-approval)
+remain authoritative. NetCDF replacement alone does not remove AWS-LC or ring:
+the resolved desktop graph also enables reqwest's provider through `walkers`.
+Both existing Linux release binaries contain AWS-LC symbols; dynamic-library
+inspection alone cannot establish a Rust-only application closure.
+
+[rustls-graviola](https://docs.rs/rustls-graviola/0.4.0/rustls_graviola/) is a candidate provider that requires no C compiler, while using
+Rust, assembly and CPU intrinsics. Evaluate supported operator CPUs and safe
+failure on unsupported hardware. A coordinated change would select provider-free
+TLS features in reqwest and lettre, address `walkers`' provider-enabling feature,
+and initialize the chosen provider for library, CLI and desktop callers. Preserve
+certificate/hostname verification and trust behavior. No provider replacement
+is implemented or qualified. Acceptance needs HTTPS acquisition, desktop tiles,
+SMTP TLS/STARTTLS and failure cases, plus resolved feature/source/build-script
+and actual linkage audits on Linux and Windows, including build/test dependencies.
 
 ### BNDMET / INMET
 

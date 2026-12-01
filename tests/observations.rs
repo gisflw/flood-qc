@@ -553,23 +553,64 @@ fn corrupt_level(path: &std::path::Path, id: &str, value: f64) {
             .unwrap()
             .join("objects/observed")
             .join(format!("{object_id}.nc"));
-        let mut ds = terrio::multidim::open(file.to_str().unwrap()).unwrap();
-        let index = ds
-            .root
-            .arrays
-            .iter()
-            .position(|a| a.info.name == "value")
+        let original = rust_hdf5::H5File::open(&file).unwrap();
+        let count = original.dataset("value").unwrap().total_elements();
+        let temporary = tempfile::NamedTempFile::new_in(file.parent().unwrap()).unwrap();
+        let changed = rust_hdf5::H5File::create(temporary.path()).unwrap();
+        for name in original.attr_names().unwrap() {
+            changed
+                .set_attr_string(&name, &original.attr_string(&name).unwrap())
+                .unwrap();
+        }
+        let scale = changed
+            .new_dataset::<i32>()
+            .shape([count])
+            .create("sample")
             .unwrap();
-        let mut info = ds.root.arrays[index].info.clone();
-        info.data_type = terrio::DataType::F64;
-        let count: usize = info.dimensions.iter().map(|d| d.size).product();
-        ds.root.arrays[index] = terrio::multidim::Array::from_bytes(
-            info,
-            (0..count).flat_map(|_| value.to_le_bytes()).collect(),
-        )
-        .unwrap();
-        std::fs::remove_file(&file).unwrap();
-        ds.write(file.to_str().unwrap()).unwrap();
+        scale
+            .set_scale(Some(
+                "This is a netCDF dimension but not a netCDF variable.",
+            ))
+            .unwrap();
+        scale
+            .new_attr::<i32>()
+            .create("_Netcdf4Dimid")
+            .unwrap()
+            .write_numeric(&0_i32)
+            .unwrap();
+        for name in ["time", "value", "valid"] {
+            let source = original.dataset(name).unwrap();
+            let (datatype, data) = if name == "value" {
+                use rust_hdf5::H5Type;
+                (
+                    f64::hdf5_type(),
+                    std::iter::repeat_n(value, count)
+                        .flat_map(f64::to_le_bytes)
+                        .collect(),
+                )
+            } else {
+                (source.datatype().unwrap(), source.read_raw_bytes().unwrap())
+            };
+            let dataset = changed
+                .new_dataset::<u8>()
+                .datatype(datatype)
+                .shape([count])
+                .create(name)
+                .unwrap();
+            dataset.attach_scale(0, &scale).unwrap();
+            if name != "valid" {
+                dataset
+                    .new_attr::<u8>()
+                    .create("units")
+                    .unwrap()
+                    .write_string(&source.attr("units").unwrap().read_string().unwrap())
+                    .unwrap();
+            }
+            dataset.write_raw_bytes(&data).unwrap();
+        }
+        drop(original);
+        changed.close().unwrap();
+        temporary.persist(&file).unwrap();
         let (sha, bytes) = mgb_ops::store::digest_file(&file).unwrap();
         conn.execute(
             "UPDATE observation_dataset SET sha256=?1,byte_length=?2 WHERE object_id=?3",

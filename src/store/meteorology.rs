@@ -1,6 +1,9 @@
 //! Canonical station intake for meteorological variables without prescribing
 //! their interpolation or model forcing. Provider downloads are not retained.
-use super::netcdf::{add, array, attributes, dimension, i64_bytes, ints, write};
+use super::netcdf::{
+    DataType, Dataset, Group, add, array, attributes, dimension, i64_bytes, ints, scalar_attr,
+    write,
+};
 use super::{DatasetMetadata, DatasetSource, WindObservations, WindSample, WindVector};
 use chrono::{NaiveDateTime, Timelike};
 use serde::{Deserialize, Serialize};
@@ -8,7 +11,6 @@ use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
 };
-use terrio::{DataType, multidim::Group};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -100,19 +102,20 @@ pub(super) fn write_declaration(root: &mut Group, variable: &ScalarVariable) {
         root.attributes["valid_max"] = b.into();
     }
 }
-pub(super) fn read_declaration(ds: &terrio::multidim::Dataset) -> Result<ScalarVariable, String> {
-    let seconds = ds.root.attributes["interval_seconds"]
-        .as_u64()
-        .ok_or("invalid meteorological sample support")?;
-    let valid_range = match (
-        ds.root.attributes.get("valid_min"),
-        ds.root.attributes.get("valid_max"),
-    ) {
+pub(super) fn read_declaration(ds: &Dataset) -> Result<ScalarVariable, String> {
+    let exact_i64 = |name| -> Result<i64, String> {
+        let attr = ds.attr(name).map_err(|error| error.to_string())?;
+        scalar_attr::<i64>(&attr).map_err(|error| error.to_string())
+    };
+    let seconds = exact_i64("interval_seconds")?;
+    let optional_float = |name| -> Result<Option<f64>, String> {
+        ds.optional_attr(name)
+            .and_then(|attr| attr.as_ref().map(scalar_attr::<f64>).transpose())
+            .map_err(|error| error.to_string())
+    };
+    let valid_range = match (optional_float("valid_min")?, optional_float("valid_max")?) {
         (None, None) => None,
-        (Some(a), Some(b)) => Some([
-            a.as_f64().ok_or("invalid lower bound")?,
-            b.as_f64().ok_or("invalid upper bound")?,
-        ]),
+        (Some(a), Some(b)) => Some([a, b]),
         _ => return Err("incomplete meteorological range".into()),
     };
     let variable = ScalarVariable {
@@ -164,7 +167,7 @@ fn root(
     times: &[NaiveDateTime],
 ) -> Result<Group, String> {
     axis(station, series, zone, times)?;
-    let mut root = Group::new("/");
+    let mut root = Group::new();
     root.attributes = attributes(vec![
         ("artifact_kind", kind.into()),
         ("station_id", station.into()),
@@ -299,14 +302,10 @@ pub fn write_station_wind(
     )?;
     write(root, path).map_err(|e| e.to_string())
 }
-fn open(
-    path: &Path,
-    kind: &str,
-) -> Result<(terrio::multidim::Dataset, Vec<NaiveDateTime>), String> {
-    let ds = terrio::multidim::open(path.to_str().ok_or("non-UTF8 station path")?)
-        .map_err(|e| e.to_string())?;
-    if ds.root.attributes["artifact_kind"] != kind
-        || ds.array("time").map_err(|e| e.to_string())?.info.attributes["units"]
+fn open(path: &Path, kind: &str) -> Result<(Dataset, Vec<NaiveDateTime>), String> {
+    let ds = Dataset::open(path).map_err(|e| e.to_string())?;
+    if ds.attributes["artifact_kind"] != kind
+        || ds.array("time").map_err(|e| e.to_string())?.attributes["units"]
             != "seconds since 1970-01-01 00:00:00 local"
     {
         return Err("invalid meteorological station schema".into());
@@ -328,19 +327,19 @@ fn open(
     )?;
     Ok((ds, times))
 }
-fn attr(ds: &terrio::multidim::Dataset, key: &str) -> Result<String, String> {
-    ds.root.attributes[key]
+fn attr(ds: &Dataset, key: &str) -> Result<String, String> {
+    ds.attributes[key]
         .as_str()
         .map(str::to_owned)
         .ok_or_else(|| format!("missing station attribute {key}"))
 }
 fn read_values(
-    ds: &terrio::multidim::Dataset,
+    ds: &Dataset,
     name: &str,
     units: &str,
     count: usize,
 ) -> Result<Vec<Option<f64>>, String> {
-    if ds.array(name).map_err(|e| e.to_string())?.info.attributes["units"] != units {
+    if ds.array(name).map_err(|e| e.to_string())?.attributes["units"] != units {
         return Err("station units disagree".into());
     }
     let bytes = array(ds, name, DataType::F64, &["sample"]).map_err(|e| e.to_string())?;
@@ -398,15 +397,15 @@ pub fn read_scalar_station(path: &Path) -> Result<ScalarStationDataset, String> 
         if actual != expected {
             return Err("station sample interval bounds disagree".into());
         }
-    } else if ds.root.arrays.iter().any(|a| a.info.name == "time_bounds") {
+    } else if ds.contains("time_bounds") {
         return Err("instantaneous station samples have interval bounds".into());
     }
     Ok(data)
 }
 pub fn read_station_wind(path: &Path) -> Result<WindObservations, String> {
     let (ds, times) = open(path, "meteorological_wind")?;
-    if ds.root.attributes["sampling"] != "instantaneous"
-        || ds.root.attributes["direction_convention"]
+    if ds.attributes["sampling"] != "instantaneous"
+        || ds.attributes["direction_convention"]
             != "meteorological_from_degrees_clockwise_from_north"
     {
         return Err("invalid wind convention".into());

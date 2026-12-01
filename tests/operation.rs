@@ -446,19 +446,21 @@ fn optional_flood_source_retains_exact_depth_and_reports_invalid_scenarios() {
     .unwrap();
 
     let source = trial.run_root.join("zero/flood_source.nc");
-    let dataset = terrio::multidim::open(source.to_str().unwrap()).unwrap();
-    let depth = dataset.array("depth").unwrap();
-    assert_eq!(depth.info.data_type, terrio::DataType::F32);
+    use rust_hdf5::H5Type;
+    let dataset = rust_hdf5::H5File::open(&source).unwrap();
+    let depth = dataset.dataset("depth").unwrap();
+    assert_eq!(depth.datatype().unwrap(), f32::hdf5_type());
+    assert_eq!(depth.read_raw::<f32>().unwrap(), [1.5, 2.5, 3.5]);
+    let channel = dataset.dataset("channel_depth").unwrap();
+    assert_eq!(channel.read_raw::<f32>().unwrap(), [8.0]);
     assert_eq!(
-        depth.read().unwrap().bytes,
-        [1.5_f32, 2.5, 3.5]
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect::<Vec<_>>()
+        dataset
+            .attr("historical_count")
+            .unwrap()
+            .read_numeric::<i64>()
+            .unwrap(),
+        2
     );
-    let channel = dataset.array("channel_depth").unwrap();
-    assert_eq!(channel.read().unwrap().bytes, 8.0_f32.to_le_bytes());
-    assert_eq!(dataset.root.attributes["historical_count"], 2);
     let canonical =
         mgb_ops::store::read_result_series(&trial.run_root.join("zero/simulation.nc")).unwrap();
     assert_eq!(canonical.raw_level_m, [3.5, 4.5, 5.5]);

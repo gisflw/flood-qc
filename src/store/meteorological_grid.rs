@@ -84,8 +84,7 @@ pub fn write_meteorological_grid(
     .map_err(|e| e.to_string())
 }
 pub fn read_meteorological_grid(path: &Path) -> Result<MeteorologicalGridDataset, String> {
-    let ds = terrio::multidim::open(path.to_str().ok_or("non-UTF8 grid path")?)
-        .map_err(|e| e.to_string())?;
+    let ds = super::netcdf::Dataset::open(path).map_err(|e| e.to_string())?;
     let variable = super::meteorology::read_declaration(&ds)?;
     let data = super::netcdf::read_variable_grid(
         path,
@@ -95,14 +94,13 @@ pub fn read_meteorological_grid(path: &Path) -> Result<MeteorologicalGridDataset
     )
     .map_err(|e| e.to_string())?;
     let statistic = GridStatistic::parse(
-        ds.root.attributes["cell_method"]
+        ds.attributes["cell_method"]
             .as_str()
             .ok_or("missing grid cell method")?,
     )?;
     if ds
         .array(&variable.name)
         .map_err(|e| e.to_string())?
-        .info
         .attributes["cell_methods"]
         != format!("time: {}", statistic.name())
     {

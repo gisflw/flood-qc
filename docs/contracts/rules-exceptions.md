@@ -108,9 +108,6 @@ with the reference. They do not grant an application-library exception.
 
 | Rust/native path | Permitted scope | Reason and retirement condition |
 | --- | --- | --- |
-| `netcdf` → `netcdf-sys` → netCDF-C | Inundation-mask generation and validation, including input fixtures used solely to qualify that workflow | Incremental compressed writes keep regional masks within bounded memory. Replace when the Rust writer meets the qualification below. |
-| `netcdf-sys` → `hdf5-metno-sys` → HDF5 | NetCDF-4 storage for the permitted mask I/O and qualification scope | Required by the approved NetCDF-4 implementation; retire with the native writer. |
-| `netcdf-sys` → `libz-sys` → zlib/DEFLATE | Compression for the permitted mask I/O and qualification scope | Required for the current compressed HDF5 chunks; retire with the native writer. |
 | Rust standard library and OS bindings such as `rustix`, `libc`, `windows` and `windows-sys` | Files, processes, sockets, clocks, signals and other platform services through safe APIs | Platform integration is permitted. This does not authorize C-backed application algorithms. |
 | X11/XCB, XKB and Wayland bindings, including `x11-dl`, `xkbcommon-dl`, `wayland-sys` and the Wayland logging shim | Native window and keyboard integration through safe APIs, including libX11, libxcb, libxkbcommon and libwayland-client | Required platform integration for the selected desktop backends. |
 | `wgpu` platform bindings and graphics loaders, including Vulkan/EGL and Windows graphics APIs | Rendering through safe Rust APIs | Graphics-driver integration is permitted; software-rendering evidence and hardware evidence remain distinct. |
@@ -123,24 +120,21 @@ in-process Rust dependency or permission to add other C-backed application code.
 
 ### NetCDF replacement qualification
 
-The pinned Rust writer behind Terrio currently materializes the complete encoded
-file and does not expose incremental compressed output. Regional masks contain
-tens of gigabytes of decoded pixels, so replacing the current writer with that
-API would increase memory and storage requirements substantially.
+The former netCDF-C, HDF5 and native zlib mask-I/O exceptions are retired.
+Application NetCDF/HDF5 I/O now uses Rust, including incremental compressed mask
+output and qualification fixtures. Independent native reference tools remain
+permitted only under the separate reference-capture rule above.
 
-Reassess the Rust writer when updating scientific I/O dependencies. Retire the
-native exception when a Rust implementation supports bounded-memory incremental
-writes, compatible chunking and compression, the supported mask metadata and
-overview formats, and passes regional value, memory and performance checks.
-The [inundation reference](../../references/regression/rs-hourly/inundation.md)
-owns numerical evidence; an active implementation specification records remaining
-work without changing the scope of this exception.
-
-The native SDK has a known Linux descriptor-inheritance limitation: a child
-launched while a native writer is open can retain its file lock after the parent
-closes the writer. Isolating independent tests removes harness interference; it
-does not repair the native SDK. Current qualification does not establish safe
-overlap between native writing and unrelated launches in the same process.
+When changing scientific I/O dependencies or enabled features, retain
+bounded-memory compressed writes, compatible dimensions/scales and typed
+metadata, fill semantics and all supported overview formats. Check regional
+values, memory, storage and runtime; report resource tradeoffs rather than
+assuming that equal filter settings produce identical bytes or sizes.
+The [I/O qualification record](../../references/regression/registry-storage.md#rust-netcdfhdf5-io-consolidation)
+owns the measured evidence, while the
+[inundation reference](../../references/regression/rs-hourly/inundation.md)
+owns the numerical expectations. One implementation or platform's tests do not
+qualify another. Keep final delivery status in the active specification.
 
 ### Existing deviations without approval
 
@@ -152,17 +146,12 @@ noncompliance; it does not extend the NetCDF or platform exceptions.
 | `reqwest` → Rustls → `aws-lc-rs` → `aws-lc-sys` | AWS-LC C and assembly | Unapproved application-crypto dependency; replacement or an explicit scoped exception remains open. |
 | `lettre` and TLS verification → `ring` | C and assembly crypto primitives | Unapproved application-crypto dependency; replacement or an explicit scoped exception remains open. |
 
-System netCDF builds can additionally link optional DAP/network, XML, filter,
-compression, TLS and authentication libraries. The observed Linux system build
-includes libraries from the libcurl, libxml2, libsz/libaec, Zstandard, Brotli,
-liblzma, OpenSSL and GnuTLS/nettle families, with further transitive libraries.
-This extra application-library linkage is an unapproved deployment-specific
-deviation even when those optional functions are never invoked. It is not
-covered by the narrow native-writer exception. Audit the actual release linkage
-and any loadable filters; system closure compliance remains open. Cargo feature
-unification currently includes both AWS-LC and ring, although their direct
-feature-enabling routes differ. Windows native runtime linkage remains
-unverified until checked on Windows.
+Removing native NetCDF also removes its former deployment-specific DAP,
+network, XML and filter-library closure. Continue auditing static and dynamic
+linkage: a short dynamic-library list does not establish the absence of native
+code. Cargo feature unification still includes AWS-LC and ring through their
+existing routes. Windows runtime linkage remains unverified until checked on
+Windows.
 
 ## Documentation rules
 

@@ -3,9 +3,10 @@
 use std::path::Path;
 
 use chrono::NaiveDateTime;
-use terrio::{DataType, multidim::Group};
 
-use super::netcdf::{add, array, attributes, dimension, i64_bytes, ints, write};
+use super::netcdf::{
+    DataType, Dataset, Group, add, array, attributes, dimension, i64_bytes, ints, write,
+};
 use super::{ObservationSample, ObservationValue, StoreError};
 
 pub(crate) const STATION_BATCH_ROWS: usize = 65_536;
@@ -32,7 +33,7 @@ pub(crate) fn write_station_samples(
             ));
         }
     };
-    let mut root = Group::new("/");
+    let mut root = Group::new();
     root.attributes = attributes(vec![
         ("artifact_kind", "station_observations".into()),
         ("series_id", series.into()),
@@ -95,8 +96,7 @@ pub(crate) fn read_station_samples(
     timezone: &str,
 ) -> Result<Vec<ObservationSample>, StoreError> {
     let invalid = || StoreError::Schema("invalid canonical station dataset".into());
-    let ds = terrio::multidim::open(path.to_str().ok_or_else(invalid)?)
-        .map_err(|e| StoreError::Format(e.to_string()))?;
+    let ds = Dataset::open(path)?;
     let unit = match variable {
         "rain" => "mm",
         "flow" => "m3/s",
@@ -110,18 +110,11 @@ pub(crate) fn read_station_samples(
         ("units", unit),
         ("operation_timezone", timezone),
     ] {
-        if ds
-            .root
-            .attributes
-            .get(key)
-            .and_then(serde_json::Value::as_str)
-            != Some(value)
-        {
+        if ds.attributes.get(key).and_then(serde_json::Value::as_str) != Some(value) {
             return Err(invalid());
         }
     }
     let count = ds
-        .root
         .dimensions
         .iter()
         .find(|d| d.name == "sample")
@@ -137,7 +130,6 @@ pub(crate) fn read_station_samples(
         if ds
             .array(name)
             .map_err(|e| StoreError::Format(e.to_string()))?
-            .info
             .attributes
             .get("units")
             .and_then(serde_json::Value::as_str)

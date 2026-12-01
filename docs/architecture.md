@@ -188,9 +188,13 @@ See [analysis and bulletins](contracts/saved-data.md#analysis-and-bulletins).
 ## Dependency and Rust safety policy
 
 The [repository rules and exceptions](contracts/rules-exceptions.md#rust-safety-and-dependency-policy)
-own Rust safety and dependency policy. The
-[scoped NetCDF exception](contracts/rules-exceptions.md#approved-c-backed-exceptions)
-records the native mask writer's rationale, limits and Rust replacement criteria.
+own Rust safety and dependency policy. Store's private NetCDF adapter maps the
+supported scientific schemas, dimension scales and typed metadata onto
+`rust-hdf5`, which supplies typed reads and compressed window writes in Rust.
+The same dependency reads raw provider HDF5 in adapters and supplies incremental
+mask I/O. Terrio remains the GRIB and spatial integration.
+The [dependency qualification rules](contracts/rules-exceptions.md#rust-safety-and-dependency-policy)
+apply to the complete resolved graph and actual platform linkage.
 OS and graphics integration use safe APIs. The ownership and execution lifecycle
 in this document apply equally to dependency wrappers and application code.
 

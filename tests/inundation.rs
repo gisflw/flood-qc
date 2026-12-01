@@ -1,13 +1,14 @@
-//! Keep native NetCDF lifecycle tests in their own executable. Subprocesses
-//! spawned by unrelated unit tests can inherit HDF5 descriptors and retain file
-//! locks after the writer closes. This test executable must not spawn children.
 use chrono::Timelike;
 use mgb_ops::app::{
     InundationProcessRequest, InundationProcessStatus, OperationControl, process_inundation,
     process_workspace_inundation,
 };
 use mgb_ops::store::{FLOOD_MASK_FILE, InundationLevel, InundationMask, digest_file};
+use rust_hdf5::H5File;
 use std::{fs, path::Path};
+
+#[path = "support/hdf.rs"]
+mod hdf;
 use terrio::{DataType, Raster, RasterConfig, RasterWriteOptions, raster::RasterData};
 
 const WIDTH: usize = 2055;
@@ -16,51 +17,15 @@ const FLOOD_SOURCE_FILE: &str = "flood_source.nc";
 const FLOOD_SOURCE_DIAGNOSTIC: &str = "flood_source_unavailable.txt";
 
 fn flood_source(path: &Path) {
-    let mut file = netcdf::create(path).unwrap();
-    file.add_attribute("historical_count", 1_i64).unwrap();
-    for (name, value) in [
-        ("artifact_kind", "flood_source"),
-        ("units", "m"),
-        ("operation_timezone", "America/Sao_Paulo"),
-        ("source_id", "inundation-test"),
-        ("crs", "EPSG:4326"),
-        (
-            "processing_json",
-            r#"{"source_ids":["inundation-test"],"processing":{"flood_source":{"scenario":"reference","depth_datum":"model_channel_bed"}}}"#,
-        ),
-    ] {
-        file.add_attribute(name, value).unwrap();
-    }
-    for (name, size) in [("time", 4), ("bounds", 2), ("basin", 1)] {
-        file.add_dimension(name, size).unwrap();
-    }
-    let mut time = file.add_variable::<i64>("time", &["time"]).unwrap();
-    for (name, value) in [
-        ("units", "seconds since 2025-03-05 10:00:00"),
-        ("calendar", "proleptic_gregorian"),
-        ("bounds", "time_bounds"),
-    ] {
-        time.put_attribute(name, value).unwrap();
-    }
-    time.put_values(&[3600_i64, 7200, 10800, 14400], ..)
-        .unwrap();
-    file.add_variable::<i64>("time_bounds", &["time", "bounds"])
-        .unwrap()
-        .put_values(&[0_i64, 3600, 3600, 7200, 7200, 10800, 10800, 14400], ..)
-        .unwrap();
-    file.add_variable::<i64>("mini_id", &["basin"])
-        .unwrap()
-        .put_values(&[1_i64], ..)
-        .unwrap();
-    for (name, dimensions, values) in [
-        ("depth", &["time", "basin"][..], &[3_f32, 4., 4., 3.][..]),
-        ("channel_depth", &["basin"][..], &[2_f32][..]),
-    ] {
-        let mut variable = file.add_variable::<f32>(name, dimensions).unwrap();
-        variable.put_attribute("units", "m").unwrap();
-        variable.put_values(values, ..).unwrap();
-    }
-    file.close().unwrap();
+    hdf::flood_source(
+        path,
+        "America/Sao_Paulo",
+        "seconds since 2025-03-05 10:00:00",
+        1,
+        r#"{"source_ids":["inundation-test"],"processing":{"flood_source":{"scenario":"reference","depth_datum":"model_channel_bed"}}}"#,
+        &[1],
+        (&[3., 4., 4., 3.], &[2.]),
+    );
 }
 
 fn raster(path: &Path, x_min: f64, epsg: Option<u32>, nodata: f64, data: RasterData) {
@@ -149,12 +114,10 @@ fn processes_and_reuses_a_compressed_scenario_mask() {
     assert_eq!((report.historical_count, report.forecast_count), (1, 3));
     let mask = InundationMask::open(&report.path).unwrap();
     assert!(
-        terrio::multidim::open(report.path.to_str().unwrap())
+        H5File::open(&report.path)
             .unwrap()
-            .root
-            .attributes
-            .get("schema_version")
-            .is_none()
+            .attr("schema_version")
+            .is_err()
     );
     assert_eq!(mask.metadata().epsg, 4618);
     assert_eq!(mask.metadata().timeline.time_zone, "America/Sao_Paulo");
@@ -196,10 +159,10 @@ fn processes_and_reuses_a_compressed_scenario_mask() {
         mask.read_window(InundationLevel::Full, 4, 0, 0, 1, 1)
             .is_err()
     );
-    let file = terrio::multidim::open(report.path.to_str().unwrap()).unwrap();
-    let mask_variable = file.array("inundation_mask").unwrap();
+    let file = H5File::open(&report.path).unwrap();
+    let mask_variable = file.dataset("inundation_mask").unwrap();
     assert_eq!(
-        mask_variable.info.chunks.as_deref(),
+        mask_variable.chunk_dims().as_deref(),
         Some(&[1, HEIGHT, 256][..])
     );
     assert_eq!(
@@ -207,6 +170,19 @@ fn processes_and_reuses_a_compressed_scenario_mask() {
             .unwrap(),
         [255; 4],
     );
+    for x in [254, 1022] {
+        let expected: Vec<_> = (x..x + 4)
+            .flat_map(|column| {
+                mask.read_window(InundationLevel::Full, 1, column, 0, 1, 1)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            mask.read_window(InundationLevel::Full, 1, x, 0, 4, 1)
+                .unwrap(),
+            expected
+        );
+    }
     let original = digest_file(&report.path).unwrap();
     assert_eq!(
         process_inundation(request.clone(), &control)
@@ -219,11 +195,11 @@ fn processes_and_reuses_a_compressed_scenario_mask() {
     drop(mask_variable);
     drop(file);
     drop(mask);
-    let mut corrupted = netcdf::append(&report.path).unwrap();
+    let corrupted = H5File::open_rw(&report.path).unwrap();
     corrupted
-        .variable_mut("inundation_mask")
+        .dataset_writer("inundation_mask")
         .unwrap()
-        .put_value(2_u8, [1, 0, 1])
+        .write_slice(&[1, 0, 1], &[1, 1, 1], &[2_u8])
         .unwrap();
     corrupted.close().unwrap();
     let refused = process_inundation(request, &control).unwrap_err();
@@ -351,11 +327,8 @@ fn masks_validate_coordinate_and_scientific_units_without_a_version_field() {
     for variable in ["x", "y", "time", "inundation_mask", "inundation_mask_4x"] {
         let bad = dir.path().join(format!("bad-{variable}.nc"));
         fs::copy(&report.path, &bad).unwrap();
-        let mut file = netcdf::append(&bad).unwrap();
-        file.variable_mut(variable)
-            .unwrap()
-            .put_attribute("units", "invalid")
-            .unwrap();
+        let file = H5File::open_rw(&bad).unwrap();
+        hdf::text(&file.dataset_writer(variable).unwrap(), "units", "invalid");
         file.close().unwrap();
         assert!(InundationMask::open(&bad).is_err(), "accepted {variable}");
     }

@@ -3,7 +3,7 @@ use mgb_ops::store::{
     BasinGeometry, IntervalAxis, Provenance, ResultSeries, StationResults, TimeInterval,
     read_result_series, read_station_results, write_result_series, write_station_results,
 };
-use terrio::{DataType, multidim::Array};
+use rust_hdf5::{H5File, H5Type};
 fn axis() -> IntervalAxis {
     let reference = NaiveDate::from_ymd_opt(2026, 7, 20)
         .unwrap()
@@ -84,32 +84,26 @@ fn basin_unrounded_levels_and_float_masks_roundtrip_without_packing() {
     assert!(actual.flow[2].is_nan());
     assert_eq!(actual.flow[3], 0.);
     assert_eq!(actual.flow_valid, expected.flow_valid);
-    let ds = terrio::multidim::open(path.to_str().unwrap()).unwrap();
-    assert_eq!(ds.array("raw_level").unwrap().info.data_type, DataType::F64);
-    assert_eq!(ds.root.attributes["engine_sha256"], "a".repeat(64));
-    assert_eq!(ds.root.attributes["snapshot_sha256"], "b".repeat(64));
+    let ds = H5File::open(&path).unwrap();
+    assert_eq!(
+        ds.dataset("raw_level").unwrap().datatype().unwrap(),
+        f64::hdf5_type()
+    );
+    assert_eq!(ds.attr_string("engine_sha256").unwrap(), "a".repeat(64));
+    assert_eq!(ds.attr_string("snapshot_sha256").unwrap(), "b".repeat(64));
+    drop(ds);
     let mut bad = expected.clone();
     bad.raw_level_m[2] = f64::NAN;
     bad.raw_level_valid[2] = true;
     assert!(write_result_series(&dir.path().join("bad.nc"), &bad).is_err());
-    let mut ds = ds;
-    let index = ds
-        .root
-        .arrays
-        .iter()
-        .position(|a| a.info.name == "raw_level")
-        .unwrap();
-    let info = ds.root.arrays[index].info.clone();
-    ds.root.arrays[index] = Array::from_bytes(
-        info,
-        [f64::NAN, 21474836.47, f64::NAN, -0.01]
-            .into_iter()
-            .flat_map(f64::to_le_bytes)
-            .collect(),
-    )
-    .unwrap();
     let corrupt = dir.path().join("corrupt.nc");
-    ds.write(corrupt.to_str().unwrap()).unwrap();
+    std::fs::copy(&path, &corrupt).unwrap();
+    let file = H5File::open_rw(&corrupt).unwrap();
+    file.dataset_writer("raw_level")
+        .unwrap()
+        .write_raw(&[f64::NAN, 21474836.47, f64::NAN, -0.01])
+        .unwrap();
+    file.close().unwrap();
     assert!(read_result_series(&corrupt).is_err());
 }
 #[test]
@@ -119,24 +113,14 @@ fn station_identity_offsets_and_unknown_mapping_remain_exact() {
     let expected = stations();
     write_station_results(&path, &expected).unwrap();
     assert_eq!(read_station_results(&path).unwrap(), expected);
-    let mut ds = terrio::multidim::open(path.to_str().unwrap()).unwrap();
-    let index = ds
-        .root
-        .arrays
-        .iter()
-        .position(|a| a.info.name == "mini_id")
-        .unwrap();
-    let info = ds.root.arrays[index].info.clone();
-    ds.root.arrays[index] = Array::from_bytes(
-        info,
-        [2_i64, 2, 2]
-            .into_iter()
-            .flat_map(i64::to_le_bytes)
-            .collect(),
-    )
-    .unwrap();
     let bad = dir.path().join("bad.nc");
-    ds.write(bad.to_str().unwrap()).unwrap();
+    std::fs::copy(&path, &bad).unwrap();
+    let file = H5File::open_rw(&bad).unwrap();
+    file.dataset_writer("mini_id")
+        .unwrap()
+        .write_raw(&[2_i64, 2, 2])
+        .unwrap();
+    file.close().unwrap();
     assert!(read_station_results(&bad).is_err());
     let mut invalid = expected.clone();
     invalid.level_valid[2] = true;

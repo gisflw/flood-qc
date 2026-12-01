@@ -31,9 +31,10 @@ coordinates. Cropping retains cells whose footprints touch the requested bounds.
 Canonical labels use the operation timezone; source cycle remains UTC. Local
 axes crossing timezone-offset changes remain unsupported.
 
-Terrio at the qualified revision owns GRIB/NetCDF I/O, with CCSDS and NetCDF/HDF5
-features and no GDAL dependency. The adapter additionally checks raw GRIB2 grid
-sections because the driver otherwise pads/crops later fields to the first grid.
+Terrio owns GRIB decoding, including CCSDS packing. Store owns canonical
+NetCDF-4 I/O through the shared Rust HDF5 dependency. The adapter additionally
+checks raw GRIB2 grid sections because the driver otherwise pads/crops later
+fields to the first grid.
 Changed grids, malformed messages and unsupported multi-field messages fail.
 
 A forecast version identifies provider, model, product, UTC cycle, physical

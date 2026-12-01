@@ -157,13 +157,13 @@ fn station_files_bound_encoding_and_keep_archival_data_after_metadata_updates() 
     let mut sizes: Vec<_> = files
         .iter()
         .map(|file| {
-            let ds = terrio::multidim::open(file.to_str().unwrap()).unwrap();
-            ds.root
-                .dimensions
-                .iter()
-                .find(|d| d.name == "sample")
-                .unwrap()
-                .size
+            let ds = rust_hdf5::H5File::open(file).unwrap();
+            let sample = ds.dataset("sample").unwrap();
+            assert_eq!(
+                sample.attr("CLASS").unwrap().read_string().unwrap(),
+                "DIMENSION_SCALE"
+            );
+            sample.shape()[0]
         })
         .collect();
     sizes.sort();
@@ -319,17 +319,15 @@ fn sqlite_has_typed_constraints_and_metadata_updates_only_append_changed_entitie
             .path()
             .join("objects/observed")
             .join(format!("{object}.nc"));
-        let dataset = terrio::multidim::open(object_path.to_str().unwrap()).unwrap();
+        use rust_hdf5::H5Type;
+        let dataset = rust_hdf5::H5File::open(&object_path).unwrap();
+        let values = dataset.dataset("value").unwrap();
+        assert_eq!(values.datatype().unwrap(), f64::hdf5_type());
         assert_eq!(
-            dataset.array("value").unwrap().info.data_type,
-            terrio::DataType::F64
-        );
-        assert_eq!(
-            dataset.array("valid").unwrap().read().unwrap().bytes,
+            dataset.dataset("valid").unwrap().read_raw::<u8>().unwrap(),
             [1, 0]
         );
-        let values = dataset.array("value").unwrap().read().unwrap().bytes;
-        assert_eq!(f64::from_le_bytes(values[..8].try_into().unwrap()), 0.0);
+        assert_eq!(values.read_raw::<f64>().unwrap(), [0.0, 0.0]);
         assert!(objects.next().await.unwrap().is_none());
         assert!(
             conn.execute("UPDATE station_metadata SET latitude=1000", ())

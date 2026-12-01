@@ -236,7 +236,7 @@ fn process_inundation_artifacts(
                 {
                     return Ok(None);
                 }
-                mask.validate_payload(&report.path, || cancelled(control))?;
+                mask.validate_payload(|| cancelled(control))?;
                 Ok(Some(old.provenance.clone()))
             });
             if let Ok(Some(_)) = same {
@@ -272,7 +272,7 @@ fn process_inundation_artifacts(
             "reopened flood mask metadata differs from the processed inputs".into(),
         ));
     }
-    mask.validate_payload(&staged, || cancelled(control))?;
+    mask.validate_payload(|| cancelled(control))?;
     drop(mask);
     verify_inputs(&rasters)?;
     stage.publish(&staged, &report.path, replace, || cancelled(control))?;

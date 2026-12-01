@@ -97,7 +97,8 @@ Scientific object names are descriptive immutable identities; file checksums
 verify their bytes. Station values and metadata publish through scientific
 revisions. Typed SQLite also catalogs flat forecast, observed-grid and model
 objects. Provider originals are temporary; user-supplied import files remain
-untouched. Extra meteorological station/grid schemas declare variable, units,
+untouched. Canonical scientific arrays use NetCDF-4 backed by HDF5. Extra
+meteorological station/grid schemas declare variable, units,
 time support and missingness explicitly. Schedules and user-authored wind
 forcing tables may be supplied as TOML; acquired paired wind is canonical NetCDF.
 See [registered inputs](inputs.md#manifest-and-payload).

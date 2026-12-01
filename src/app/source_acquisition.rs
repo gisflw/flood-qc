@@ -516,9 +516,10 @@ impl<'a> Attempt<'a> {
                     Some(half.to_rfc3339()),
                     Some((half + TimeDelta::minutes(30)).to_rfc3339()),
                 )?;
+                drop(bytes);
                 sources.push((granule.id.clone(), digest_file(&path)?.0));
                 fields.push(
-                    read_imerg_granule(bytes, bbox)
+                    read_imerg_granule(&path, bbox)
                         .map_err(|e| format!("IMERG {}: {e}", granule.id))?,
                 );
             }

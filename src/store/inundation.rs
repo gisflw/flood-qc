@@ -1,11 +1,10 @@
 use super::{IntervalAxis, StoreError, TimeInterval};
 use chrono::{Offset, Utc};
+use rust_hdf5::{FillValue, H5Dataset, H5Type, format::messages::filter::FILTER_DEFLATE};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use terrio::{
-    DataType,
-    multidim::{Array, Dataset},
-};
+
+use super::netcdf::{Array, DataType, Dataset, matches_type, scalar_attr};
 
 mod raster;
 mod write;
@@ -33,6 +32,14 @@ impl std::hash::Hash for InundationLevel {
 }
 
 impl InundationLevel {
+    const fn index(self) -> usize {
+        match self {
+            Self::Full => 0,
+            Self::Overview4 => 1,
+            Self::Overview16 => 2,
+        }
+    }
+
     pub const fn factor(self) -> usize {
         match self {
             Self::Full => 1,
@@ -227,39 +234,41 @@ fn validate_grid(
 }
 
 /// Lazy reader for the retained scenario flood mask.
-#[derive(Debug)]
 pub struct InundationMask {
-    dataset: Dataset,
+    levels: Vec<H5Dataset>,
     metadata: InundationMetadata,
+}
+
+impl std::fmt::Debug for InundationMask {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InundationMask")
+            .field("metadata", &self.metadata)
+            .finish_non_exhaustive()
+    }
 }
 
 impl InundationMask {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        let dataset = terrio::multidim::open(path_str(path)?).map_err(format_error)?;
-        let attrs = &dataset.root.attributes;
+        let dataset = Dataset::open(path)?;
+        let attrs = &dataset.attributes;
         if attrs["artifact_kind"].as_str() != Some("flood_mask")
             || attrs["Conventions"].as_str() != Some("CF-1.8")
         {
             return Err(schema("unsupported flood-mask schema"));
         }
-        let full = dataset.array("inundation_mask").map_err(format_error)?;
+        let full = dataset.array("inundation_mask")?;
         let [_, height, width] = full
+            .handle
             .shape()
             .try_into()
             .map_err(|_| schema("invalid flood-mask shape"))?;
-        let projection = dataset.array("crs").map_err(format_error)?;
-        if projection.info.attributes["grid_mapping_name"].as_str() != Some("latitude_longitude") {
+        let projection = checked_array(&dataset, "crs", DataType::I32, &[])?;
+        if projection.attributes["grid_mapping_name"].as_str() != Some("latitude_longitude") {
             return Err(schema("invalid flood-mask grid mapping"));
         }
-        let epsg = projection.info.attributes["epsg_code"]
-            .as_i64()
-            .and_then(|n| i32::try_from(n).ok())
-            .ok_or_else(|| schema("missing flood-mask EPSG code"))?;
-        let pixel = |key: &str| {
-            attrs[key]
-                .as_f64()
-                .ok_or_else(|| schema(format!("missing flood-mask {key}")))
-        };
+        let epsg = scalar_attr::<i32>(&projection.handle.attr("epsg_code")?)?;
+        let pixel = |key: &str| scalar_attr::<f64>(&dataset.attr(key)?);
         let metadata = InundationMetadata {
             width,
             height,
@@ -269,10 +278,10 @@ impl InundationMask {
             pixel_width: pixel("pixel_width")?,
             pixel_height: pixel("pixel_height")?,
             timeline: read_timeline(&dataset)?,
-            historical_count: attrs["historical_count"]
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .ok_or_else(|| schema("missing flood-mask history count"))?,
+            historical_count: usize::try_from(scalar_attr::<i64>(
+                &dataset.attr("historical_count")?,
+            )?)
+            .map_err(format_error)?,
             provenance: serde_json::from_str(
                 attrs["processing_json"]
                     .as_str()
@@ -282,6 +291,7 @@ impl InundationMask {
         };
         metadata.validate()?;
         check_forecast_reference(&dataset, &metadata)?;
+        let mut levels = Vec::with_capacity(LEVELS.len());
         for level in LEVELS {
             let (name, y, x) = level.names();
             let (width, height) = metadata.dimensions(level);
@@ -295,62 +305,63 @@ impl InundationMask {
                     (x, width),
                 ],
             )?;
-            if array.info.attributes["units"].as_str()
+            if array.attributes["units"].as_str()
                 != Some(if level == InundationLevel::Full {
                     "1"
                 } else {
                     "%"
                 })
-                || array.info.attributes["coordinates"].as_str()
+                || array.attributes["coordinates"].as_str()
                     != (metadata.historical_count < metadata.timeline.bounds.len())
                         .then_some("forecast_reference_time")
-                || array.info.attributes["_FillValue"].as_u64() != Some(u64::from(FILL))
-                || array.info.attributes["grid_mapping"].as_str() != Some("crs")
-                || array.info.chunks.as_deref() != Some(&level.chunk(width, height))
+                || scalar_attr::<u8>(&array.handle.attr("_FillValue")?)? != FILL
+                || array.handle.fill_value()? != FillValue::UserDefined(vec![FILL])
+                || array.attributes["grid_mapping"].as_str() != Some("crs")
+                || array.handle.chunk_dims().as_deref() != Some(&level.chunk(width, height))
+                || !matches!(array.handle.filters()?.as_slice(), [filter]
+                    if filter.id == FILTER_DEFLATE && filter.cd_values == [1])
             {
                 return Err(schema(format!("invalid {name} attributes or chunking")));
             }
+            check_byte_array_attribute(&array.handle, "valid_range", &[0, level.maximum()])?;
+            if level == InundationLevel::Full {
+                check_byte_array_attribute(&array.handle, "flag_values", &[0, 1])?;
+                if array.attributes["flag_meanings"].as_str() != Some("dry wet") {
+                    return Err(schema("invalid mask flag meanings"));
+                }
+            }
             for (east, (coord, len)) in [(true, (x, width)), (false, (y, height))] {
                 let coordinate = checked_array(&dataset, coord, DataType::F64, &[(coord, len)])?;
-                if coordinate.info.attributes["units"].as_str()
+                if coordinate.attributes["units"].as_str()
                     != Some(if east {
                         "degrees_east"
                     } else {
                         "degrees_north"
                     })
-                    || coordinate.info.attributes["axis"].as_str()
-                        != Some(if east { "X" } else { "Y" })
-                    || coordinate.info.attributes["standard_name"].as_str()
+                    || coordinate.attributes["axis"].as_str() != Some(if east { "X" } else { "Y" })
+                    || coordinate.attributes["standard_name"].as_str()
                         != Some(if east { "longitude" } else { "latitude" })
                 {
                     return Err(schema("invalid mask coordinate metadata"));
                 }
                 for start in (0..len).step_by(CHUNK) {
+                    let count = CHUNK.min(len - start);
                     let values = coordinate
-                        .view()
-                        .slice_axis(0, start, CHUNK.min(len - start), 1)
-                        .and_then(|view| view.read())
-                        .map_err(format_error)?
-                        .bytes;
-                    if values.len() != CHUNK.min(len - start) * 8 {
-                        return Err(schema("incomplete coordinate buffer"));
-                    }
-                    if values
-                        .as_chunks::<8>()
-                        .0
-                        .iter()
-                        .enumerate()
-                        .any(|(i, bytes)| {
-                            f64::from_le_bytes(*bytes)
-                                != metadata.coordinate(level, east, start + i)
-                        })
+                        .handle
+                        .read_numeric_slice_as::<f64>(&[start], &[count])?;
+                    if values.len() != count
+                        || values
+                            .iter()
+                            .enumerate()
+                            .any(|(i, &value)| value != metadata.coordinate(level, east, start + i))
                     {
                         return Err(schema(format!("invalid {coord} coordinates")));
                     }
                 }
             }
+            levels.push(array.handle);
         }
-        Ok(Self { dataset, metadata })
+        Ok(Self { levels, metadata })
     }
 
     pub fn metadata(&self) -> &InundationMetadata {
@@ -374,15 +385,8 @@ impl InundationMask {
             ));
         }
         let (name, _, _) = level.names();
-        let bytes = self
-            .dataset
-            .array(name)
-            .and_then(|array| array.view().isel_axis(0, time))
-            .and_then(|view| view.slice_axis(0, y, height, 1))
-            .and_then(|view| view.slice_axis(1, x, width, 1))
-            .and_then(|view| view.read())
-            .map_err(format_error)?
-            .bytes;
+        let bytes =
+            self.levels[level.index()].read_slice::<u8>(&[time, y, x], &[1, height, width])?;
         if bytes.len()
             != width
                 .checked_mul(height)
@@ -395,18 +399,69 @@ impl InundationMask {
         }
         Ok(bytes)
     }
+
+    pub(crate) fn validate_payload(
+        &self,
+        mut cancelled: impl FnMut() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let times = self.metadata.timeline.bounds.len();
+        let mut pixels = Vec::new();
+        for level in LEVELS {
+            let (name, _, _) = level.names();
+            let variable = &self.levels[level.index()];
+            let (width, height) = self.metadata.dimensions(level);
+            let span = INUNDATION_TILE / level.factor();
+            for time in 0..times {
+                for y in (0..height).step_by(span) {
+                    let rows = span.min(height - y);
+                    for x in (0..width).step_by(span) {
+                        cancelled()?;
+                        let columns = span.min(width - x);
+                        pixels.resize(rows * columns, 0_u8);
+                        variable.read_slice_into(
+                            &mut pixels,
+                            &[time, y, x],
+                            &[1, rows, columns],
+                        )?;
+                        if pixels
+                            .iter()
+                            .any(|&value| value != FILL && value > level.maximum())
+                        {
+                            return Err(schema(format!("invalid values in {name}")));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_byte_array_attribute(
+    dataset: &H5Dataset,
+    name: &str,
+    expected: &[u8],
+) -> Result<(), StoreError> {
+    let attr = dataset.attr(name)?;
+    if !matches_type(&attr.datatype()?, u8::hdf5_type())
+        || attr.read_numeric_as::<u8>()? != expected
+    {
+        return Err(schema(format!("invalid mask {name}")));
+    }
+    Ok(())
 }
 
 fn read_timeline(dataset: &Dataset) -> Result<IntervalAxis, StoreError> {
     let time = dataset.array("time").map_err(format_error)?;
     let [len] = time
+        .handle
         .shape()
         .try_into()
         .map_err(|_| schema("invalid flood-mask time shape"))?;
     let time = checked_array(dataset, "time", DataType::I64, &[("time", len)])?;
-    if time.info.attributes["units"].as_str() != Some(TIME_UNITS)
-        || time.info.attributes["calendar"].as_str() != Some(CALENDAR)
-        || time.info.attributes["bounds"].as_str() != Some("time_bounds")
+    if time.attributes["units"].as_str() != Some(TIME_UNITS)
+        || time.attributes["calendar"].as_str() != Some(CALENDAR)
+        || time.attributes["bounds"].as_str() != Some("time_bounds")
     {
         return Err(schema("invalid flood-mask time metadata"));
     }
@@ -416,22 +471,13 @@ fn read_timeline(dataset: &Dataset) -> Result<IntervalAxis, StoreError> {
         DataType::I64,
         &[("time", len), ("bounds", 2)],
     )?
-    .read()
-    .map_err(format_error)?
-    .bytes;
-    let ends = time.read().map_err(format_error)?.bytes;
-    if bounds.len()
-        != len
-            .checked_mul(16)
-            .ok_or_else(|| schema("time bounds overflow"))?
-        || ends.len()
-            != len
-                .checked_mul(8)
-                .ok_or_else(|| schema("time size overflow"))?
-    {
+    .handle
+    .read_numeric_as::<i64>()?;
+    let ends = time.handle.read_numeric_as::<i64>()?;
+    if len.checked_mul(2) != Some(bounds.len()) || ends.len() != len {
         return Err(schema("incomplete flood-mask time buffers"));
     }
-    let time_zone = dataset.root.attributes["operation_timezone"]
+    let time_zone = dataset.attributes["operation_timezone"]
         .as_str()
         .ok_or_else(|| schema("missing flood-mask operation timezone"))?;
     let zone: chrono_tz::Tz = time_zone.parse().map_err(format_error)?;
@@ -445,20 +491,17 @@ fn read_timeline(dataset: &Dataset) -> Result<IntervalAxis, StoreError> {
             .ok_or_else(|| schema("flood-mask local timestamp is out of range"))
     };
     let bounds = bounds
-        .as_chunks::<16>()
+        .as_chunks::<2>()
         .0
         .iter()
-        .zip(ends.as_chunks::<8>().0)
-        .map(|(bytes, label)| {
-            let [start, end] = bytes.as_chunks::<8>().0 else {
-                unreachable!()
-            };
+        .zip(&ends)
+        .map(|(&[start, end], &label)| {
             if label != end {
                 return Err(schema("flood-mask time label differs from interval end"));
             }
             Ok(TimeInterval {
-                start: local(i64::from_le_bytes(*start))?,
-                end: local(i64::from_le_bytes(*end))?,
+                start: local(start)?,
+                end: local(end)?,
             })
         })
         .collect::<Result<_, StoreError>>()?;
@@ -475,7 +518,7 @@ fn check_forecast_reference(
     use chrono::TimeZone;
 
     if metadata.historical_count == metadata.timeline.bounds.len() {
-        if dataset.array("forecast_reference_time").is_ok() {
+        if dataset.contains("forecast_reference_time") {
             return Err(schema(
                 "historical mask must not invent a forecast reference",
             ));
@@ -484,25 +527,23 @@ fn check_forecast_reference(
     }
 
     let time = checked_array(dataset, "forecast_reference_time", DataType::I64, &[])?;
-    if time.info.attributes["units"].as_str() != Some(TIME_UNITS)
-        || time.info.attributes["calendar"].as_str() != Some(CALENDAR)
-        || time.info.attributes["standard_name"].as_str() != Some("forecast_reference_time")
+    if time.attributes["units"].as_str() != Some(TIME_UNITS)
+        || time.attributes["calendar"].as_str() != Some(CALENDAR)
+        || time.attributes["standard_name"].as_str() != Some("forecast_reference_time")
     {
         return Err(schema("invalid flood-mask forecast reference metadata"));
     }
-    let bytes = time.read().map_err(format_error)?.bytes;
-    let reference = i64::from_le_bytes(
-        bytes
-            .try_into()
-            .map_err(|_| schema("invalid forecast reference size"))?,
-    );
+    let values = time.handle.read_numeric_as::<i64>()?;
+    let [reference] = values.as_slice() else {
+        return Err(schema("invalid forecast reference size"));
+    };
     let zone: chrono_tz::Tz = metadata.timeline.time_zone.parse().map_err(format_error)?;
     let expected = zone
         .from_local_datetime(&metadata.timeline.bounds[metadata.historical_count - 1].end)
         .single()
         .ok_or_else(|| schema("invalid forecast reference local time"))?
         .timestamp();
-    if reference != expected {
+    if *reference != expected {
         return Err(schema(
             "flood-mask forecast reference differs from the last historical interval",
         ));
@@ -516,10 +557,9 @@ fn checked_array(
     kind: DataType,
     shape: &[(&str, usize)],
 ) -> Result<Array, StoreError> {
-    let array = dataset.array(name).map_err(format_error)?;
-    if array.info.data_type != kind
+    let array = dataset.array(name)?;
+    if array.data_type != kind
         || array
-            .info
             .dimensions
             .iter()
             .map(|d| (d.name.as_str(), d.size))

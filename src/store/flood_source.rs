@@ -1,9 +1,9 @@
 use super::netcdf::{
-    add, array, attributes, base, check_coordinate, dimension, i64_bytes, ints, open, write,
+    DataType, add, array, attributes, base, check_coordinate, dimension, i64_bytes, ints, open,
+    scalar_attr, write,
 };
 use super::{IntervalAxis, Provenance, StoreError};
 use std::{collections::HashSet, fs, path::Path};
-use terrio::DataType;
 
 pub(crate) const FLOOD_SOURCE_FILE: &str = "flood_source.nc";
 pub(crate) const FLOOD_SOURCE_DIAGNOSTIC: &str = "flood_source_unavailable.txt";
@@ -116,10 +116,8 @@ fn float32(bytes: Vec<u8>) -> Result<Vec<f32>, StoreError> {
 
 pub(crate) fn read_flood_source(path: &Path) -> Result<FloodSource, StoreError> {
     let (dataset, timeline, provenance) = open(path, "flood_source", "m")?;
-    let historical_count = dataset.root.attributes["historical_count"]
-        .as_u64()
-        .and_then(|value| usize::try_from(value).ok())
-        .ok_or_else(|| StoreError::Schema("invalid flood source historical count".into()))?;
+    let historical_count = usize::try_from(scalar_attr::<i64>(&dataset.attr("historical_count")?)?)
+        .map_err(|_| StoreError::Schema("invalid flood source historical count".into()))?;
     check_coordinate(&dataset, "depth", "m")?;
     check_coordinate(&dataset, "channel_depth", "m")?;
     let source = FloodSource {

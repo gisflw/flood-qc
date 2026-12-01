@@ -3,10 +3,13 @@ use std::path::Path;
 use chrono::{Duration, NaiveDateTime};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use terrio::{
-    DataType,
-    multidim::{Array, ArrayInfo, Dataset, Dimension, Group},
+mod references;
+mod schema;
+pub(super) use self::schema::{
+    Array, DataType, Dataset, Group, attach_dimensions, mark_scale, matches_type, new_file,
+    put_text, scalar_attr, write,
 };
+use self::schema::{ArrayDefinition, Dimension};
 
 use super::{
     BasinForcing, BasinGeometry, GridFrame, GridSeries, IntervalAxis, Provenance, RegularGridSpec,
@@ -28,6 +31,11 @@ impl std::fmt::Display for StoreError {
     }
 }
 impl std::error::Error for StoreError {}
+impl From<rust_hdf5::Hdf5Error> for StoreError {
+    fn from(error: rust_hdf5::Hdf5Error) -> Self {
+        format_error(error)
+    }
+}
 impl From<std::io::Error> for StoreError {
     fn from(e: std::io::Error) -> Self {
         Self::Io(e)
@@ -42,23 +50,13 @@ fn format_error(e: impl std::fmt::Display) -> StoreError {
 fn invalid(e: impl std::fmt::Display) -> StoreError {
     StoreError::InvalidValue(e.to_string())
 }
-fn path(p: &Path) -> Result<&str, StoreError> {
-    p.to_str()
-        .ok_or_else(|| StoreError::InvalidPath("path is not UTF-8".into()))
-}
 fn attr<'a>(v: &'a Value, k: &str) -> Result<&'a str, StoreError> {
     v.get(k)
         .and_then(Value::as_str)
         .ok_or_else(|| StoreError::Schema(format!("missing attribute {k}")))
 }
-pub(super) fn dimension(name: &str, size: usize, index: bool) -> Dimension {
-    Dimension {
-        name: name.into(),
-        path: format!("/{name}"),
-        size,
-        unlimited: false,
-        indexing_variable: index.then(|| format!("/{name}")),
-    }
+pub(super) fn dimension(name: &str, size: usize, coordinate: bool) -> Dimension {
+    Dimension::new(name, size, coordinate)
 }
 pub(super) fn add(
     root: &mut Group,
@@ -78,21 +76,13 @@ pub(super) fn add(
                 .ok_or_else(|| StoreError::Schema(format!("missing dimension {name}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    root.arrays.push(
-        Array::from_bytes(
-            ArrayInfo {
-                name: name.into(),
-                path: format!("/{name}"),
-                data_type: datatype,
-                dimensions,
-                chunks: None,
-                attributes,
-                coordinates: vec![],
-            },
-            bytes,
-        )
-        .map_err(format_error)?,
-    );
+    root.arrays.push(ArrayDefinition {
+        name: name.into(),
+        data_type: datatype,
+        dimensions,
+        attributes,
+        bytes,
+    });
     Ok(())
 }
 pub(super) fn i64_bytes(values: impl IntoIterator<Item = i64>) -> Vec<u8> {
@@ -109,7 +99,7 @@ pub(super) fn base(
 ) -> Result<Group, StoreError> {
     axis.validate().map_err(invalid)?;
     let origin = axis.bounds[0].start;
-    let mut root = Group::new("/");
+    let mut root = Group::new();
     root.attributes = attributes(vec![
         ("artifact_kind", kind.into()),
         ("units", units.into()),
@@ -200,14 +190,6 @@ fn numeric_values(
         attributes(vec![]),
     )
 }
-pub(super) fn write(root: Group, p: &Path) -> Result<(), StoreError> {
-    Dataset {
-        driver: "Memory".into(),
-        root,
-    }
-    .write(path(p)?)
-    .map_err(format_error)
-}
 fn write_grid(p: &Path, series: &GridSeries, kind: &str) -> Result<(), StoreError> {
     write_variable_grid(p, series, kind, "precipitation", "mm", None, None)
 }
@@ -270,9 +252,9 @@ pub(super) fn write_variable_grid(
         let value = root
             .arrays
             .iter_mut()
-            .find(|a| a.info.name == variable)
+            .find(|a| a.name == variable)
             .ok_or_else(|| StoreError::Schema("missing declared grid variable".into()))?;
-        value.info.attributes["cell_methods"] = format!("time: {method}").into();
+        value.attributes["cell_methods"] = format!("time: {method}").into();
     }
     write(root, p)
 }
@@ -329,21 +311,9 @@ pub(super) fn array(
     datatype: DataType,
     dims: &[&str],
 ) -> Result<Vec<u8>, StoreError> {
-    let a = ds.array(name).map_err(format_error)?;
-    if a.info.dimensions.iter().any(|dim| {
-        ds.root
-            .dimensions
-            .iter()
-            .find(|root| root.name == dim.name)
-            .is_none_or(|root| root.size != dim.size)
-    }) {
-        return Err(StoreError::Schema(format!(
-            "invalid {name} dimension sizes"
-        )));
-    }
-    if a.info.data_type != datatype
-        || a.info
-            .dimensions
+    let a = ds.array(name)?;
+    if a.data_type != datatype
+        || a.dimensions
             .iter()
             .map(|d| d.name.as_str())
             .ne(dims.iter().copied())
@@ -352,7 +322,7 @@ pub(super) fn array(
             "invalid {name} type/dimensions"
         )));
     }
-    Ok(a.read().map_err(format_error)?.bytes)
+    a.read()
 }
 pub(super) fn ints(bytes: Vec<u8>) -> Result<Vec<i64>, StoreError> {
     if !bytes.len().is_multiple_of(8) {
@@ -381,8 +351,8 @@ pub(super) fn open(
     kind: &str,
     units: &str,
 ) -> Result<(Dataset, IntervalAxis, Provenance), StoreError> {
-    let ds = terrio::multidim::open(path(p)?).map_err(format_error)?;
-    let attrs = &ds.root.attributes;
+    let ds = Dataset::open(p)?;
+    let attrs = &ds.attributes;
     if attr(attrs, "artifact_kind")? != kind
         || attr(attrs, "units")? != units
         || attr(attrs, "crs")? != "EPSG:4326"
@@ -390,11 +360,11 @@ pub(super) fn open(
         return Err(StoreError::Schema("unsupported artifact metadata".into()));
     }
     let time = ds.array("time").map_err(format_error)?;
-    let units = attr(&time.info.attributes, "units")?
+    let units = attr(&time.attributes, "units")?
         .strip_prefix("seconds since ")
         .ok_or_else(|| StoreError::Schema("invalid time units".into()))?;
-    if attr(&time.info.attributes, "calendar")? != "proleptic_gregorian"
-        || attr(&time.info.attributes, "bounds")? != "time_bounds"
+    if attr(&time.attributes, "calendar")? != "proleptic_gregorian"
+        || attr(&time.attributes, "bounds")? != "time_bounds"
     {
         return Err(StoreError::Schema("invalid time metadata".into()));
     }
@@ -442,7 +412,7 @@ pub(super) fn open(
 }
 pub(super) fn check_coordinate(ds: &Dataset, name: &str, units: &str) -> Result<(), StoreError> {
     let a = ds.array(name).map_err(format_error)?;
-    if attr(&a.info.attributes, "units")? != units {
+    if attr(&a.attributes, "units")? != units {
         return Err(StoreError::Schema(format!("invalid {name} units")));
     }
     Ok(())
@@ -457,9 +427,7 @@ fn read_numeric_values(
     units: &str,
 ) -> Result<(Vec<f64>, Vec<bool>), StoreError> {
     let a = ds.array(variable).map_err(format_error)?;
-    if attr(&a.info.attributes, "units")? != units
-        || attr(&a.info.attributes, "_FillValue")? != "NaN"
-    {
+    if attr(&a.attributes, "units")? != units || !a.valid_nan_fill()? {
         return Err(StoreError::Schema(
             "invalid precipitation attributes".into(),
         ));
@@ -487,7 +455,7 @@ pub(super) fn read_variable_grid(
     units: &str,
 ) -> Result<GridSeries, StoreError> {
     let (ds, timeline, provenance) = open(p, kind, units)?;
-    let attrs = &ds.root.attributes;
+    let attrs = &ds.attributes;
     check_coordinate(&ds, "latitude", "degrees_north")?;
     check_coordinate(&ds, "longitude", "degrees_east")?;
     let latitudes = floats(array(&ds, "latitude", DataType::F64, &["latitude"])?)?;
@@ -496,16 +464,10 @@ pub(super) fn read_variable_grid(
         serde_json::from_str(attr(attrs, "requested_bbox")?).map_err(format_error)?;
     let effective_bbox =
         serde_json::from_str(attr(attrs, "effective_bbox")?).map_err(format_error)?;
-    let resolution_degrees = attrs
-        .get("latitude_resolution_degrees")
-        .and_then(Value::as_f64)
-        .ok_or_else(|| StoreError::Schema("missing grid resolution".into()))?;
+    let resolution_degrees = scalar_attr::<f64>(&ds.attr("latitude_resolution_degrees")?)?;
     if attr(attrs, "latitude_orientation")? != "increasing"
         || attr(attrs, "longitude_orientation")? != "increasing"
-        || attrs
-            .get("longitude_resolution_degrees")
-            .and_then(Value::as_f64)
-            != Some(resolution_degrees)
+        || scalar_attr::<f64>(&ds.attr("longitude_resolution_degrees")?)? != resolution_degrees
     {
         return Err(StoreError::Integrity("grid metadata mismatch".into()));
     }
@@ -535,11 +497,11 @@ fn read_geometry(ds: &Dataset) -> Result<BasinGeometry, StoreError> {
         mini_ids: ints(array(ds, "mini_id", DataType::I64, &["basin"])?)?,
         latitudes: floats(array(ds, "basin_latitude", DataType::F64, &["basin"])?)?,
         longitudes: floats(array(ds, "basin_longitude", DataType::F64, &["basin"])?)?,
-        source: serde_json::from_str(attr(&ds.root.attributes, "geometry_source_json")?)
+        source: serde_json::from_str(attr(&ds.attributes, "geometry_source_json")?)
             .map_err(format_error)?,
     };
     let geometry = serde_json::to_string(&basins).map_err(format_error)?;
-    if attr(&ds.root.attributes, "geometry_sha256")?
+    if attr(&ds.attributes, "geometry_sha256")?
         != format!("{:x}", Sha256::digest(geometry.as_bytes()))
     {
         return Err(StoreError::Integrity("geometry hash mismatch".into()));
@@ -626,10 +588,10 @@ fn result_attributes(root: &mut Group, provenance: &Provenance) -> Result<(), St
     Ok(())
 }
 fn check_result_attributes(ds: &Dataset, provenance: &Provenance) -> Result<(), StoreError> {
-    let mut expected = Group::new("/");
+    let mut expected = Group::new();
     result_attributes(&mut expected, provenance)?;
     for name in ["reference_time", "engine_sha256", "snapshot_sha256"] {
-        if ds.root.attributes.get(name) != expected.attributes.get(name) {
+        if ds.attributes.get(name) != expected.attributes.get(name) {
             return Err(StoreError::Integrity(format!("result {name} mismatch")));
         }
     }
@@ -722,9 +684,9 @@ fn read_float_result(
     meaning: &str,
 ) -> Result<(Vec<f64>, Vec<bool>), StoreError> {
     let a = ds.array(name).map_err(format_error)?;
-    if attr(&a.info.attributes, "units")? != units
-        || attr(&a.info.attributes, "_FillValue")? != "NaN"
-        || attr(&a.info.attributes, "sampling")? != meaning
+    if attr(&a.attributes, "units")? != units
+        || !a.valid_nan_fill()?
+        || attr(&a.attributes, "sampling")? != meaning
     {
         return Err(StoreError::Schema(format!("invalid {name} metadata")));
     }
@@ -748,8 +710,7 @@ fn read_level_result(
     dims: &[&str],
 ) -> Result<(Vec<i32>, Vec<bool>), StoreError> {
     let a = ds.array(name).map_err(format_error)?;
-    if attr(&a.info.attributes, "units")? != "cm"
-        || attr(&a.info.attributes, "sampling")? != "instantaneous"
+    if attr(&a.attributes, "units")? != "cm" || attr(&a.attributes, "sampling")? != "instantaneous"
     {
         return Err(StoreError::Schema(format!("invalid {name} metadata")));
     }
@@ -944,7 +905,7 @@ pub fn read_station_results(path: &Path) -> Result<StationResults, StoreError> {
     let (ds, timeline, provenance) = open(path, "station_results", "cm")?;
     check_result_attributes(&ds, &provenance)?;
     let ids = ds.array("station_id").map_err(format_error)?;
-    if attr(&ids.info.attributes, "encoding")? != "UTF-8" {
+    if attr(&ids.attributes, "encoding")? != "UTF-8" {
         return Err(StoreError::Schema("invalid station ID encoding".into()));
     }
     let bytes = array(
@@ -960,7 +921,6 @@ pub fn read_station_results(path: &Path) -> Result<StationResults, StoreError> {
         &["station"],
     )?)?;
     let width = ds
-        .root
         .dimensions
         .iter()
         .find(|d| d.name == "station_strlen")
@@ -1031,35 +991,4 @@ pub fn read_station_results(path: &Path) -> Result<StationResults, StoreError> {
     };
     results.validate().map_err(invalid)?;
     Ok(results)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn rejects_same_total_shape_with_mismatched_dimension_lengths() {
-        let mut root = Group::new("/");
-        root.dimensions = vec![dimension("time", 2, false), dimension("basin", 3, false)];
-        let dims = vec![dimension("time", 3, false), dimension("basin", 2, false)];
-        root.arrays.push(
-            Array::from_bytes(
-                ArrayInfo {
-                    name: "rain".into(),
-                    path: "/rain".into(),
-                    data_type: DataType::F64,
-                    dimensions: dims,
-                    chunks: None,
-                    attributes: attributes(vec![]),
-                    coordinates: vec![],
-                },
-                vec![0; 48],
-            )
-            .unwrap(),
-        );
-        let ds = Dataset {
-            driver: "Memory".into(),
-            root,
-        };
-        assert!(array(&ds, "rain", DataType::F64, &["time", "basin"]).is_err());
-    }
 }

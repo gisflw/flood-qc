@@ -417,3 +417,71 @@ RSS 232,880 KiB. Its simulation SHA-256 was
 flood source was
 `15d21f366644b03073fcc9a23388585e2b04b2ade63714dd0b287ad271b5af82`.
 Both matched the initial execution and previous replays byte-for-byte.
+
+## Rust NetCDF/HDF5 I/O consolidation
+
+On November 30, the local I/O implementation was exercised in disposable copies
+of the complete-contract workspace, with the preserved workspace and regional
+rasters unchanged. The native baseline and Rust candidate processed the same
+`zero` flood source on the 12,589 × 10,610 EPSG:4618 grid, covering 37 historical
+and 25 forecast times. This qualifies an I/O implementation change, not another
+engine run or a new observed flood-footprint comparison.
+
+| Measurement | Native mask writer | Rust mask writer |
+| --- | ---: | ---: |
+| Processing, validation and publication | 17.71 s | 23.38 s |
+| Peak process RSS | 376,176 KiB | 206,044 KiB |
+| Published mask size | 57,887,787 bytes | 87,101,419 bytes |
+
+These are individual Linux x86-64 release runs on a shared host, with workspace
+copying excluded from the timers. They are not a controlled throughput benchmark
+or a hardware-independent performance guarantee. The candidate used about 45%
+less peak memory, took about 32% longer, and produced a file about 50.5% larger.
+Allocated chunk counts and compression settings matched; the larger Rust DEFLATE
+payloads explain the storage increase. Compression settings and scientific rules
+were held constant.
+
+Independent netCDF-C readback compared all 8,831,497,124 pixels: 8,281,295,980 at
+native resolution, 517,801,928 at 4× and 32,399,216 at 16×. Every pixel matched.
+The comparison also checked dimensions, times/bounds, coordinate values,
+scientific metadata, typed fill/range attributes, chunks and DEFLATE level 1
+without shuffle. h5py checked actual dimension-scale relationships and fill.
+This is decoded equality; the files' byte encodings and physical sizes differ.
+
+The separate release-mode frozen inundation test also passed all 4,344 frame
+checks: four scenarios × 362 times × three resolutions, using unchanged source
+identities, capture-script identity and expected pixel hashes. It completed in
+1,000.14 seconds on the shared host. Frozen engine depths were the inputs; this
+test neither executed MGB nor changed the recorded historical engine discrepancy.
+
+A separate producer used the application's public store APIs to write grid
+series, a grid frame, basin forcing, simulation and station-result fixtures.
+Independent native reads checked all five layouts, including exact i64 mini ID
+`9007199254740993`, f64 precision, signed flow and levels, zero, NaN/masks, i32
+extremes, times and dimension-scale relationships. These are synthetic format
+fixtures, not live provider acquisition or a return to persistent station-result
+products.
+
+The application reader also loaded the four archived ANA station files from a
+disposable copy of the complete-contract workspace. All 184 sample labels,
+missingness and f64 values matched independent netCDF-C decoding of those
+existing files. This checks retained data through the new reader without another
+provider request.
+
+The candidate used rust-hdf5 0.7.16 with Rust compression and thread sharing,
+under the locked application graph and Rust 1.99.1. External oracles were
+netCDF4-python 1.7.5.1.post1 using netCDF-C 4.10.1, and h5py 3.16.0 using HDF5
+2.0.0. Native Python decoders are isolated qualification tools, not application
+or ordinary Rust-test dependencies. Resolved graphs and final Linux CLI/desktop
+dynamic linkage no longer include native NetCDF/HDF5/zlib paths or their former
+network/filter closure. Remaining native crypto paths are governed by the
+[dependency deviations](../../docs/contracts/rules-exceptions.md#existing-deviations-without-approval).
+
+The local adapter covers the application's flat canonical NetCDF-4 profile,
+including compact/dense root links and bounded continuation metadata. It is not
+a general replacement for every HDF5 layout or classic CDF format. IMERG's raw
+grouped HDF5 decoding and each provider's registration retain their own tests;
+the mask and synthetic-format checks do not establish live provider acceptance.
+Windows runtime and operator graphics are separate, unverified qualifications.
+The [implementation specification](../../.dev/changes/workspace-data-and-model-contract.md#station-file-management-and-netcdf-consolidation)
+records final suite status and remaining work.

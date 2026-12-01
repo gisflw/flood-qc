@@ -12,9 +12,6 @@ and Clippy. Dependency versions are recorded in `Cargo.lock`; no minimum Rust
 version is qualified. Toolchain updates are qualified separately.
 Linux is the validation platform; Windows remains unverified.
 
-Both build configurations require the netCDF C library and its development
-files. On Debian or Ubuntu, install `libnetcdf-dev` and `pkg-config`.
-
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
@@ -152,6 +149,7 @@ workspace. The [HGE emblem](assets/branding/README.md) and
 - [Local geometry](docs/contracts/spatial.md): mini topology, map coordinates and station links.
 - [Canonical observations](docs/contracts/observations.md): station NetCDF datasets, registry revisions, review selection, and observed forcing APIs.
 - [Workspace data implementation](.dev/changes/workspace-data-and-model-contract.md): delivered scope, remaining requirements and acceptance evidence for the [full plan](.dev/plans/workspace-data-and-model-contract.md).
+- [Terrio NetCDF/HDF5 contribution](.dev/plans/terrio-netcdf-hdf5-upstream.md): one upstream PR informed by the local I/O implementation.
 - [Agent guidance](AGENTS.md): change and documentation rules.
 - [Legacy worktree record](references/retirement_record.md), [Python map](references/python_map.md),
   and [VB.NET/plugin map](references/vbnet_map.md): retained source references.

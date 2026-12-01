@@ -2517,50 +2517,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hdf5-core"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c3d4ad873a5db535c052705e1b34070391157f4acc0ca50fcdc9c5923780112"
-dependencies = [
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "hdf5-metno-sys"
-version = "0.12.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c25498a6b2db388939b973be69d09516ab5f198944dbe8487bfaf37def8c371"
-dependencies = [
- "libc",
- "libloading",
- "parking_lot",
- "pkg-config",
- "regex",
- "serde",
- "serde_derive",
- "winreg",
-]
-
-[[package]]
-name = "hdf5-reader"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1ac773e9e47f3765399b71525783c203c53844c83d52a73f3f313d0a040e413"
-dependencies = [
- "flate2",
- "hdf5-core",
- "libc",
- "lru 0.16.4",
- "lz4_flex 0.11.6",
- "memmap2 0.9.12",
- "ndarray",
- "parking_lot",
- "rayon",
- "smallvec",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "heapless"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3575,18 +3531,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "libz-sys"
-version = "1.1.33"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fee3f59f4321dab0c78d828942e7aa09d0bd8ad6e78a501977e6bf3d02938045"
-dependencies = [
- "cc",
- "libc",
- "pkg-config",
- "vcpkg",
-]
-
-[[package]]
 name = "linebender_resource_handle"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3672,15 +3616,6 @@ checksum = "b1fe1e773207aeb7fafa41dbd2babed8132229a777635b2f8f6f62866dc64294"
 
 [[package]]
 name = "lru"
-version = "0.16.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f66e8d5d03f609abc3a39e6f08e4164ebf1447a732906d39eb9b99b7919ef39"
-dependencies = [
- "hashbrown 0.16.1",
-]
-
-[[package]]
-name = "lru"
 version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
@@ -3754,16 +3689,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "matrixmultiply"
-version = "0.3.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f607c237553f086e7043417a51df26b2eb899d3caff94e6a67592ff992fedc7"
-dependencies = [
- "autocfg",
- "rawpointer",
-]
-
-[[package]]
 name = "medians"
 version = "3.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3824,7 +3749,6 @@ dependencies = [
  "krilla",
  "lettre",
  "lyon_tessellation",
- "netcdf",
  "png 0.18.1",
  "pollster 0.4.0",
  "proc-macro2",
@@ -3834,6 +3758,7 @@ dependencies = [
  "rfd",
  "roxmltree",
  "rsplot",
+ "rust-hdf5 0.7.16",
  "rustix 1.1.6",
  "same-file",
  "serde",
@@ -4004,21 +3929,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ndarray"
-version = "0.17.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "520080814a7a6b4a6e9070823bb24b4531daac8c4627e08ba5de8c5ef2f2752d"
-dependencies = [
- "matrixmultiply",
- "num-complex",
- "num-integer",
- "num-traits",
- "portable-atomic",
- "portable-atomic-util",
- "rawpointer",
-]
-
-[[package]]
 name = "ndk"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4046,52 +3956,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee6cda3051665f1fb8d9e08fc35c96d5a244fb1be711a03b71118828afc9a873"
 dependencies = [
  "jni-sys 0.3.1",
-]
-
-[[package]]
-name = "netcdf"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db1b055d2ad9d2e845876173c99ac9d8874a56413d5579618da22df35abe342c"
-dependencies = [
- "bitflags 2.13.2",
- "libc",
- "netcdf-sys",
- "semver",
-]
-
-[[package]]
-name = "netcdf-core"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cad5b445e41178e133347ba40e701848971da4fada54d15bd5005c8f58a9558"
-dependencies = [
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "netcdf-reader"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9f1a196246124ca06303e9d11ed268f499852277899e52fb47cc74e08fdd11b"
-dependencies = [
- "hdf5-reader",
- "memmap2 0.9.12",
- "ndarray",
- "netcdf-core",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "netcdf-sys"
-version = "0.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0e415a9513a707eda0d14294c1dbefb19b87a8ff37511a36e969e71f0aa05f4"
-dependencies = [
- "hdf5-metno-sys",
- "libz-sys",
- "parking_lot",
- "semver",
 ]
 
 [[package]]
@@ -4147,15 +4011,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
 dependencies = [
  "num-integer",
- "num-traits",
-]
-
-[[package]]
-name = "num-complex"
-version = "0.4.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73f88a1307638156682bada9d7604135552957b7818057dcef22705b4d509495"
-dependencies = [
  "num-traits",
 ]
 
@@ -5251,12 +5106,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rawpointer"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60a357793950651c4ed0f3f52338f53b2f809f32d83a07f72909fa13e4c6c1e3"
-
-[[package]]
 name = "rayon"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5540,7 +5389,7 @@ dependencies = [
  "medians",
  "png 0.18.1",
  "rfd",
- "rust-hdf5",
+ "rust-hdf5 0.2.28",
  "tiff",
  "tz-rs",
  "tzdb",
@@ -5647,6 +5496,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29fdee252e1681973e737d12c31f4edcaf30c4a9a1e3a7af4d12cbfdc60ff43d"
 dependencies = [
  "flate2",
+]
+
+[[package]]
+name = "rust-hdf5"
+version = "0.7.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf2c37ca635ade111281dabd624ae8f5cacebd9364e89eb9e7d70be612d3dbb1"
+dependencies = [
+ "flate2",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -6489,13 +6348,11 @@ dependencies = [
  "flate2",
  "geo",
  "half",
- "hdf5-reader",
  "image-webp",
  "jpeg-decoder",
  "jpeg-encoder 0.7.1",
  "jxl-oxide",
  "libc",
- "netcdf-reader",
  "png 0.18.1",
  "quick-xml 0.42.0",
  "rayon",
@@ -7385,12 +7242,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
-name = "vcpkg"
-version = "0.2.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
-
-[[package]]
 name = "vello_common"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7449,7 +7300,7 @@ dependencies = [
  "http-cache-reqwest",
  "image",
  "log",
- "lru 0.18.5",
+ "lru",
  "reqwest",
  "reqwest-middleware",
  "rustls",
@@ -8381,17 +8232,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
-]
-
-[[package]]
-name = "winreg"
-version = "0.56.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
-dependencies = [
- "cfg-if",
- "serde",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
