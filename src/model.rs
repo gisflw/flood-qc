@@ -1,13 +1,13 @@
 use serde::Serialize;
 
+mod definition;
+pub(crate) use self::definition::{EngineDefinition, definition, regional, stage_baseline};
 mod input;
 mod output;
 mod process;
 
 pub(crate) use self::input::{read_basin_geometry, write_metadata, write_rainfall};
-pub(crate) use self::output::{
-    HistoryResults, decode_outputs, quantize_levels, read_history, reference_levels,
-};
+pub(crate) use self::output::decode_outputs;
 pub(crate) use self::process::{EnginePlan, EngineStream, ProcessOutcome, run_engine};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,21 +24,6 @@ pub(crate) enum PrerequisiteCode {
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-
-pub(crate) const REQUIRED_INPUTS: &[&str] = &[
-    "PARHIG.hig",
-    "Previsao.meta",
-    "MINI.gtp",
-    "albiaf.hig",
-    "paruso.hig",
-    "Cell.hig",
-    "COTA_AREA.FLP",
-    "face.con",
-    "Azimute_Mini.txt",
-    "medias.cli",
-    "FCORPLU.txt",
-    "curvas_chave_parametros.txt",
-];
 
 #[derive(Debug)]
 pub(crate) struct Prerequisite {
@@ -116,9 +101,16 @@ pub(crate) fn inspect(executable: &Path, input_dir: &Path) -> Vec<Prerequisite> 
         directory("engine.input_dir", input_dir),
     ];
     if findings[1].code == PrerequisiteCode::Ok {
-        findings.extend(REQUIRED_INPUTS.iter().map(|name| {
+        findings.extend(regional().required_inputs().iter().map(|name| {
             file(
-                &format!("engine.input.{name}"),
+                &format!(
+                    "engine.input.{}",
+                    if *name == regional().geometry {
+                        "geometry"
+                    } else {
+                        name
+                    }
+                ),
                 &input_dir.join(name),
                 false,
             )
@@ -181,4 +173,4 @@ pub(crate) use self::calibration::{
 };
 
 mod flood_source;
-pub(crate) use self::flood_source::{FloodHistory, capture_flood_history, capture_flood_source};
+pub(crate) use self::flood_source::capture_flood_source;

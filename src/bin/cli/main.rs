@@ -17,7 +17,7 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
-    /// Acquire standalone source files and normalize them for ingestion.
+    /// Acquire source data and register canonical workspace datasets.
     Acquisition {
         #[command(subcommand)]
         command: acquisition::AcquisitionCommand,
@@ -435,6 +435,34 @@ fn calibration_action(
 }
 #[derive(Subcommand)]
 enum RunCommand {
+    /// Preview old history and unreferenced inputs, or explicitly apply pruning.
+    Prune {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        before: String,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Retain a result set when the active results change.
+    Keep {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        id: String,
+    },
+    /// Release a retained experiment recipe and its input references.
+    Release {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        id: String,
+    },
+    /// List retained experiment recipes.
+    Retained {
+        #[arg(long)]
+        workspace: PathBuf,
+    },
     Export {
         #[arg(long)]
         run: PathBuf,
@@ -458,10 +486,10 @@ enum RunCommand {
         bundle: PathBuf,
         #[arg(long)]
         engine: PathBuf,
-        #[command(flatten)]
-        policy: InputPolicy,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        replacement: ReplacementOptions,
     },
 }
 #[derive(Subcommand)]
@@ -497,14 +525,44 @@ enum InundationCommand {
         json: bool,
     },
 }
+#[derive(Clone, Default, Args)]
+struct ReplacementOptions {
+    /// Retain the reviewed experiment's recipe and required inputs before replacement.
+    #[arg(long, value_name = "RUN_ID", conflicts_with = "discard_active")]
+    retain_active: Option<String>,
+    /// Discard the reviewed experiment before replacement.
+    #[arg(long, value_name = "RUN_ID", conflicts_with = "retain_active")]
+    discard_active: Option<String>,
+}
+impl ReplacementOptions {
+    fn configure(&self, control: &mgb_ops::OperationControl) -> mgb_ops::OperationControl {
+        use mgb_ops::store::{CacheReplacement, RetentionDecision};
+        let choice = self
+            .retain_active
+            .as_ref()
+            .map(|id| (id, RetentionDecision::Retain))
+            .or_else(|| {
+                self.discard_active
+                    .as_ref()
+                    .map(|id| (id, RetentionDecision::Discard))
+            });
+        match choice {
+            Some((id, decision)) => control.clone().with_replacement(CacheReplacement {
+                expected_active: Some(id.clone()),
+                decision,
+            }),
+            None => control.clone(),
+        }
+    }
+}
 #[derive(Args)]
 struct RunOptions {
+    #[command(flatten)]
+    replacement: ReplacementOptions,
     #[arg(long)]
     workspace: PathBuf,
     #[arg(long)]
     config: Option<PathBuf>,
-    #[command(flatten)]
-    input_policy: InputPolicy,
     #[arg(long)]
     force: bool,
     #[arg(long)]
@@ -513,6 +571,12 @@ struct RunOptions {
     lookback_days: Option<u32>,
     #[arg(long)]
     forecast_days: Option<u32>,
+    /// Historical rainfall source: stations or registered IMERG grids.
+    #[arg(long)]
+    historical_rainfall: Option<String>,
+    /// Registered IMERG day object ID; repeat for multiple days.
+    #[arg(long = "imerg-object")]
+    imerg_objects: Vec<String>,
     /// Select zero, a forecast product/cycle, or a JSON scenario value. Repeat to select a set.
     #[arg(long = "scenario")]
     scenarios: Vec<mgb_ops::app::RunScenario>,
@@ -534,10 +598,10 @@ fn parse_parameter<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, Str
     serde_json::from_str(value).map_err(|error| error.to_string())
 }
 
-fn parse_routing(value: &str) -> Result<mgb_ops::app::RoutingMode, String> {
+fn parse_routing(value: &str) -> Result<mgb_ops::store::RoutingMode, String> {
     match value {
-        "inertial" => Ok(mgb_ops::app::RoutingMode::Inertial),
-        "muskingum_cunge" => Ok(mgb_ops::app::RoutingMode::MuskingumCunge),
+        "inertial" => Ok(mgb_ops::store::RoutingMode::Inertial),
+        "muskingum_cunge" => Ok(mgb_ops::store::RoutingMode::MuskingumCunge),
         _ => Err("Use inertial or muskingum_cunge".into()),
     }
 }
@@ -561,6 +625,12 @@ impl RunOptions {
                 reference_time: self.reference_time,
                 lookback_days: self.lookback_days,
                 forecast_days: self.forecast_days,
+                historical_rainfall: match self.historical_rainfall.as_deref() {
+                    Some("stations") if self.imerg_objects.is_empty() => Some(mgb_ops::store::HistoricalRainfall::Stations),
+                    Some("imerg") if !self.imerg_objects.is_empty() => Some(mgb_ops::store::HistoricalRainfall::Imerg { object_ids: self.imerg_objects }),
+                    None if self.imerg_objects.is_empty() => None,
+                    _ => return Err("select --historical-rainfall imerg with one or more --imerg-object values, or stations without objects".into()),
+                },
                 scenarios: (!self.scenarios.is_empty()).then_some(self.scenarios),
                 forcing: self.forcing.as_deref().map(parse_parameter).transpose()?,
                 calibration: self
@@ -583,36 +653,10 @@ impl RunOptions {
     }
 }
 
-#[derive(Args, Clone, Default)]
-struct InputPolicy {
-    /// Save the previous unsaved inputs before replacing them.
-    #[arg(long, conflicts_with = "discard_inputs")]
-    save_inputs_to: Option<PathBuf>,
-    /// Explicitly discard the previous inputs when replacing them.
-    #[arg(long)]
-    discard_inputs: bool,
-}
-impl InputPolicy {
-    fn control(&self, control: &mgb_ops::OperationControl) -> mgb_ops::OperationControl {
-        if let Some(destination) = &self.save_inputs_to {
-            control
-                .clone()
-                .with_input_disposition(mgb_ops::app::InputDisposition::Save {
-                    destination: destination.clone(),
-                })
-        } else if self.discard_inputs {
-            control
-                .clone()
-                .with_input_disposition(mgb_ops::app::InputDisposition::Discard)
-        } else {
-            control.clone()
-        }
-    }
-}
 #[derive(Subcommand)]
 enum InputCommand {
-    /// Capture a self-contained input set from the current session selections.
-    Capture(RunOptions),
+    /// Register the current session selections for later execution or export.
+    Capture(Box<RunOptions>),
     /// Validate and inspect an independently saved input set.
     Open {
         #[arg(long)]
@@ -622,10 +666,13 @@ enum InputCommand {
     Save {
         #[arg(long)]
         workspace: PathBuf,
+        /// Captured operation ID; defaults to the active experiment.
+        #[arg(long)]
+        run_id: Option<String>,
         #[arg(long)]
         output: PathBuf,
     },
-    /// Discard current inputs, preserving run manifests.
+    /// Clear the current input selection while retaining registrations and runs.
     Discard {
         #[arg(long)]
         workspace: PathBuf,
@@ -638,21 +685,21 @@ enum InputCommand {
         inputs: PathBuf,
         #[arg(long)]
         engine: PathBuf,
-        #[command(flatten)]
-        policy: InputPolicy,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        replacement: ReplacementOptions,
     },
 }
 
 #[derive(Subcommand)]
 enum OperationCommand {
     /// Acquire configured inputs, prepare, execute and publish.
-    RunAll(RunOptions),
+    RunAll(Box<RunOptions>),
     /// Freeze selected saved inputs to a new directory for later execution.
     Prepare {
         #[command(flatten)]
-        options: RunOptions,
+        options: Box<RunOptions>,
         #[arg(long)]
         output: PathBuf,
     },
@@ -661,10 +708,10 @@ enum OperationCommand {
         workspace: PathBuf,
         #[arg(long)]
         prepared: PathBuf,
-        #[command(flatten)]
-        policy: InputPolicy,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        replacement: ReplacementOptions,
     },
 }
 #[derive(Subcommand)]
@@ -717,6 +764,11 @@ enum ConfigCommand {
 }
 #[derive(Subcommand)]
 enum WorkspaceCommand {
+    /// Register a complete IMERG UTC-day grid.
+    Imerg {
+        #[command(subcommand)]
+        command: WorkspaceImergCommand,
+    },
     /// Initialize the workspace assets using config.toml.
     Init {
         #[arg(long)]
@@ -735,6 +787,19 @@ enum WorkspaceCommand {
         engine_input_dir: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+    },
+}
+#[derive(Subcommand)]
+enum WorkspaceImergCommand {
+    Register {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        source: PathBuf,
+    },
+    List {
+        #[arg(long)]
+        workspace: PathBuf,
     },
 }
 fn run() -> Result<bool, Box<dyn std::error::Error>> {
@@ -931,6 +996,30 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         }
         Command::Run { command } => {
             match command {
+                RunCommand::Prune {
+                    workspace,
+                    before,
+                    apply,
+                } => {
+                    serde_json::to_writer_pretty(
+                        &mut out,
+                        &mgb_ops::app::prune_workspace_history(&workspace, &before, apply)?,
+                    )?;
+                }
+                RunCommand::Keep { workspace, id } => {
+                    mgb_ops::app::keep_workspace_results(&workspace, &id, true)?;
+                    write!(out, "Retained {id}")?;
+                }
+                RunCommand::Release { workspace, id } => {
+                    mgb_ops::app::keep_workspace_results(&workspace, &id, false)?;
+                    write!(out, "Released {id}")?;
+                }
+                RunCommand::Retained { workspace } => {
+                    serde_json::to_writer(
+                        &mut out,
+                        &mgb_ops::app::retained_workspace_results(&workspace)?,
+                    )?;
+                }
                 RunCommand::Export {
                     run,
                     inputs,
@@ -951,15 +1040,15 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                     workspace,
                     bundle,
                     engine,
-                    policy,
                     json,
+                    replacement,
                 } => {
                     let result = progress::run(&mut out, true, |control| {
                         mgb_ops::app::regenerate_run(
                             &workspace,
                             &bundle,
                             &engine,
-                            &policy.control(control),
+                            &replacement.configure(control),
                         )
                     })?;
                     let Some(report) = operation_result(result, json, &mut out)? else {
@@ -1060,13 +1149,12 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             match command {
                 InputCommand::Capture(options) => {
                     let json = options.json;
-                    let policy = options.input_policy.clone();
                     let force = options.force;
-                    let session = options.session()?;
+                    let session = (*options).session()?;
                     let result = progress::run(&mut out, json, |control| {
                         mgb_ops::app::capture_workspace_inputs(
                             &session,
-                            &policy.control(control).with_force_acquisition(force),
+                            &control.clone().with_force_acquisition(force),
                         )
                     })?;
                     let manifest = result?;
@@ -1078,10 +1166,24 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                         &mgb_ops::store::read_input_set(&inputs)?,
                     )?;
                 }
-                InputCommand::Save { workspace, output } => {
+                InputCommand::Save {
+                    workspace,
+                    run_id,
+                    output,
+                } => {
                     serde_json::to_writer_pretty(
                         &mut out,
-                        &mgb_ops::app::save_workspace_inputs(&workspace.canonicalize()?, &output)?,
+                        &match run_id {
+                            Some(id) => mgb_ops::app::save_registered_inputs(
+                                &workspace.canonicalize()?,
+                                &id,
+                                &output,
+                            )?,
+                            None => mgb_ops::app::save_workspace_inputs(
+                                &workspace.canonicalize()?,
+                                &output,
+                            )?,
+                        },
                     )?;
                 }
                 InputCommand::Discard { workspace } => {
@@ -1091,15 +1193,15 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                     workspace,
                     inputs,
                     engine,
-                    policy,
                     json,
+                    replacement,
                 } => {
                     let result = progress::run(&mut out, json, |control| {
                         mgb_ops::app::execute_input_set(
                             &workspace,
                             &inputs,
                             &engine,
-                            &policy.control(control),
+                            &replacement.configure(control),
                         )
                     })?;
                     let Some(report) = operation_result(result, json, &mut out)? else {
@@ -1117,8 +1219,8 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             let json = options.json;
             let report = progress::run_all(&mut out, json, |control| {
                 let configured = options
-                    .input_policy
-                    .control(control)
+                    .replacement
+                    .configure(control)
                     .with_force_acquisition(options.force);
                 options
                     .operation()
@@ -1168,8 +1270,8 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                 OperationCommand::Execute {
                     workspace,
                     prepared,
-                    policy,
                     json,
+                    replacement,
                 },
         } => {
             let invocation_dir = std::env::current_dir()?;
@@ -1180,7 +1282,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                         invocation_dir,
                         prepared,
                     },
-                    &policy.control(control),
+                    &replacement.configure(control),
                 )
             })?;
             let Some(report) = operation_result(result, json, &mut out)? else {
@@ -1272,6 +1374,23 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         } => {
             write!(out, "{}", mgb_ops::example_config())?;
             out.flush()?;
+            Ok(true)
+        }
+        Command::Workspace {
+            command: WorkspaceCommand::Imerg { command },
+        } => {
+            match command {
+                WorkspaceImergCommand::Register { workspace, source } => writeln!(
+                    out,
+                    "{}",
+                    mgb_ops::app::register_workspace_imerg(&workspace, &source)?
+                )?,
+                WorkspaceImergCommand::List { workspace } => {
+                    for id in mgb_ops::app::imerg_choices(&workspace)? {
+                        writeln!(out, "{id}")?;
+                    }
+                }
+            }
             Ok(true)
         }
         Command::Workspace {

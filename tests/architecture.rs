@@ -335,9 +335,16 @@ impl<'ast> Visit<'ast> for Gate {
             let asset = syn::parse2::<syn::LitStr>(mac.tokens.clone());
             let valid = mac.path.is_ident("include_str")
                 && asset.is_ok_and(|literal| {
-                    self.owner == "interface"
+                    (self.owner == "interface"
                         && self.source.as_deref() == Some(Path::new("bin/desktop/icons.rs"))
-                        && literal.value() == "../../../assets/desktop/br.ufrgs.hge.MgbOps.desktop"
+                        && literal.value() == "../../../assets/desktop/br.ufrgs.hge.MgbOps.desktop")
+                        || (self.owner == "model"
+                            && self.source.as_deref() == Some(Path::new("model/definition.rs"))
+                            && literal.value() == "../../assets/engines/regional-rsh.toml")
+                        || (self.owner == "store"
+                            && self.source.as_deref()
+                                == Some(Path::new("store/observations/relational.rs"))
+                            && literal.value() == "../sql/observations.sql")
                 });
             if !valid {
                 self.error("include_str permits only approved static text at its designated use");
@@ -420,6 +427,7 @@ impl<'ast> Visit<'ast> for Gate {
                         "Copy",
                         "Default",
                         "PartialEq",
+                        "Hash",
                         "Eq",
                         "PartialOrd",
                         "Ord",
@@ -487,6 +495,7 @@ impl<'ast> Visit<'ast> for Gate {
                         "version",
                         "subcommand",
                         "help",
+                        "value_name",
                         "about",
                     ];
                     if !path_keys.contains(&key.as_str()) && !plain_keys.contains(&key.as_str()) {
@@ -513,11 +522,16 @@ impl<'ast> Visit<'ast> for Gate {
     }
 }
 fn contains_bang(tokens: proc_macro2::TokenStream) -> bool {
-    tokens.into_iter().any(|token| match token {
-        proc_macro2::TokenTree::Punct(p) => p.as_char() == '!',
-        proc_macro2::TokenTree::Group(g) => contains_bang(g.stream()),
-        _ => false,
-    })
+    let tokens = tokens.into_iter().collect::<Vec<_>>();
+    tokens.iter().any(|token|matches!(token,proc_macro2::TokenTree::Group(g) if contains_bang(g.stream())))
+        || tokens.windows(3).any(|parts|matches!(parts,
+            [proc_macro2::TokenTree::Ident(_),proc_macro2::TokenTree::Punct(p),proc_macro2::TokenTree::Group(_)] if p.as_char()=='!'))
+}
+
+#[test]
+fn logical_not_is_an_expression_and_nested_macro_invocations_still_fail() {
+    assert!(check("app", "fn x(value: bool) { assert!(!value); }").is_empty());
+    assert!(!check("app", "fn x() { assert!(unknown!()); }").is_empty());
 }
 fn private_modules(items: &[Item]) -> Vec<String> {
     items
@@ -758,13 +772,19 @@ fn graph_fixtures() {
 }
 
 #[test]
-fn removed_sql_storage_macros_are_rejected() {
-    for source in [
-        r#"const DDL: &str = include_str!("sql/observations.sql");"#,
-        "fn x() { rusqlite::params![row.id, None::<f64>]; }",
-    ] {
-        assert!(!check("store", source).is_empty());
-    }
+fn observation_schema_is_limited_to_its_store_module() {
+    let schema = r#"const DDL: &str = include_str!("../sql/observations.sql");"#;
+    let source = Path::new("store/observations/relational.rs");
+    assert!(check_source("store", schema, 3, Some(source)).is_empty());
+    assert!(!check_source("app", schema, 3, Some(source)).is_empty());
+    assert!(!check_source("store", schema, 3, Some(Path::new("store/forecast.rs"))).is_empty());
+    assert!(
+        !check(
+            "store",
+            "fn x() { rusqlite::params![row.id, None::<f64>]; }"
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -933,16 +953,58 @@ fn json_literals_check_embedded_rust_paths() {
     assert!(!check("app", r#"fn f() { json!({"key":1}); }"#).is_empty());
 }
 
+// Cargo.lock includes optional dependencies. Qualification is allowed only in its
+// named test feature; these checks do not replace a resolved-feature/source audit.
+// SQLite is an owned-store implementation detail. Defaults remain disabled;
+// no native SQLite or legacy Parquet graph is accepted by this source gate.
 #[test]
-fn operational_storage_has_no_sqlite_dependency() {
+fn registered_storage_dependency_policy() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest: toml::Value =
+        toml::from_str(&fs::read_to_string(root.join("Cargo.toml")).unwrap()).unwrap();
+    let dependency = &manifest["dependencies"]["turso"];
+    assert_eq!(dependency["version"].as_str(), Some("=0.9.0-pre.6"));
+    assert_eq!(dependency["default-features"].as_bool(), Some(false));
+    assert!(dependency.get("optional").is_none());
+    assert!(dependency.get("features").is_none());
+    assert!(dependency.get("path").is_none());
+    assert!(dependency.get("git").is_none());
+    assert!(manifest["dependencies"].get("parquet").is_none());
     let lock: toml::Value =
         toml::from_str(&fs::read_to_string(root.join("Cargo.lock")).unwrap()).unwrap();
     for package in lock["package"].as_array().unwrap() {
         let name = package["name"].as_str().unwrap();
         assert!(
-            !name.contains("sqlite"),
-            "operational SQLite dependency: {name}"
+            !["libsqlite3-sys", "rusqlite", "parquet", "zstd-sys"].contains(&name),
+            "unapproved persistence dependency {name}"
         );
+        if name.starts_with("turso") {
+            assert_eq!(package["version"].as_str(), Some("0.9.0-pre.6"));
+            assert!(
+                [
+                    "turso",
+                    "turso_core",
+                    "turso_ext",
+                    "turso_macros",
+                    "turso_parser",
+                    "turso_sdk_kit",
+                    "turso_sdk_kit_macros",
+                    "turso_sqlite"
+                ]
+                .contains(&name)
+            );
+        }
+    }
+    let mut files = Vec::new();
+    sources(&root.join("src"), &mut files);
+    for path in files {
+        if !path.starts_with(root.join("src/store")) {
+            let source = fs::read_to_string(&path).unwrap();
+            assert!(
+                !source.contains("turso::"),
+                "database API outside store: {}",
+                path.display()
+            );
+        }
     }
 }

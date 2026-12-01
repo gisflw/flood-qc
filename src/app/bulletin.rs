@@ -370,6 +370,8 @@ pub(super) fn retained_result(
     let model = read_model(root, scenario_id, None, false)?;
     let reference = model
         .reference
+        .as_deref()
+        .ok_or("retained scenario lacks forecast coverage")?
         .parse()
         .map_err(|_| "invalid forecast reference time")?;
     Ok((model, reference))

@@ -69,7 +69,7 @@ Overrides can replace missing/empty strings but cannot repair malformed syntax
 or wrong types. Reject all-whitespace effective paths; preserve whitespace in
 other paths. Do not echo source configuration lines or unrelated values in errors.
 There are no profiles, includes, environment/dotenv loading, generic parameter
-flags, implicit variable/tilde expansion, YAML fallback, or migration commands.
+flags, implicit variable/tilde expansion, YAML fallback, or implicit migration.
 
 ## Operating layout
 
@@ -77,66 +77,48 @@ Select the same workspace directory in the CLI and desktop.
 
 ```text
 workspace/
-├── config.toml                 Routine provider, run, grid and interpolation defaults
-├── source/                     Regional geometry, rasters and source inventory
-├── model/
-│   ├── engine                  Installed MGB executable (engine.exe on Windows)
-│   └── Input/                  Baseline model inputs, calibration and initial state
-├── downloads/                  Original provider responses where retained
+├── config.toml
+├── model/                         Installed executable and reviewed input folder
+├── downloads/                     Disposable provider staging
 ├── assets/
-│   ├── observations/           Canonical stations, samples, edits, offsets and coverage
-│   └── forecasts/              Normalized forecast bases and discovery metadata
+│   ├── registry.sqlite            Typed scientific registry and file catalogs
+│   └── objects/
+│       ├── observed/              Archival canonical station and grid NetCDF
+│       ├── forecast/              Canonical native forecast NetCDF
+│       └── model/                 Shared model input files
+├── runs/<run-id>.toml              Sole recipe, inputs and outcome authority
 ├── cache/
-│   ├── inputs/                 Current frozen input set; see the input-set contract
-│   │   └── current.json        Selects the current input set
-│   └── run/                    Results and rainfall from one successful execution
-│       └── active.json         Selects the active successful generation
-└── runs/
-    └── history/                Past attempt manifests and bounded diagnostics
+│   ├── active.toml                 Active experiment ID
+│   └── <scenario>/                Scientific inputs, simulation.nc, maps, state, logs
+└── work/                          Disposable preparation, workers and recovery
 ```
 
-This is the operating layout, not an exhaustive list of generated files.
-Regional source and engine paths can be configured elsewhere. Generation members
-are application-managed; use the selected manifests rather than guessing filenames.
+Scientific files have descriptive names without checksums or registry revision
+numbers. Station sample names identify their series and time bounds; forecast
+names identify provider, model, product and cycle. A numeric suffix distinguishes
+occupied names without overwriting retained files. The registry maps immutable
+identities to files and records scientific revisions, checksums and byte lengths;
+readers resolve that metadata instead of deriving identity from a filename.
+Station values and metadata publish through scientific
+revisions. Typed SQLite also catalogs flat forecast, observed-grid and model
+objects. Provider originals are temporary; user-supplied import files remain
+untouched. Canonical scientific arrays use NetCDF-4 backed by HDF5. Extra
+meteorological station/grid schemas declare variable, units,
+time support and missingness explicitly. Schedules and user-authored wind
+forcing tables may be supplied as TOML; acquired paired wind is canonical NetCDF.
+See [registered inputs](inputs.md#manifest-and-payload).
 
-### Data roles and retention
+Run IDs use the local operational reference hour as `YYYYMMDD-HH`; repeated
+attempts receive distinct suffixes. Full timestamps and timezone are retained
+in the manifest. Runs refer to shared registered inputs; they do not retain a
+separate permanent copy for each attempt. Failed runs retain diagnostics and
+leave active cache unchanged. Use [experiment retention](operations.md#active-run-and-rainfall-cache)
+and [portable input exports](inputs.md#capture-export-and-replay) when needed.
 
-| Area | Question it answers | Lifetime |
-| --- | --- | --- |
-| `assets/` | What data have we acquired and reviewed? | Updated by acquisition and review |
-| `cache/inputs/` | Which exact values and settings did this attempt select? | Replaced through the explicit input save/discard workflow |
-| `cache/run/` | What did the last successful execution produce? | Replaced only by a successfully published generation |
-| `runs/history/` | What happened in past attempts? | Manifests and bounded diagnostics, not full result archives |
-| Independently saved inputs or exported runs | What has the operator chosen to preserve? | Retained at an explicit destination under operator control |
-
-Inputs and results have separate lifecycles: a failed attempt can leave new
-current inputs while the previous successful results remain active. See
-[input retention](inputs.md#retention-and-failure-behavior) and
-[result publication](operations.md#active-run-and-rainfall-cache).
-
-### Data formats
-
-| Data | Format | Contract |
-| --- | --- | --- |
-| Stations, observations, review instructions, offsets and coverage | Typed Parquet 2 with Zstandard compression | [Observations](observations.md#data-model) |
-| Wind observations and reservoir schedules | Typed Parquet 2 with Zstandard compression | [Forcing](saved-data.md#forcing-state-and-calibration) |
-| Normalized forecast bases | NetCDF | [Forecasts](forecasts.md#native-values-and-persistence) |
-| Working rainfall grids and basin forcing | NetCDF | [Scenarios](operations.md#scenarios) |
-| Basin and station results | NetCDF | [Results](operations.md#engine-and-canonical-results) |
-| Input/run manifests and generation pointers | JSON | [Input sets](inputs.md#manifest-and-payload), [operations](operations.md) |
-| Routine defaults | TOML | [Configuration](#configuration) |
-| Regional geometry | Spatial files, including GeoPackage | [Spatial data](spatial.md) |
-
-Atomic manifests select complete generations; readers never depend on
-half-written tables. There is no operational SQLite dependency, migration path
-or fallback. Existing spatial GeoPackage files remain readable through the pure
-Rust spatial reader.
-
-Run `mgb-ops workspace init --workspace /region` to initialize canonical assets.
-Inventory import and workspace acquisition can also initialize them. Start a
-fresh workspace from regional source files for this layout. See
-[acquisition](acquisition.md) for provider updates, [operations](operations.md)
-for scenario selection and [run input sets](inputs.md) for independent saves.
+Initialize a new workspace with `mgb-ops workspace init --workspace /region`.
+Configuration and reviewed model sources must already be present. The registry
+starts empty; import the station inventory and acquire fresh inputs. Existing
+incompatible application stores are rejected without modification or migration.
 
 ## Path resolution
 
@@ -177,18 +159,18 @@ Required filenames relative to `engine.input_dir`, in report order:
 
 | Group | Files |
 | --- | --- |
-| Preparation templates | `PARHIG.hig`, `Previsao.meta`, `MINI.gtp` |
-| Calibration/geometry | `albiaf.hig`, `paruso.hig`, `Cell.hig`, `COTA_AREA.FLP`, `face.con`, `Azimute_Mini.txt` |
+| Simulation controls and geometry | `PARHIG.hig`, `Cell.hig` |
+| Calibration and hydraulic support | `albiaf.hig`, `paruso.hig`, `COTA_AREA.FLP`, `face.con`, `Azimute_Mini.txt` |
 | Supporting parameters | `medias.cli`, `FCORPLU.txt`, `curvas_chave_parametros.txt` |
 
-This is the initial RS layout, not a universal MGB contract. The engine trace in
+The tool-owned regional engine definition supplies this list and derives its
+`MINI.gtp` alias from selected geometry. Previsao.meta is generated transiently. The engine trace in
 the [RS reference](../../references/regression/rs-hourly/README.md) and legacy
 rainfall preparation establish the list. Do not require every discovered input,
 `HAND_Flood.asc`, backups, forcing binaries, observed flows/levels, wind, saved
 state, or run-specific dates/horizons.
 
-Report metadata presence of `assets/observations/`, `cache/`, and
-`cache/run/`. Absence or inaccessible metadata is informational. Inspection
+Report metadata presence of the optional registry, workspace cache, and runs directory. Absence or inaccessible metadata is informational. Inspection
 does not load those stores or determine which generation is active.
 
 Always report unchecked geometry/input contents, forcing, saved state, runtime
@@ -216,7 +198,7 @@ Stable `check` identifiers:
 | `workspace`, `config`, `geometry` | Selected workspace, effective configuration, and geometry file |
 | `dependent_checks` | Checks suppressed by workspace/configuration failure |
 | `engine.executable`, `engine.input_dir` | Engine executable and required input directory |
-| `engine.input.<filename>` | One required input, using the exact filename from the bounded-checks table |
+| `engine.input.geometry`, `engine.input.<filename>` | One required input, using the exact filename from the bounded-checks table |
 | `engine.inputs` | Individual input checks suppressed by input-directory failure |
 | `optional.database`, `optional.cache`, `optional.runs` | Metadata presence of the three optional resources |
 | `scope.contents`, `scope.forcing`, `scope.state`, `scope.runtime`, `scope.execution` | The five unchecked areas, always reported |

@@ -1,7 +1,6 @@
-use crate::analysis::PrecipitationQcPolicy;
+use crate::store::PrecipitationQcPolicy;
 use crate::store::{IdwSettings, IntervalAxis, RegularGridSpec, TimeInterval};
 use chrono::{Duration, NaiveDateTime, Timelike};
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -21,132 +20,7 @@ fn invalid(field: &str, message: impl Into<String>) -> RequestError {
         message: message.into(),
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PreparationDocument {
-    pub schema_version: u32,
-    pub time_zone: String,
-    pub reference_time: String,
-    pub step_seconds: u32,
-    pub historical_first_end: String,
-    pub historical_last_end: String,
-    pub forecast_first_end: String,
-    pub forecast_last_end: String,
-    pub observed: ObservedDocument,
-    pub geometry: GeometryDocument,
-    pub grid: GridDocument,
-    pub interpolation: InterpolationDocument,
-    pub qc: PrecipitationQcPolicy,
-    pub levels: LevelsDocument,
-    pub engine: EngineDocument,
-    pub forecasts: ForecastsDocument,
-    pub scenarios: Vec<ScenarioDocument>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub forcing: Option<ForcingDocument>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub calibration: Option<CalibrationDocument>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hot_start: Option<HotStartDocument>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub routing: Option<RoutingMode>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ForcingDocument {
-    pub mappings: crate::store::ForcingSelections,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reservoir_schedules: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wind_observations: Option<PathBuf>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct CalibrationDocument {
-    pub use_edited_geometry: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub soil: Option<PathBuf>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct HotStartDocument {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub use_bundle: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub save_at: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RoutingMode {
-    Inertial,
-    MuskingumCunge,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ObservedDocument {
-    pub path: PathBuf,
-    pub provider_codes: Vec<String>,
-    pub station_ids: Vec<String>,
-    #[serde(default)]
-    pub series_ids: Vec<String>,
-    pub replacement_ids: Vec<String>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GeometryDocument {
-    pub mini_gtp: PathBuf,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GridDocument {
-    pub bbox: [f64; 4],
-    pub resolution_degrees: f64,
-}
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct InterpolationDocument {
-    pub nearest_stations: usize,
-    pub power: f64,
-}
-impl Default for InterpolationDocument {
-    fn default() -> Self {
-        Self {
-            nearest_stations: 5,
-            power: 2.0,
-        }
-    }
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LevelsDocument {
-    pub station_ids: Vec<String>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EngineDocument {
-    pub executable: PathBuf,
-    pub input_dir: PathBuf,
-    pub omp_threads: usize,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ForecastsDocument {
-    pub catalog: PathBuf,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ScenarioDocument {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub asset_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub edits: Vec<crate::analysis::ScenarioGridEdit>,
-}
+use crate::store::{HistoricalRainfall, PreparationDocument};
 pub(super) struct ValidatedRequest {
     pub document: PreparationDocument,
     pub historical: IntervalAxis,
@@ -235,7 +109,7 @@ fn resolve_file(
 }
 /// Return retained operation day horizons when its frozen hourly boundaries round-trip exactly.
 pub fn retained_day_horizons(manifest: &crate::store::OperationManifest) -> Option<(u32, u32)> {
-    let mut document = manifest.recipe.get("document")?.clone();
+    let mut document = serde_json::to_value(&manifest.recipe.document).ok()?;
     if !compact_period(&mut document) {
         return None;
     }
@@ -316,7 +190,7 @@ pub(super) fn historical_start(
         .ok_or_else(|| invalid("observed_horizon_days", "timestamp overflow"))
 }
 
-// Authoring periods expand once; retained recipes keep the qualified v1 representation.
+// Authoring periods expand once; retained recipes keep explicit hourly bounds.
 pub(super) fn expand_period(value: &mut serde_json::Value) -> Result<(), RequestError> {
     let object = value
         .as_object_mut()
@@ -357,12 +231,6 @@ pub(super) fn expand_period(value: &mut serde_json::Value) -> Result<(), Request
     };
     let history = days("observed_horizon_days")?;
     let forecast = days("forecast_horizon_days")?;
-    if forecast == Duration::zero() {
-        return Err(invalid(
-            "forecast_horizon_days",
-            "expected positive integer days",
-        ));
-    }
     let hfirst = historical_start(reference, history)?;
     let ffirst = reference
         .checked_add_signed(Duration::hours(1))
@@ -379,10 +247,12 @@ pub(super) fn expand_period(value: &mut serde_json::Value) -> Result<(), Request
         ("forecast_first_end", ffirst),
         ("forecast_last_end", flast),
     ] {
-        object.insert(
-            key.into(),
-            time.format("%Y-%m-%dT%H:%M:%S").to_string().into(),
-        );
+        if forecast != Duration::zero() || key.starts_with("historical_") {
+            object.insert(
+                key.into(),
+                time.format("%Y-%m-%dT%H:%M:%S").to_string().into(),
+            );
+        }
     }
     Ok(())
 }
@@ -406,15 +276,7 @@ pub(super) fn request_value(request_bytes: &[u8]) -> Result<serde_json::Value, R
 pub(super) fn decode_request_value(
     mut value: serde_json::Value,
 ) -> Result<PreparationDocument, RequestError> {
-    if value.get("schema_version").and_then(|v| v.as_u64()) == Some(2) {
-        if value.get("observed_horizon_days").is_none()
-            || value.get("forecast_horizon_days").is_none()
-        {
-            return Err(invalid("timeline", "version 2 requires both day horizons"));
-        }
-        expand_period(&mut value)?;
-        value["schema_version"] = 1.into();
-    }
+    expand_period(&mut value)?;
     serde_json::from_value(value).map_err(|e| invalid("request", e.to_string()))
 }
 
@@ -444,12 +306,39 @@ fn timeline_endpoints(
 
 /// Inclusive hourly labels for observed and forecast rainfall.
 pub(super) fn validate_document(
-    document: PreparationDocument,
+    mut document: PreparationDocument,
     request_bytes: Vec<u8>,
 ) -> Result<ValidatedRequest, RequestError> {
-    if document.schema_version != 1 {
-        return Err(invalid("schema_version", "unsupported schema version"));
+    if document.scenarios.iter().any(|s| s.inputs.is_some()) {
+        let original = document.clone();
+        let mut scenarios = original.scenarios.clone();
+        let mut representative = None;
+        for scenario in &mut scenarios {
+            let mut resolved = original.clone();
+            if let Some(inputs) = &scenario.inputs {
+                inputs
+                    .validate()
+                    .map_err(|e| invalid("scenarios.inputs", e))?;
+                inputs.apply(&mut resolved);
+            }
+            let replacements = scenario
+                .inputs
+                .as_ref()
+                .and_then(|s| s.replacements.clone());
+            scenario.inputs = Some(crate::store::ScenarioInputs::resolved(
+                &resolved,
+                replacements,
+            ));
+            if representative.is_none() {
+                representative = Some(resolved);
+            }
+        }
+        document =
+            representative.ok_or_else(|| invalid("scenarios", "empty scenario selection"))?;
+        document.scenarios = scenarios;
     }
+    crate::model::definition(&document.engine.definition)
+        .map_err(|e| invalid("engine.definition", e))?;
     if document.step_seconds != 3600 {
         return Err(invalid("step_seconds", "only hourly steps are qualified"));
     }
@@ -457,13 +346,33 @@ pub(super) fn validate_document(
         .time_zone
         .parse::<chrono_tz::Tz>()
         .map_err(|_| invalid("time_zone", "unknown IANA timezone"))?;
-    let [hfirst, hlast, ffirst, flast] = timeline_endpoints(
-        &document.reference_time,
-        &document.historical_first_end,
-        &document.historical_last_end,
-        &document.forecast_first_end,
-        &document.forecast_last_end,
-    )?;
+    let hfirst = timestamp("historical_first_end", &document.historical_first_end)?;
+    let hlast = timestamp("historical_last_end", &document.historical_last_end)?;
+    if document.reference_time != document.historical_last_end {
+        return Err(invalid(
+            "reference_time",
+            "must end the historical interval",
+        ));
+    }
+    let forecast_endpoints = match (&document.forecast_first_end, &document.forecast_last_end) {
+        (Some(first), Some(last)) => {
+            let [_, _, first, last] = timeline_endpoints(
+                &document.reference_time,
+                &document.historical_first_end,
+                &document.historical_last_end,
+                first,
+                last,
+            )?;
+            Some((first, last))
+        }
+        (None, None) => None,
+        _ => {
+            return Err(invalid(
+                "forecast",
+                "supply both forecast interval endpoints or neither",
+            ));
+        }
+    };
     if let Some(state) = &document.hot_start
         && let Some(value) = &state.save_at
     {
@@ -495,7 +404,14 @@ pub(super) fn validate_document(
         }
     }
     let historical = axis(hfirst, hlast, &document.time_zone, "historical")?;
-    let forecast = axis(ffirst, flast, &document.time_zone, "forecast")?;
+    let forecast = if let Some((first, last)) = forecast_endpoints {
+        axis(first, last, &document.time_zone, "forecast")?
+    } else {
+        IntervalAxis {
+            time_zone: document.time_zone.clone(),
+            bounds: Vec::new(),
+        }
+    };
     let mut combined = historical.clone();
     combined.bounds.extend(forecast.bounds.iter().cloned());
     combined
@@ -540,11 +456,36 @@ pub(super) fn validate_document(
     ] {
         identifiers(field, ids)?;
     }
-    if document.observed.provider_codes.is_empty() && document.observed.station_ids.is_empty() {
+    if matches!(
+        document.observed.historical_rainfall,
+        HistoricalRainfall::Stations
+    ) && document.observed.provider_codes.is_empty()
+        && document.observed.station_ids.is_empty()
+    {
         return Err(invalid(
             "observed",
             "select at least one provider or station",
         ));
+    }
+    if let HistoricalRainfall::Imerg { object_ids } = &document.observed.historical_rainfall {
+        identifiers("observed.historical_rainfall.object_ids", object_ids)?;
+        if object_ids.iter().any(|id| {
+            id.len() > 128
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        }) {
+            return Err(invalid(
+                "observed.historical_rainfall.object_ids",
+                "invalid registered object ID",
+            ));
+        }
+        if object_ids.is_empty() {
+            return Err(invalid(
+                "observed.historical_rainfall",
+                "select at least one IMERG object",
+            ));
+        }
     }
     if document.engine.omp_threads == 0 {
         return Err(invalid(
@@ -618,12 +559,44 @@ pub(super) fn resolve_request(
     workspace: &Path,
     mut accepted: ValidatedRequest,
 ) -> Result<ValidatedRequest, RequestError> {
+    if accepted
+        .document
+        .scenarios
+        .iter()
+        .all(|s| s.inputs.is_some())
+        && !accepted.document.scenarios.is_empty()
+    {
+        let original = accepted.document.clone();
+        let mut scenarios = original.scenarios.clone();
+        for scenario in &mut scenarios {
+            let overrides = scenario.inputs.take().expect("resolved scenario overrides");
+            let mut doc = original.clone();
+            overrides.apply(&mut doc);
+            let mut selected = scenario.clone();
+            selected.inputs = None;
+            selected.base = None;
+            doc.scenarios = vec![selected];
+            let resolved = resolve_request(workspace, validate_document(doc, Vec::new())?)?;
+            scenario.inputs = Some(crate::store::ScenarioInputs::resolved(
+                &resolved.document,
+                overrides.replacements,
+            ));
+        }
+        let mut representative = original;
+        scenarios[0]
+            .inputs
+            .as_ref()
+            .expect("resolved input")
+            .apply(&mut representative);
+        representative.scenarios = scenarios;
+        return validate_document(representative, accepted.request_bytes);
+    }
     let document = &mut accepted.document;
     resolve_file(
         workspace,
         "observed.path",
         &mut document.observed.path,
-        true,
+        false,
     )?;
     resolve_file(
         workspace,
@@ -679,7 +652,7 @@ pub(super) fn resolve_request(
             workspace,
             "forecasts.catalog",
             &mut document.forecasts.catalog,
-            true,
+            false,
         )?;
     } else {
         if document.forecasts.catalog.as_os_str().is_empty()
@@ -701,8 +674,7 @@ pub(super) fn resolve_request(
 mod tests {
     use super::*;
     fn request_text() -> String {
-        r#"schema_version = 1
-time_zone = "America/Sao_Paulo"
+        r#"time_zone = "America/Sao_Paulo"
 reference_time = "2026-07-20T00:00:00"
 step_seconds = 3600
 historical_first_end = "2026-07-10T00:00:00"
@@ -741,7 +713,7 @@ id = "zero"
         .into()
     }
     fn v2_text() -> String {
-        let mut text = request_text().replace("schema_version = 1", "schema_version = 2");
+        let mut text = request_text();
         for line in request_text().lines().filter(|line| {
             line.starts_with("step_seconds")
                 || line.starts_with("historical_")
@@ -783,7 +755,6 @@ id = "zero"
         .unwrap();
         assert_eq!(zero_history.historical.bounds.len(), 1);
         for text in [
-            v2_text().replace("forecast_horizon_days = 5", "forecast_horizon_days = 0"),
             v2_text().replace("observed_horizon_days = 10", "observed_horizon_days = -1"),
             v2_text().replace(
                 "observed_horizon_days = 10",
@@ -822,20 +793,35 @@ id = "zero"
         assert_eq!(arbitrary, original);
     }
     #[test]
+    fn historical_rainfall_selection_is_explicit_and_requires_unique_imerg_objects() {
+        let stations = parse_request(request_text().into_bytes()).unwrap();
+        assert_eq!(
+            stations.document.observed.historical_rainfall,
+            HistoricalRainfall::Stations
+        );
+        let text = request_text().replace("[observed]", "[observed]\nhistorical_rainfall = { kind = \"imerg\", object_ids = [\"day-1\", \"day-2\"] }");
+        let imerg = parse_request(text.clone().into_bytes()).unwrap();
+        let expected = HistoricalRainfall::Imerg {
+            object_ids: vec!["day-1".into(), "day-2".into()],
+        };
+        assert_eq!(imerg.document.observed.historical_rainfall, expected);
+        assert!(parse_request(text.replace("[\"day-1\", \"day-2\"]", "[]").into_bytes()).is_err());
+        assert!(parse_request(text.replace("\"day-2\"", "\"day-1\"").into_bytes()).is_err());
+    }
+    #[test]
     fn retained_day_horizons_require_exact_frozen_hourly_boundaries() {
         let preparation = decode_request(v2_text().as_bytes()).unwrap();
         let mut manifest = crate::store::OperationManifest {
-            schema_version: 1,
             preparation_sha256: None,
             state: "completed".into(),
-            recipe: serde_json::Value::Object(
-                [(
-                    "document".into(),
-                    serde_json::to_value(preparation).unwrap(),
-                )]
-                .into_iter()
-                .collect(),
-            ),
+            recipe: {
+                let mut recipe: crate::store::ExecutionRecipe = toml::from_str(
+                    &std::fs::read_to_string("tests/fixtures/recipe.toml").expect("recipe fixture"),
+                )
+                .unwrap();
+                recipe.document = preparation;
+                recipe
+            },
             inputs: vec![],
             scenarios: vec![],
             created_at: String::new(),
@@ -843,15 +829,15 @@ id = "zero"
             error: None,
         };
         assert_eq!(retained_day_horizons(&manifest), Some((10, 5)));
-        manifest.recipe["document"]["forecast_last_end"] = "2026-07-25T00:00:00".into();
+        manifest.recipe.document.forecast_last_end = Some("2026-07-25T00:00:00".into());
         assert_eq!(retained_day_horizons(&manifest), None);
-        manifest.recipe = serde_json::Value::Null;
+        manifest.recipe.document.reference_time = "invalid".into();
         assert_eq!(retained_day_horizons(&manifest), None);
     }
     #[test]
     fn saved_axis_and_paths_are_explicit_and_zero_needs_no_forecast_catalog() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("observations")).unwrap();
+        std::fs::write(dir.path().join("observations"), b"fixture").unwrap();
         for file in ["MINI.gtp", "engine"] {
             std::fs::write(dir.path().join(file), b"fixture").unwrap();
         }
@@ -871,7 +857,6 @@ id = "zero"
         }
         assert!(valid.document.observed.series_ids.is_empty());
         for text in [
-            request_text().replace("schema_version = 1", "schema_version = 2"),
             request_text().replace("step_seconds = 3600", "step_seconds = 1800"),
             request_text().replace(
                 "reference_time = \"2026-07-20T00:00:00\"",

@@ -246,7 +246,7 @@ pub fn validate_selected_calibration(
     geometry: Option<&Path>,
     soil: Option<&Path>,
 ) -> Result<(), String> {
-    crate::model::validate_calibration(baseline_input, geometry, soil)
+    crate::model::validate_calibration(crate::model::regional(), baseline_input, geometry, soil)
 }
 
 #[cfg(test)]

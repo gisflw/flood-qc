@@ -95,7 +95,7 @@ fn ar1_and_recent_observation_bias_preserve_raw_and_missing_values() {
 }
 
 fn trial(root: &Path) {
-    let scenario = root.join("results/forecast");
+    let scenario = root.join("forecast");
     fs::create_dir_all(&scenario).unwrap();
     let reference = reference();
     let mut provenance = Provenance {
@@ -130,11 +130,11 @@ fn trial(root: &Path) {
         precipitation_valid: vec![true; 48],
         flow: (1..=48).map(|hour| f64::from(hour - 24)).collect(),
         flow_valid: vec![true; 48],
-        raw_level_cm: level_cm.clone(),
+        raw_level_m: level_cm.iter().map(|v| f64::from(*v) / 100.).collect(),
         raw_level_valid: vec![true; 48],
         provenance: provenance.clone(),
     };
-    write_result_series(&scenario.join("basin.nc"), &basin).unwrap();
+    write_result_series(&scenario.join("simulation.nc"), &basin).unwrap();
     provenance.source_ids = vec!["fixture".into()];
     let mut station = StationResults {
         timeline,
@@ -147,24 +147,25 @@ fn trial(root: &Path) {
         provenance,
     };
     write_station_results(&scenario.join("station.nc"), &station).unwrap();
-    let upper = root.join("results/upper");
+    let upper = root.join("upper");
     fs::create_dir(&upper).unwrap();
     let mut basin = basin;
-    for level in &mut basin.raw_level_cm[24..] {
-        *level += 10;
+    for level in &mut basin.raw_level_m[24..] {
+        *level += 0.10;
     }
     for level in &mut station.level_cm[24..] {
         *level += 10;
     }
+    basin.raw_level_valid[35] = false;
+    basin.raw_level_m[35] = 0.;
     station.level_valid[35] = false;
     station.level_cm[35] = 0;
-    write_result_series(&upper.join("basin.nc"), &basin).unwrap();
+    write_result_series(&upper.join("simulation.nc"), &basin).unwrap();
     write_station_results(&upper.join("station.nc"), &station).unwrap();
-    let manifest = OperationManifest {
-        schema_version: 1,
+    let mut manifest = OperationManifest {
         preparation_sha256: None,
         state: "completed".into(),
-        recipe: serde_json::Value::Null,
+        recipe: toml::from_str(include_str!("fixtures/recipe.toml")).unwrap(),
         inputs: vec![],
         scenarios: ["forecast", "upper"]
             .into_iter()
@@ -178,19 +179,19 @@ fn trial(root: &Path) {
                 error: None,
                 stdout: None,
                 stderr: None,
-                basin_result: None,
-                station_result: None,
+                simulation_result: None,
             })
             .collect(),
         created_at: String::new(),
         finished_at: None,
         error: None,
     };
-    fs::write(
-        root.join("manifest.json"),
-        serde_json::to_vec(&manifest).unwrap(),
-    )
-    .unwrap();
+    manifest.recipe.offsets = vec![mgb_ops::StationOffset {
+        station_id: "s".into(),
+        mini_id: 1,
+        offset_m: 0.,
+    }];
+    mgb_ops::store::write_run_manifest(root, &manifest).unwrap();
 }
 
 fn observation_db(path: &Path) {

@@ -1,3 +1,8 @@
+use crate::store::{
+    CalibrationDocument, EngineDocument, ForcingDocument, ForecastsDocument, GeometryDocument,
+    GridDocument, HistoricalRainfall, HotStartDocument, InterpolationDocument, LevelsDocument,
+    ObservedDocument, PreparationDocument, RoutingMode, ScenarioDocument,
+};
 mod observation_review;
 pub use self::observation_review::{
     AvailabilityHour, ObservationReviewReport, ObservationReviewRequest, ReviewWindow,
@@ -32,11 +37,7 @@ pub use self::operation::{
     PreparationRequest, ScenarioExecution, ScenarioProgress, TrialCache, discover_trials,
     execute_prepared, execute_prepared_controlled, read_trial, tail_log, with_active_run,
 };
-pub use self::request::{
-    CalibrationDocument, EngineDocument, ForcingDocument, ForecastsDocument, GeometryDocument,
-    GridDocument, HotStartDocument, InterpolationDocument, LevelsDocument, ObservedDocument,
-    PreparationDocument, RoutingMode, ScenarioDocument, retained_day_horizons,
-};
+pub use self::request::retained_day_horizons;
 pub use self::sharing::{RunBundleReport, export_run, import_run, import_run_to, regenerate_run};
 mod acquisition;
 mod forecast;
@@ -125,7 +126,13 @@ pub use self::source_acquisition::{
 
 mod input_sets;
 pub use self::input_sets::{
-    InputDisposition, capture_run_inputs, capture_workspace_inputs, current_workspace_inputs,
-    discard_workspace_inputs, execute_input_set, save_workspace_inputs,
-    workspace_inputs_need_decision,
+    capture_run_inputs, capture_workspace_inputs, current_workspace_inputs,
+    discard_workspace_inputs, execute_input_set, save_registered_inputs, save_workspace_inputs,
+};
+mod registry;
+pub use self::registry::register_imerg_acquisition;
+pub use self::registry::{
+    MeteorologicalStationInput, engine_geometry_file, imerg_choices, keep_workspace_results,
+    prune_workspace_history, register_meteorological_grid, register_meteorological_station,
+    register_workspace_imerg, retained_workspace_results,
 };

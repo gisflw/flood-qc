@@ -19,6 +19,7 @@ pub struct RunParameters {
     pub reference_time: Option<String>,
     pub lookback_days: Option<u32>,
     pub forecast_days: Option<u32>,
+    pub historical_rainfall: Option<crate::store::HistoricalRainfall>,
     /// None selects zero and the latest usable raw cycle of each product.
     pub scenarios: Option<Vec<RunScenario>>,
     pub forcing: Option<ForcingDocument>,
@@ -31,10 +32,12 @@ pub struct RunParameters {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunScenario {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<crate::store::ScenarioInputs>,
     pub id: String,
     pub base: ScenarioBase,
     #[serde(default)]
-    pub edits: Vec<crate::analysis::ScenarioGridEdit>,
+    pub edits: Vec<crate::store::ScenarioGridEdit>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -45,7 +48,7 @@ pub enum ScenarioBase {
     Scenario { id: String },
 }
 
-pub type ForecastAdjustment = crate::analysis::ScenarioGridEdit;
+pub type ForecastAdjustment = crate::store::ScenarioGridEdit;
 
 impl std::str::FromStr for RunScenario {
     type Err = String;
@@ -59,6 +62,7 @@ impl RunScenario {
             serde_json::from_str(value).map_err(|error: serde_json::Error| error.to_string())?
         } else if value == "zero" {
             Self {
+                inputs: None,
                 id: "zero".into(),
                 base: ScenarioBase::Zero,
                 edits: vec![],
@@ -76,6 +80,7 @@ impl RunScenario {
                 .take(64)
                 .collect();
             Self {
+                inputs: None,
                 id,
                 base: ScenarioBase::Forecast {
                     forecast: value.into(),
@@ -201,16 +206,7 @@ pub struct OperationalRun {
     >,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ResolvedScenario {
-    pub forecast: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base: Option<String>,
-    pub edits: Vec<ForecastAdjustment>,
-}
-
-pub(super) type ResolvedScenarios = Vec<ResolvedScenario>;
+use crate::store::{ResolvedScenario, ResolvedScenarios};
 
 impl OperationalRun {
     pub fn open_workspace(workspace: PathBuf, now: DateTime<Utc>) -> Result<Self, String> {
@@ -277,7 +273,23 @@ impl OperationalRun {
         if let Some(days) = self.parameters.forecast_days {
             run.forecast_days = days;
         }
+        if let Some(selection) = &self.parameters.historical_rainfall {
+            run.historical_rainfall = selection.clone();
+        }
         settings
+    }
+
+    pub fn historical_rainfall(&self) -> crate::store::HistoricalRainfall {
+        self.parameters
+            .historical_rainfall
+            .clone()
+            .unwrap_or_else(|| {
+                self.settings
+                    .run
+                    .as_ref()
+                    .map(|run| run.historical_rainfall.clone())
+                    .unwrap_or_default()
+            })
     }
 
     fn document(
@@ -359,8 +371,8 @@ impl OperationalRun {
         Ok([
             document.historical_first_end,
             document.historical_last_end,
-            document.forecast_first_end,
-            document.forecast_last_end,
+            document.forecast_first_end.unwrap_or_default(),
+            document.forecast_last_end.unwrap_or_default(),
         ])
     }
 
@@ -382,11 +394,14 @@ impl OperationalRun {
             Some(self.reference()),
             self.opened_at,
         )?;
+        let Some(last) = document.forecast_last_end.as_deref() else {
+            return Ok(Vec::new());
+        };
         catalog
             .covering_assets(
                 reference.to_utc(),
                 time(&document.reference_time)?,
-                time(&document.forecast_last_end)?,
+                time(last)?,
                 self.time_zone(),
             )
             .map_err(|error| error.to_string())
@@ -398,11 +413,13 @@ impl OperationalRun {
         }
         let catalog = self.catalog()?;
         let document = self.document(Vec::new(), false)?;
+        let mut seen = HashSet::new();
         Ok(self
             .covering_assets(&catalog, &document)?
             .iter()
             .filter(|asset| catalog.check_native_available(&asset.asset_id).is_ok())
             .map(forecast_label)
+            .filter(|label| seen.insert(label.clone()))
             .collect())
     }
 
@@ -456,7 +473,7 @@ impl OperationalRun {
             .next()
             .ok_or_else(|| format!("{forecast}: no usable cycle covers the operation window"))?;
         for other in candidates {
-            if product_key(asset) != product_key(other) || asset.cycle_utc == other.cycle_utc {
+            if product_key(asset) != product_key(other) {
                 return Err(format!(
                     "{forecast}: ambiguous forecast; select a provider, model, product and cycle"
                 ));
@@ -508,6 +525,7 @@ impl OperationalRun {
                 }
             };
             documents.push(ScenarioDocument {
+                inputs: scenario.inputs.clone(),
                 id: scenario.id.clone(),
                 asset_id,
                 base: base.clone(),
@@ -534,6 +552,16 @@ impl OperationalRun {
 
     pub fn check_parameters(&self) -> Result<(), String> {
         self.coverage()?;
+        if let crate::store::HistoricalRainfall::Imerg { object_ids } = self.historical_rainfall() {
+            let mut seen = HashSet::new();
+            if object_ids.is_empty()
+                || object_ids
+                    .iter()
+                    .any(|id| id.trim().is_empty() || !seen.insert(id))
+            {
+                return Err("Select one or more distinct registered IMERG objects".into());
+            }
+        }
         if let Some(scenarios) = &self.parameters.scenarios {
             if scenarios.is_empty() {
                 return Err("Select at least one scenario".into());
@@ -601,8 +629,18 @@ impl OperationalRun {
         let time =
             |label| super::request::timestamp("forecast", label).map_err(|error| error.to_string());
         let timeline = super::request::axis(
-            time(&document.forecast_first_end)?,
-            time(&document.forecast_last_end)?,
+            time(
+                document
+                    .forecast_first_end
+                    .as_deref()
+                    .ok_or("scenario has no forecast period")?,
+            )?,
+            time(
+                document
+                    .forecast_last_end
+                    .as_deref()
+                    .ok_or("scenario has no forecast period")?,
+            )?,
             &document.time_zone,
             "forecast",
         )
@@ -804,7 +842,7 @@ impl OperationalRun {
         lock: &std::fs::File,
         report: &mut Option<AcquisitionReport>,
     ) -> Result<ExecutionReport, OperationError> {
-        super::input_sets::resolve_input_replacement(&self.workspace, control)?;
+        control.validate_replacement(&self.workspace)?;
         *report = self.acquire_locked(control)?;
         let engine = self
             .document(Vec::new(), false)
@@ -812,11 +850,19 @@ impl OperationalRun {
             .engine
             .executable;
         let engine = super::absolute(&self.workspace, &engine);
+        let reference = super::workspace::reference(
+            self.settings.run.as_ref().unwrap(),
+            Some(self.reference()),
+            self.opened_at,
+        )
+        .map_err(invalid)?;
         let _ = lock;
         run_captured_locked(
             control,
             &self.workspace,
             &engine,
+            reference.naive_local(),
+            reference.timezone().name(),
             |workspace, output, control| self.capture_locked(workspace.into(), output, control),
         )
     }

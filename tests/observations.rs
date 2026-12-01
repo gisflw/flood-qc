@@ -34,6 +34,86 @@ fn series(
     }
 }
 #[test]
+fn station_filenames_preserve_existing_files_and_retained_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("registry.sqlite");
+    let mut store = ObservationStore::create(&path, "UTC").unwrap();
+    let objects = dir.path().join("objects/observed");
+    std::fs::create_dir_all(&objects).unwrap();
+    let label = "rain_a-20260101t010000-20260101t010000";
+    let occupied = objects.join(format!("{label}.nc"));
+    std::fs::write(&occupied, b"pre-existing file").unwrap();
+    let at = time("2026-01-01T01:00:00");
+    let mut batch = ObservationBatch {
+        stations: vec![station()],
+        series: vec![series("rain:a", "rain", "mm", Some(3600))],
+        samples: vec![ObservationSample {
+            series_id: "rain:a".into(),
+            observed_at: at,
+            value: Some(ObservationValue::RainMm(1.0)),
+        }],
+        ..Default::default()
+    };
+    let first = store.register_canonical_batch(&batch, &[]).unwrap();
+    let original = std::fs::read(objects.join(format!("{label}-2.nc"))).unwrap();
+    assert_eq!(store.register_canonical_batch(&batch, &[]).unwrap(), first);
+    batch.samples[0].value = Some(ObservationValue::RainMm(2.0));
+    store.register_canonical_batch(&batch, &[]).unwrap();
+    assert!(objects.join(format!("{label}-3.nc")).is_file());
+    assert_eq!(
+        std::fs::read(objects.join(format!("{label}-2.nc"))).unwrap(),
+        original
+    );
+    assert_eq!(std::fs::read(&occupied).unwrap(), b"pre-existing file");
+    let selection = ObservationSelection {
+        provider_codes: vec![],
+        station_ids: vec!["s".into()],
+    };
+    let axis = IntervalAxis {
+        time_zone: "UTC".into(),
+        bounds: vec![TimeInterval {
+            start: at - chrono::Duration::hours(1),
+            end: at,
+        }],
+    };
+    let read = |store: &ObservationStore| {
+        store
+            .read_selection(&selection, &axis, &[])
+            .unwrap()
+            .0
+            .samples
+    };
+    assert_eq!(
+        read(&ObservationStore::open_revision(&path, first).unwrap())[0].value,
+        Some(ObservationValue::RainMm(1.0))
+    );
+    assert_eq!(read(&store)[0].value, Some(ObservationValue::RainMm(2.0)));
+    std::fs::remove_file(objects.join(format!("{label}-2.nc"))).unwrap();
+    store
+        .register_canonical_batch(
+            &ObservationBatch {
+                series: vec![series("rain_a", "rain", "mm", Some(3600))],
+                samples: vec![ObservationSample {
+                    series_id: "rain_a".into(),
+                    observed_at: at,
+                    value: Some(ObservationValue::RainMm(3.0)),
+                }],
+                ..Default::default()
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(objects.join(format!("{label}-4.nc")).is_file());
+    assert!(!objects.join(format!("{label}-2.nc")).exists());
+    assert!(
+        ObservationStore::open_revision(&path, first)
+            .unwrap()
+            .read_selection(&selection, &axis, &[])
+            .is_err()
+    );
+}
+
+#[test]
 fn integer_levels_null_and_atomic_rollback() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("observations");
@@ -68,7 +148,6 @@ fn integer_levels_null_and_atomic_rollback() {
         ]
     );
     assert!(store.replacement_choices().unwrap().is_empty());
-    assert_level_int32(&path, "l");
     let bad = ObservationBatch {
         stations: vec![Station {
             station_id: "new".into(),
@@ -151,8 +230,7 @@ fn fractional_level_and_missing_schema_are_rejected() {
             .is_err()
     );
     drop(store);
-    let manifest = current_manifest(&path);
-    std::fs::remove_file(path.join(manifest["tables"]["references"].as_str().unwrap())).unwrap();
+    damage_metadata(&path);
     assert!(ObservationStore::open_read_only(&path).is_err());
 }
 #[test]
@@ -332,7 +410,6 @@ fn signed_levels_offsets_and_local_dst_fail_atomically() {
     assert_eq!(read.samples, samples);
     assert_eq!(read.stations.len(), 1);
     drop(store);
-    assert_level_int32(&path, "l");
     corrupt_level(&path, "l", 2147483648.0);
     let store = ObservationStore::open_read_only(&path).unwrap();
     let mut bad = interval;
@@ -533,63 +610,239 @@ fn fresh_schema_supports_flow_edits_and_references() {
     }
 }
 
-fn partition(path: &std::path::Path, id: &str) -> std::path::PathBuf {
-    use sha2::{Digest, Sha256};
-    let manifest = current_manifest(path);
-    let prefix = format!("{:x}", Sha256::digest(id.as_bytes()));
-    let entry = manifest["partitions"]
-        .as_object()
-        .unwrap()
-        .iter()
-        .find(|(key, _)| key.starts_with(&prefix))
-        .unwrap()
-        .1
-        .as_str()
-        .unwrap();
-    path.join(entry)
-}
-fn assert_level_int32(path: &std::path::Path, id: &str) {
-    use parquet::{
-        basic::Type,
-        file::reader::{FileReader, SerializedFileReader},
-    };
-    let reader =
-        SerializedFileReader::new(std::fs::File::open(partition(path, id)).unwrap()).unwrap();
-    assert_eq!(
-        reader.metadata().row_group(0).column(4).column_type(),
-        Type::INT32
-    );
-}
 fn corrupt_level(path: &std::path::Path, id: &str, value: f64) {
-    use arrow_array::{ArrayRef, Float64Array, RecordBatch, StringArray};
-    use arrow_schema::{DataType, Field, Schema};
-    use parquet::arrow::ArrowWriter;
-    use std::sync::Arc;
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("series_id", DataType::Utf8, true),
-        Field::new("observed_at", DataType::Utf8, true),
-        Field::new("rain", DataType::Float64, true),
-        Field::new("flow", DataType::Float64, true),
-        Field::new("level", DataType::Float64, true),
-    ]));
-    let arrays: Vec<ArrayRef> = vec![
-        Arc::new(StringArray::from(vec![id])),
-        Arc::new(StringArray::from(vec!["2026-01-01T01:00:00"])),
-        Arc::new(Float64Array::from(vec![None::<f64>])),
-        Arc::new(Float64Array::from(vec![None::<f64>])),
-        Arc::new(Float64Array::from(vec![Some(value)])),
-    ];
-    let batch = RecordBatch::try_new(schema.clone(), arrays).unwrap();
-    let mut writer = ArrowWriter::try_new(
-        std::fs::File::create(partition(path, id)).unwrap(),
-        schema,
-        None,
-    )
-    .unwrap();
-    writer.write(&batch).unwrap();
-    writer.close().unwrap();
+    pollster::block_on(async {
+        let db = turso::Builder::new_local(path.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        let mut rows = conn
+            .query(
+                "SELECT object_id FROM observation_dataset WHERE series_id=?1",
+                [id],
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        let turso::Value::Text(object_id) = row.get_value(0).unwrap() else {
+            panic!("object ID");
+        };
+        let file = path
+            .parent()
+            .unwrap()
+            .join("objects/observed")
+            .join(format!("{object_id}.nc"));
+        let original = rust_hdf5::H5File::open(&file).unwrap();
+        let count = original.dataset("value").unwrap().total_elements();
+        let temporary = tempfile::NamedTempFile::new_in(file.parent().unwrap()).unwrap();
+        let changed = rust_hdf5::H5File::create(temporary.path()).unwrap();
+        for name in original.attr_names().unwrap() {
+            changed
+                .set_attr_string(&name, &original.attr_string(&name).unwrap())
+                .unwrap();
+        }
+        let scale = changed
+            .new_dataset::<i32>()
+            .shape([count])
+            .create("sample")
+            .unwrap();
+        scale
+            .set_scale(Some(
+                "This is a netCDF dimension but not a netCDF variable.",
+            ))
+            .unwrap();
+        scale
+            .new_attr::<i32>()
+            .create("_Netcdf4Dimid")
+            .unwrap()
+            .write_numeric(&0_i32)
+            .unwrap();
+        for name in ["time", "value", "valid"] {
+            let source = original.dataset(name).unwrap();
+            let (datatype, data) = if name == "value" {
+                use rust_hdf5::H5Type;
+                (
+                    f64::hdf5_type(),
+                    std::iter::repeat_n(value, count)
+                        .flat_map(f64::to_le_bytes)
+                        .collect(),
+                )
+            } else {
+                (source.datatype().unwrap(), source.read_raw_bytes().unwrap())
+            };
+            let dataset = changed
+                .new_dataset::<u8>()
+                .datatype(datatype)
+                .shape([count])
+                .create(name)
+                .unwrap();
+            dataset.attach_scale(0, &scale).unwrap();
+            if name != "valid" {
+                dataset
+                    .new_attr::<u8>()
+                    .create("units")
+                    .unwrap()
+                    .write_string(&source.attr("units").unwrap().read_string().unwrap())
+                    .unwrap();
+            }
+            dataset.write_raw_bytes(&data).unwrap();
+        }
+        drop(original);
+        changed.close().unwrap();
+        temporary.persist(&file).unwrap();
+        let (sha, bytes) = mgb_ops::store::digest_file(&file).unwrap();
+        conn.execute(
+            "UPDATE observation_dataset SET sha256=?1,byte_length=?2 WHERE object_id=?3",
+            (sha, bytes as i64, object_id),
+        )
+        .await
+        .unwrap();
+    });
 }
 
-fn current_manifest(root: &std::path::Path) -> serde_json::Value {
-    serde_json::from_slice(&std::fs::read(root.join("current.json")).unwrap()).unwrap()
+fn damage_metadata(path: &std::path::Path) {
+    pollster::block_on(async {
+        let db = turso::Builder::new_local(path.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute("DROP TABLE station_metadata", ())
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn selected_snapshot_reopens_without_original_or_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("observations.sqlite");
+    let mut store = ObservationStore::create(&path, "UTC").unwrap();
+    let at = time("2026-01-01T01:00:00");
+    let sample = ObservationSample {
+        series_id: "r".into(),
+        observed_at: at,
+        value: Some(ObservationValue::RainMm(0.0)),
+    };
+    store
+        .write_batch(&ObservationBatch {
+            stations: vec![station()],
+            series: vec![series("r", "rain", "mm", Some(3600))],
+            samples: vec![sample.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+    let revision = store.revision().unwrap();
+    let pinned = ObservationStore::open_revision(&path, revision).unwrap();
+    let snapshot = dir.path().join("saved/registry.sqlite");
+    let axis = IntervalAxis {
+        time_zone: "UTC".into(),
+        bounds: vec![TimeInterval {
+            start: time("2026-01-01T00:00:00"),
+            end: at,
+        }],
+    };
+    let selection = ObservationSelection {
+        provider_codes: vec!["ana".into()],
+        station_ids: vec![],
+    };
+    pinned
+        .snapshot_revision(&snapshot, &selection, &axis, &[], &[])
+        .unwrap();
+    assert!(!dir.path().join("saved/registry.sqlite-wal").exists());
+    assert!(!dir.path().join("saved/registry.sqlite-shm").exists());
+    assert_eq!(
+        std::fs::metadata(dir.path().join("saved/registry.sqlite.lock"))
+            .unwrap()
+            .len(),
+        0
+    );
+    drop(pinned);
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir_all(dir.path().join("objects")).unwrap();
+    let independent = ObservationStore::open_revision(&snapshot, revision).unwrap();
+    assert_eq!(
+        independent
+            .read_selection(&selection, &axis, &[])
+            .unwrap()
+            .0
+            .samples,
+        vec![sample]
+    );
+}
+
+#[test]
+fn sqlite_preserves_numeric_precision_through_revision_and_portable_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("observations.sqlite");
+    let mut store = ObservationStore::create(&path, "UTC").unwrap();
+    let start = time("2026-01-01T00:00:00");
+    let values = [
+        0.0,
+        -0.0,
+        0.1,
+        f64::MIN_POSITIVE,
+        f64::from_bits(1),
+        f64::MAX,
+    ];
+    let samples: Vec<_> = values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| ObservationSample {
+            series_id: "r".into(),
+            observed_at: start + chrono::TimeDelta::hours(index as i64 + 1),
+            value: Some(ObservationValue::RainMm(*value)),
+        })
+        .collect();
+    let mut metadata = station();
+    metadata.latitude = Some(-0.0);
+    metadata.longitude = Some(f64::MIN_POSITIVE);
+    store
+        .write_batch(&ObservationBatch {
+            stations: vec![metadata],
+            series: vec![series("r", "rain", "mm", Some(3600))],
+            samples,
+            ..Default::default()
+        })
+        .unwrap();
+    let revision = store.revision().unwrap();
+    let pinned = ObservationStore::open_revision(&path, revision).unwrap();
+    let axis = IntervalAxis {
+        time_zone: "UTC".into(),
+        bounds: (0..values.len())
+            .map(|index| TimeInterval {
+                start: start + chrono::TimeDelta::hours(index as i64),
+                end: start + chrono::TimeDelta::hours(index as i64 + 1),
+            })
+            .collect(),
+    };
+    let selection = ObservationSelection {
+        provider_codes: vec!["ana".into()],
+        station_ids: vec![],
+    };
+    let snapshot = dir.path().join("portable/registry.sqlite");
+    pinned
+        .snapshot_revision(&snapshot, &selection, &axis, &[], &[])
+        .unwrap();
+    for db in [&path, &snapshot] {
+        let read = ObservationStore::open_revision(db, revision).unwrap();
+        let (data, _) = read.read_selection(&selection, &axis, &[]).unwrap();
+        assert_eq!(data.stations[0].latitude.unwrap(), 0.0);
+        assert_eq!(
+            data.stations[0].longitude.unwrap().to_bits(),
+            f64::MIN_POSITIVE.to_bits()
+        );
+        let actual: Vec<_> = data
+            .samples
+            .iter()
+            .map(|sample| match sample.value {
+                Some(ObservationValue::RainMm(v)) => v,
+                _ => panic!("unexpected sample"),
+            })
+            .collect();
+        assert_eq!(actual, values);
+    }
 }

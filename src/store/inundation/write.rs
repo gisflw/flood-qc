@@ -1,10 +1,11 @@
 use super::{
-    CALENDAR, CHUNK, FILL, INUNDATION_TILE, InundationLevel, InundationMask, InundationMetadata,
-    LEVELS, SCHEMA_VERSION, TIME_UNITS, format_error, schema,
+    CALENDAR, CHUNK, FILL, InundationLevel, InundationMetadata, LEVELS, TIME_UNITS, format_error,
+    schema,
 };
+use crate::store::netcdf::{attach_dimensions, mark_scale, new_file, put_text};
 use crate::store::{StoreError, sync_directory};
 use chrono::TimeZone;
-use netcdf::FileMut;
+use rust_hdf5::{H5Dataset, H5File};
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
@@ -101,12 +102,45 @@ impl Drop for InundationStage {
     }
 }
 
-pub(crate) struct InundationWriter(FileMut);
+pub(crate) struct InundationWriter {
+    file: H5File,
+    levels: Vec<H5Dataset>,
+}
 
 impl InundationWriter {
     pub(crate) fn create(path: &Path, meta: &InundationMetadata) -> Result<Self, StoreError> {
         meta.validate()?;
-        build_file(path, meta).map(Self).map_err(format_error)
+        let file = new_file(path)?;
+        let processing = serde_json::to_string(&meta.provenance).map_err(format_error)?;
+        for (name, value) in [
+            ("Conventions", "CF-1.8"),
+            ("artifact_kind", "flood_mask"),
+            ("processing_json", &processing),
+            ("operation_timezone", &meta.timeline.time_zone),
+        ] {
+            put_text(name, value, |name, kind, bytes| {
+                file.set_attr_typed(name, kind, bytes)
+            })?;
+        }
+        file.set_attr_numeric(
+            "historical_count",
+            &i64::try_from(meta.historical_count).map_err(format_error)?,
+        )?;
+        for (name, value) in [
+            ("origin_x", meta.origin_x),
+            ("origin_y", meta.origin_y),
+            ("pixel_width", meta.pixel_width),
+            ("pixel_height", meta.pixel_height),
+        ] {
+            file.set_attr_numeric(name, &value)?;
+        }
+        write_projection(&file, meta.epsg)?;
+        let time = write_time(&file, meta)?;
+        let mut levels = Vec::with_capacity(LEVELS.len());
+        for (index, level) in LEVELS.into_iter().enumerate() {
+            levels.push(define_mask(&file, meta, level, &time, 2 + 2 * index)?);
+        }
+        Ok(Self { file, levels })
     }
 
     pub(crate) fn write(
@@ -116,170 +150,262 @@ impl InundationWriter {
         window: Window,
         data: &[u8],
     ) -> Result<(), StoreError> {
-        let (name, _, _) = level.names();
-        self.0
-            .variable_mut(name)
-            .ok_or_else(|| schema(format!("missing {name}")))?
-            .put_values(
-                data,
-                ([time, window.y, window.x], [1, window.height, window.width]),
-            )
-            .map_err(format_error)
+        self.levels[level.index()].write_slice(
+            &[time, window.y, window.x],
+            &[1, window.height, window.width],
+            data,
+        )?;
+        Ok(())
     }
 
     pub(crate) fn close(self) -> Result<(), StoreError> {
-        self.0.close().map_err(format_error)
-    }
-}
-
-impl InundationMask {
-    pub(crate) fn validate_payload(
-        &self,
-        path: &Path,
-        mut cancelled: impl FnMut() -> Result<(), StoreError>,
-    ) -> Result<(), StoreError> {
-        let file = netcdf::open(path).map_err(format_error)?;
-        let times = self.metadata.timeline.bounds.len();
-        let mut pixels = Vec::new();
-        for level in LEVELS {
-            let (name, _, _) = level.names();
-            let variable = file
-                .variable(name)
-                .ok_or_else(|| schema(format!("missing {name}")))?;
-            let (width, height) = self.metadata.dimensions(level);
-            let span = INUNDATION_TILE / level.factor();
-            for time in 0..times {
-                for y in (0..height).step_by(span) {
-                    let rows = span.min(height - y);
-                    for x in (0..width).step_by(span) {
-                        cancelled()?;
-                        let columns = span.min(width - x);
-                        pixels.resize(rows * columns, 0_u8);
-                        variable
-                            .get_values_into(&mut pixels, ([time, y, x], [1, rows, columns]))
-                            .map_err(format_error)?;
-                        if pixels
-                            .iter()
-                            .any(|&value| value != FILL && value > level.maximum())
-                        {
-                            return Err(schema(format!("invalid values in {name}")));
-                        }
-                    }
-                }
-            }
-        }
+        self.file.close()?;
         Ok(())
     }
 }
 
-fn build_file(
-    path: &Path,
-    meta: &InundationMetadata,
-) -> Result<FileMut, Box<dyn std::error::Error>> {
-    let mut file = netcdf::create(path)?;
-    file.add_attribute("Conventions", "CF-1.8")?;
-    file.add_attribute("schema_version", SCHEMA_VERSION)?;
-    file.add_attribute("artifact_kind", "flood_mask")?;
-    file.add_attribute("processing_json", serde_json::to_string(&meta.provenance)?)?;
-    file.add_attribute("operation_timezone", meta.timeline.time_zone.as_str())?;
-    file.add_attribute("historical_count", i64::try_from(meta.historical_count)?)?;
-    file.add_attribute("origin_x", meta.origin_x)?;
-    file.add_attribute("origin_y", meta.origin_y)?;
-    file.add_attribute("pixel_width", meta.pixel_width)?;
-    file.add_attribute("pixel_height", meta.pixel_height)?;
-    file.add_dimension("time", meta.timeline.bounds.len())?;
-    file.add_dimension("bounds", 2)?;
-    let mut crs = file.add_variable::<i32>("crs", &[])?;
-    crs.put_attribute("grid_mapping_name", "latitude_longitude")?;
-    crs.put_attribute("longitude_of_prime_meridian", 0.0_f64)?;
-    crs.put_attribute("epsg_code", meta.epsg)?;
-    let srs = terrio::crs::SpatialRef::from_epsg(meta.epsg as u32)?;
-    let wkt = srs.to_wkt().ok_or("missing source CRS WKT")?;
-    crs.put_attribute("crs_wkt", wkt.as_str())?;
-    let (semi_major, inverse_flattening) = match meta.epsg {
-        4326 => (6_378_137.0_f64, 298.257_223_563_f64),
-        4618 => (6_378_160.0_f64, 298.25_f64),
-        _ => return Err("unsupported geographic CRS".into()),
-    };
-    crs.put_attribute("semi_major_axis", semi_major)?;
-    crs.put_attribute("inverse_flattening", inverse_flattening)?;
-    crs.put_value(0_i32, ())?;
-    write_time(&mut file, meta)?;
-    for level in LEVELS {
-        let (name, y, x) = level.names();
-        let (width, height) = meta.dimensions(level);
-        file.add_dimension(y, height)?;
-        file.add_dimension(x, width)?;
-        let mut mask = file.add_variable::<u8>(name, &["time", y, x])?;
-        mask.set_fill_value(FILL)?;
-        mask.set_chunking(&level.chunk(width, height))?;
-        mask.set_compression(1, false)?;
-        mask.put_attribute("grid_mapping", "crs")?;
-        mask.put_attribute("coordinates", "forecast_reference_time")?;
-        mask.put_attribute("valid_range", vec![0_u8, level.maximum()])?;
-        if level == InundationLevel::Full {
-            mask.put_attribute("long_name", "inundation extent")?;
-            mask.put_attribute("units", "1")?;
-            mask.put_attribute("flag_values", vec![0_u8, 1_u8])?;
-            mask.put_attribute("flag_meanings", "dry wet")?;
-        } else {
-            mask.put_attribute("long_name", "percentage of block pixels classified as wet")?;
-            mask.put_attribute("units", "%")?;
-        }
-        for (coord, east, len) in [(x, true, width), (y, false, height)] {
-            let mut variable = file.add_variable::<f64>(coord, &[coord])?;
-            let (axis, standard_name, units) = if east {
-                ("X", "longitude", "degrees_east")
-            } else {
-                ("Y", "latitude", "degrees_north")
-            };
-            variable.put_attribute("axis", axis)?;
-            variable.put_attribute("standard_name", standard_name)?;
-            variable.put_attribute("units", units)?;
-            for start in (0..len).step_by(CHUNK) {
-                let end = (start + CHUNK).min(len);
-                let values: Vec<_> = (start..end)
-                    .map(|i| meta.coordinate(level, east, i))
-                    .collect();
-                variable.put_values(&values, start..end)?;
-            }
-        }
-    }
-    Ok(file)
+fn text(variable: &H5Dataset, name: &str, value: &str) -> Result<(), StoreError> {
+    put_text(name, value, |name, kind, bytes| {
+        variable.set_attr_typed(name, kind, bytes)
+    })
 }
 
-fn write_time(
-    file: &mut FileMut,
+fn write_projection(file: &H5File, epsg: i32) -> Result<(), StoreError> {
+    let crs = file.new_dataset::<i32>().shape([]).create("crs")?;
+    let srs = terrio::crs::SpatialRef::from_epsg(epsg as u32).map_err(format_error)?;
+    let wkt = srs
+        .to_wkt()
+        .ok_or_else(|| schema("missing source CRS WKT"))?;
+    let (semi_major, inverse_flattening) = match epsg {
+        4326 => (6_378_137.0_f64, 298.257_223_563_f64),
+        4618 => (6_378_160.0_f64, 298.25_f64),
+        _ => return Err(schema("unsupported geographic CRS")),
+    };
+    text(&crs, "grid_mapping_name", "latitude_longitude")?;
+    text(&crs, "crs_wkt", &wkt)?;
+    crs.new_attr::<i32>()
+        .create("epsg_code")?
+        .write_numeric(&epsg)?;
+    for (name, value) in [
+        ("longitude_of_prime_meridian", 0.0_f64),
+        ("semi_major_axis", semi_major),
+        ("inverse_flattening", inverse_flattening),
+    ] {
+        crs.new_attr::<f64>().create(name)?.write_numeric(&value)?;
+    }
+    crs.write_raw(&[0_i32])?;
+    Ok(())
+}
+
+fn define_mask(
+    file: &H5File,
     meta: &InundationMetadata,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let zone: chrono_tz::Tz = meta.timeline.time_zone.parse()?;
-    let mut bounds = Vec::with_capacity(meta.timeline.bounds.len() * 2);
-    let mut values = Vec::with_capacity(meta.timeline.bounds.len());
+    level: InundationLevel,
+    time: &H5Dataset,
+    y_id: usize,
+) -> Result<H5Dataset, StoreError> {
+    let (name, y, x) = level.names();
+    let (width, height) = meta.dimensions(level);
+    let y = write_coordinate(file, meta, level, y, height, false, y_id)?;
+    let x = write_coordinate(file, meta, level, x, width, true, y_id + 1)?;
+    let mask = file
+        .new_dataset::<u8>()
+        .shape([meta.timeline.bounds.len(), height, width])
+        .chunk(&level.chunk(width, height))
+        .deflate(1)
+        .fill_value(FILL)
+        .create(name)?;
+    attach_dimensions(&mask, &[(0, time), (y_id, &y), (y_id + 1, &x)])?;
+    mask.new_attr::<u8>()
+        .create("_FillValue")?
+        .write_numeric(&FILL)?;
+    text(&mask, "grid_mapping", "crs")?;
+    if meta.historical_count < meta.timeline.bounds.len() {
+        text(&mask, "coordinates", "forecast_reference_time")?;
+    }
+    mask.new_attr::<u8>()
+        .shape([2])
+        .create("valid_range")?
+        .write_array(&[0, level.maximum()])?;
+    if level == InundationLevel::Full {
+        text(&mask, "long_name", "inundation extent")?;
+        text(&mask, "units", "1")?;
+        mask.new_attr::<u8>()
+            .shape([2])
+            .create("flag_values")?
+            .write_array(&[0_u8, 1])?;
+        text(&mask, "flag_meanings", "dry wet")?;
+    } else {
+        text(
+            &mask,
+            "long_name",
+            "percentage of block pixels classified as wet",
+        )?;
+        text(&mask, "units", "%")?;
+    }
+    Ok(mask)
+}
+
+fn write_coordinate(
+    file: &H5File,
+    meta: &InundationMetadata,
+    level: InundationLevel,
+    name: &str,
+    len: usize,
+    east: bool,
+    id: usize,
+) -> Result<H5Dataset, StoreError> {
+    let variable = file.new_dataset::<f64>().shape([len]).create(name)?;
+    mark_scale(&variable, id, Some(name), len)?;
+    let (axis, standard_name, units) = if east {
+        ("X", "longitude", "degrees_east")
+    } else {
+        ("Y", "latitude", "degrees_north")
+    };
+    for (name, value) in [
+        ("axis", axis),
+        ("standard_name", standard_name),
+        ("units", units),
+    ] {
+        text(&variable, name, value)?;
+    }
+    for start in (0..len).step_by(CHUNK) {
+        let end = (start + CHUNK).min(len);
+        let values: Vec<_> = (start..end)
+            .map(|i| meta.coordinate(level, east, i))
+            .collect();
+        variable.write_slice(&[start], &[end - start], &values)?;
+    }
+    Ok(variable)
+}
+
+fn write_time(file: &H5File, meta: &InundationMetadata) -> Result<H5Dataset, StoreError> {
+    let zone: chrono_tz::Tz = meta.timeline.time_zone.parse().map_err(format_error)?;
+    let len = meta.timeline.bounds.len();
+    let mut bounds = Vec::with_capacity(len * 2);
+    let mut values = Vec::with_capacity(len);
     for interval in &meta.timeline.bounds {
         let start = zone
             .from_local_datetime(&interval.start)
             .single()
-            .ok_or("invalid local time")?;
+            .ok_or_else(|| schema("invalid local time"))?;
         let end = zone
             .from_local_datetime(&interval.end)
             .single()
-            .ok_or("invalid local time")?;
+            .ok_or_else(|| schema("invalid local time"))?;
         bounds.extend([start.timestamp(), end.timestamp()]);
         values.push(end.timestamp());
     }
-    let mut time = file.add_variable::<i64>("time", &["time"])?;
-    time.put_attribute("standard_name", "time")?;
-    time.put_attribute("units", TIME_UNITS)?;
-    time.put_attribute("calendar", CALENDAR)?;
-    time.put_attribute("bounds", "time_bounds")?;
-    time.put_attribute("axis", "T")?;
-    time.put_values(&values, ..)?;
-    let mut time_bounds = file.add_variable::<i64>("time_bounds", &["time", "bounds"])?;
-    time_bounds.put_values(&bounds, ..)?;
-    let mut reference = file.add_variable::<i64>("forecast_reference_time", &[])?;
-    reference.put_attribute("standard_name", "forecast_reference_time")?;
-    reference.put_attribute("units", TIME_UNITS)?;
-    reference.put_attribute("calendar", CALENDAR)?;
-    reference.put_value(values[meta.historical_count - 1], ())?;
-    Ok(())
+    let time = file.new_dataset::<i64>().shape([len]).create("time")?;
+    mark_scale(&time, 0, Some("time"), len)?;
+    for (name, value) in [
+        ("standard_name", "time"),
+        ("units", TIME_UNITS),
+        ("calendar", CALENDAR),
+        ("bounds", "time_bounds"),
+        ("axis", "T"),
+    ] {
+        text(&time, name, value)?;
+    }
+    time.write_raw(&values)?;
+    let bound_scale = file.new_dataset::<i32>().shape([2]).create("bounds")?;
+    mark_scale(&bound_scale, 1, None, 2)?;
+    let time_bounds = file
+        .new_dataset::<i64>()
+        .shape([len, 2])
+        .create("time_bounds")?;
+    attach_dimensions(&time_bounds, &[(0, &time), (1, &bound_scale)])?;
+    time_bounds.write_raw(&bounds)?;
+    if meta.historical_count < len {
+        let reference = file
+            .new_dataset::<i64>()
+            .shape([])
+            .create("forecast_reference_time")?;
+        text(&reference, "standard_name", "forecast_reference_time")?;
+        text(&reference, "units", TIME_UNITS)?;
+        text(&reference, "calendar", CALENDAR)?;
+        reference.write_raw(&[values[meta.historical_count - 1]])?;
+    }
+    Ok(time)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{IntervalAxis, TimeInterval};
+
+    #[test]
+    fn compressed_windows_preserve_fill_and_reopen_at_chunk_edges() {
+        let start = chrono::NaiveDate::from_ymd_opt(2026, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        let metadata = InundationMetadata {
+            width: 259,
+            height: 258,
+            epsg: 4326,
+            origin_x: -55.0,
+            origin_y: -30.0,
+            pixel_width: 0.001,
+            pixel_height: -0.001,
+            timeline: IntervalAxis {
+                time_zone: "UTC".into(),
+                bounds: vec![TimeInterval {
+                    start,
+                    end: start + chrono::TimeDelta::hours(1),
+                }],
+            },
+            historical_count: 1,
+            provenance: super::super::InundationProvenance {
+                run_manifest_sha256: "a".repeat(64),
+                scenario: "reference".into(),
+                hand_sha256: "b".repeat(64),
+                catchments_sha256: "c".repeat(64),
+                flood_source_sha256: "d".repeat(64),
+                hand_sidecars: vec![],
+                catchments_sidecars: vec![],
+                vertical_datum: "Z0".into(),
+                hand_vertical_shift_m: 0,
+                include_nonpositive_hand: false,
+                hand_in_decimetres: false,
+            },
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("mask.nc");
+        let mut writer = InundationWriter::create(&path, &metadata).unwrap();
+        writer
+            .write(
+                InundationLevel::Full,
+                0,
+                Window::new(255, 255, 3, 2),
+                &[0, 1, 0, 1, 0, 1],
+            )
+            .unwrap();
+        writer
+            .write(InundationLevel::Full, 0, Window::new(258, 257, 1, 1), &[1])
+            .unwrap();
+        assert!(
+            writer
+                .write(InundationLevel::Full, 0, Window::new(259, 257, 1, 1), &[0])
+                .is_err()
+        );
+        writer.close().unwrap();
+
+        let mask = super::super::InundationMask::open(&path).unwrap();
+        assert_eq!(mask.metadata(), &metadata);
+        assert_eq!(
+            mask.read_window(InundationLevel::Full, 0, 254, 254, 5, 4)
+                .unwrap(),
+            [
+                255, 255, 255, 255, 255, 255, 0, 1, 0, 255, 255, 1, 0, 1, 255, 255, 255, 255, 255,
+                1,
+            ]
+        );
+        assert_eq!(
+            mask.read_window(InundationLevel::Overview16, 0, 16, 16, 1, 1)
+                .unwrap(),
+            [255]
+        );
+        mask.validate_payload(|| Ok(())).unwrap();
+    }
 }

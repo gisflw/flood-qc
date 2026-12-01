@@ -2,8 +2,8 @@ use crate::analysis::{
     HourlyWindow, effective_flow_observations, effective_observations, resolve_hourly_window,
 };
 use crate::store::{
-    IntervalAxis, ObservationStore, ObservationValue, ResultSeries, StationResults, TimeInterval,
-    read_result_series, read_retained_manifest, read_station_results,
+    IntervalAxis, ObservationStore, ObservationValue, ResultSeries, StationOffset, TimeInterval,
+    read_result_series, read_retained_manifest,
 };
 use chrono::{Duration, NaiveDateTime, Timelike};
 use serde::{Deserialize, Serialize};
@@ -94,8 +94,8 @@ type ModelMapping = Option<(i64, f64, f64, f64)>;
 
 pub(super) struct ModelSource {
     pub(super) basin: ResultSeries,
-    station: Result<Option<StationResults>, String>,
-    pub(super) reference: String,
+    offsets: Vec<StationOffset>,
+    pub(super) reference: Option<String>,
     run_id: String,
 }
 
@@ -103,7 +103,7 @@ pub(super) fn read_model(
     root: &Path,
     scenario: &str,
     zone: Option<&str>,
-    comparison: bool,
+    _comparison: bool,
 ) -> Result<ModelSource, String> {
     if !valid_id(scenario) {
         return Err("invalid scenario ID".into());
@@ -116,48 +116,8 @@ pub(super) fn read_model(
     {
         return Err(format!("scenario {scenario} is absent or incomplete"));
     }
-    if manifest.preparation_sha256.is_some() {
-        for name in [
-            "QTUDO_Inercial_Atual.MGB",
-            "QTUDO_Inercial_Prev.MGB",
-            "YTUDO.MGB",
-            "YTUDO_prev.MGB",
-        ] {
-            if !root
-                .join("scenarios")
-                .join(scenario)
-                .join("Output")
-                .join(name)
-                .is_file()
-            {
-                return Err(format!("scenario {scenario}: missing engine stream {name}"));
-            }
-        }
-    }
-    let basin = read_result_series(&root.join("results").join(scenario).join("basin.nc"))
-        .map_err(|e| e.to_string())?;
-    let station_path = root.join("results").join(scenario).join("station.nc");
-    let station = if comparison && matches!(station_path.try_exists(), Ok(false)) {
-        Ok(None)
-    } else {
-        read_station_results(&station_path)
-            .map_err(|e| e.to_string())
-            .and_then(|station| {
-                if basin.timeline != station.timeline
-                    || basin.time_segment != station.time_segment
-                    || basin.provenance.processing.get("reference_time")
-                        != station.provenance.processing.get("reference_time")
-                {
-                    return Err(
-                        "result timeline, timezone, segment or reference metadata disagree".into(),
-                    );
-                }
-                Ok(Some(station))
-            })
-    };
-    if !comparison {
-        station.as_ref().map_err(Clone::clone)?;
-    }
+    let basin = read_result_series(&root.join(scenario).join("simulation.nc"))
+        .map_err(|error| error.to_string())?;
     if zone.is_some_and(|zone| basin.timeline.time_zone != zone) {
         return Err("result timeline, timezone, segment or reference metadata disagree".into());
     }
@@ -166,42 +126,30 @@ pub(super) fn read_model(
         .processing
         .get("reference_time")
         .and_then(|v| v.as_str())
-        .ok_or("missing forecast reference time")?
-        .to_owned();
-    let parsed_reference = NaiveDateTime::parse_from_str(&reference, "%Y-%m-%dT%H:%M:%S")
-        .map_err(|_| "invalid forecast reference time")?;
-    if parsed_reference.format("%Y-%m-%dT%H:%M:%S").to_string() != reference
-        || basin
-            .time_segment
-            .iter()
-            .zip(&basin.timeline.bounds)
-            .any(|(segment, interval)| {
-                (*segment == 0 && interval.end > parsed_reference)
-                    || (*segment == 1 && interval.start < parsed_reference)
-            })
-    {
-        return Err("forecast reference time conflicts with result segments".into());
+        .map(str::to_owned);
+    if let Some(reference) = &reference {
+        let parsed = NaiveDateTime::parse_from_str(reference, "%Y-%m-%dT%H:%M:%S")
+            .map_err(|_| "invalid forecast reference time")?;
+        if parsed.format("%Y-%m-%dT%H:%M:%S").to_string() != *reference
+            || basin
+                .time_segment
+                .iter()
+                .zip(&basin.timeline.bounds)
+                .any(|(segment, interval)| {
+                    (*segment == 0 && interval.end > parsed)
+                        || (*segment == 1 && interval.start < parsed)
+                })
+        {
+            return Err("forecast reference time conflicts with result segments".into());
+        }
+    } else if basin.time_segment.contains(&1) {
+        return Err("missing forecast reference time".into());
     }
-    IntervalAxis {
-        time_zone: basin.timeline.time_zone.clone(),
-        bounds: vec![TimeInterval {
-            start: parsed_reference,
-            end: parsed_reference
-                .checked_add_signed(Duration::hours(1))
-                .ok_or("reference time overflow")?,
-        }],
-    }
-    .validate()
-    .map_err(|e| e.to_string())?;
     Ok(ModelSource {
         basin,
-        station,
+        offsets: manifest.recipe.for_scenario(scenario).offsets.clone(),
         reference,
-        run_id: root
-            .file_name()
-            .ok_or("run root needs a name")?
-            .to_string_lossy()
-            .into_owned(),
+        run_id: crate::store::read_run_identity(root)?,
     })
 }
 
@@ -214,18 +162,13 @@ fn model(
     window: &TimeInterval,
 ) -> Result<(ChartSeries, ModelMapping), String> {
     let basin = &source.basin;
-    let station = source.station.as_ref().ok().and_then(|s| s.as_ref());
     let mapping = match location {
         Location::Mini(id) => Some((*id, 0.0)),
-        Location::Station(id) => {
-            let station = station.ok_or("missing station results")?;
-            let index = station
-                .station_ids
-                .iter()
-                .position(|v| v == id)
-                .ok_or_else(|| format!("station {id} missing from results"))?;
-            station.mini_ids[index].zip(station.offsets_m[index])
-        }
+        Location::Station(id) => source
+            .offsets
+            .iter()
+            .find(|offset| offset.station_id == *id)
+            .map(|offset| (offset.mini_id, offset.offset_m)),
     };
     let mini = mapping
         .map(|v| v.0)
@@ -245,19 +188,27 @@ fn model(
         )
     });
     let station_level = if matches!(variable, Variable::Level) {
-        source.station.as_ref().map_err(Clone::clone)?;
-        station.and_then(|station| {
-            let id = match location {
-                Location::Station(id) => id,
-                Location::Mini(_) => comparison_station?,
-            };
-            let index = station.station_ids.iter().position(|value| value == id)?;
-            (station.mini_ids[index] == Some(mini) && station.offsets_m[index].is_some())
-                .then_some((station, index))
-        })
+        let station = match location {
+            Location::Station(id) => Some(id.as_str()),
+            Location::Mini(_) => comparison_station,
+        };
+        station
+            .and_then(|id| {
+                source
+                    .offsets
+                    .iter()
+                    .find(|offset| offset.station_id == id && offset.mini_id == mini)
+            })
+            .map(|offset| offset.offset_m)
     } else {
         None
     };
+    if matches!(variable, Variable::Level)
+        && comparison_station.is_some()
+        && station_level.is_none()
+    {
+        return Err("comparison station has no matching mini/offset association".into());
+    }
     let mut points = Vec::new();
     for (t, interval) in basin.timeline.bounds.iter().enumerate() {
         if matches!(variable, Variable::Rain)
@@ -281,15 +232,12 @@ fn model(
         let value = match variable {
             Variable::Rain => basin.precipitation_valid[i].then_some(basin.precipitation[i]),
             Variable::Flow => basin.flow_valid[i].then_some(basin.flow[i]),
-            Variable::Level => {
-                if let Some((station, si)) = station_level {
-                    let j = t * station.station_ids.len() + si;
-                    station.level_valid[j].then_some(f64::from(station.level_cm[j]))
-                } else {
-                    basin.raw_level_valid[i].then_some(f64::from(basin.raw_level_cm[i]))
-                }
-            }
+            Variable::Level => basin.raw_level_valid[i]
+                .then(|| (basin.raw_level_m[i] - station_level.unwrap_or(0.0)) * 100.0),
         };
+        if value.is_some_and(|v| !v.is_finite()) {
+            return Err("station reference conversion exceeds the chart numeric range".into());
+        }
         points.push(SeriesPoint {
             timestamp: interval.end,
             value,
@@ -308,7 +256,7 @@ fn model(
             .into(),
             run_id: Some(source.run_id.clone()),
             scenario_id: Some(scenario.into()),
-            forecast_reference_time: Some(source.reference.clone()),
+            forecast_reference_time: source.reference.clone(),
             variable: name.into(),
             unit: unit.into(),
             points,
@@ -501,7 +449,49 @@ pub fn query_comparison(request: &SeriesQuery, station: &str) -> Result<SeriesRe
     query(request, Some(station), None)
 }
 
+fn with_cache_roots(
+    roots: &[PathBuf],
+    read: &mut dyn FnMut() -> Result<SeriesReport, String>,
+) -> Result<SeriesReport, String> {
+    let Some((root, rest)) = roots.split_first() else {
+        return read();
+    };
+    let workspace = root.parent().ok_or("cache has no workspace")?;
+    crate::store::with_available_run(workspace, root, true, |_| with_cache_roots(rest, read))
+}
+
 pub(super) fn query(
+    request: &SeriesQuery,
+    comparison_station: Option<&str>,
+    retained: Option<(&Path, &str, &ModelSource)>,
+) -> Result<SeriesReport, String> {
+    let mut roots = std::collections::BTreeSet::new();
+    for selection in &request.selections {
+        if let SeriesSelection::Model { root, .. } = selection {
+            let canonical = if root.file_name().is_some_and(|n| n == "cache")
+                && root
+                    .parent()
+                    .is_some_and(|p| p.join(".cache.lock").is_file())
+            {
+                root.clone()
+            } else {
+                root.canonicalize().unwrap_or_else(|_| root.clone())
+            };
+            if canonical.file_name().is_some_and(|n| n == "cache")
+                && canonical
+                    .parent()
+                    .is_some_and(|p| p.join(".cache.lock").is_file())
+            {
+                roots.insert(canonical);
+            }
+        }
+    }
+    with_cache_roots(&roots.into_iter().collect::<Vec<_>>(), &mut || {
+        query_unlocked(request, comparison_station, retained)
+    })
+}
+
+fn query_unlocked(
     request: &SeriesQuery,
     comparison_station: Option<&str>,
     retained: Option<(&Path, &str, &ModelSource)>,

@@ -4,7 +4,7 @@ use mgb_ops::store::{
     TimeInterval, read_basin_forcing, read_grid_frame, read_grid_series, write_basin_forcing,
     write_grid_frame, write_grid_series,
 };
-use terrio::multidim::Array;
+use rust_hdf5::{H5File, H5Type};
 
 fn provenance() -> Provenance {
     Provenance {
@@ -53,6 +53,28 @@ fn grid_basin_and_frame_preserve_canonical_values_and_reject_bad_mask() {
     };
     let file = dir.path().join("grid.nc");
     write_grid_series(&file, &g).unwrap();
+    let dataset = H5File::open(&file).unwrap();
+    assert!(dataset.attr("schema_version").is_err());
+    let precipitation = dataset.dataset("precipitation").unwrap();
+    assert_eq!(precipitation.shape(), [1, 2, 2]);
+    assert_eq!(precipitation.datatype().unwrap(), f64::hdf5_type());
+    assert!(
+        precipitation
+            .attr("_FillValue")
+            .unwrap()
+            .read_numeric::<f64>()
+            .unwrap()
+            .is_nan()
+    );
+    assert_eq!(
+        dataset.dataset("valid").unwrap().read_raw::<u8>().unwrap(),
+        [1, 1, 0, 1]
+    );
+    drop(precipitation);
+    drop(dataset);
+    let before = std::fs::read(&file).unwrap();
+    assert!(write_grid_series(&file, &g).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), before);
     let got = read_grid_series(&file).unwrap();
     assert_eq!(got.grid, g.grid);
     assert_eq!(got.timeline, g.timeline);
@@ -88,16 +110,103 @@ fn grid_basin_and_frame_preserve_canonical_values_and_reject_bad_mask() {
     let got = read_basin_forcing(&file).unwrap();
     assert_eq!(got.basins, basin.basins);
     check(&got.values, &got.valid);
-    let mut ds = terrio::multidim::open(file.to_str().unwrap()).unwrap();
-    let idx = ds
-        .root
-        .arrays
-        .iter()
-        .position(|a| a.info.name == "valid")
-        .unwrap();
-    let info = ds.root.arrays[idx].info.clone();
-    ds.root.arrays[idx] = Array::from_bytes(info, vec![1, 1, 1, 1]).unwrap();
     let bad = dir.path().join("bad.nc");
-    ds.write(bad.to_str().unwrap()).unwrap();
+    std::fs::copy(&file, &bad).unwrap();
+    let changed = H5File::open_rw(&bad).unwrap();
+    changed
+        .dataset_writer("valid")
+        .unwrap()
+        .write_raw(&[1_u8; 4])
+        .unwrap();
+    changed.close().unwrap();
     assert!(read_basin_forcing(&bad).is_err());
+}
+
+#[test]
+fn readers_validate_required_variables_types_units_and_relationships_directly() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original.nc");
+    write_grid_series(
+        &original,
+        &GridSeries {
+            timeline: axis(),
+            grid: grid(),
+            values: vec![0.; 4],
+            valid: vec![true; 4],
+            provenance: provenance(),
+        },
+    )
+    .unwrap();
+    for change in [
+        "missing",
+        "type",
+        "units",
+        "time_bounds",
+        "coordinate",
+        "fill",
+        "dimensions",
+        "scale",
+    ] {
+        let bad = dir.path().join(format!("{change}.nc"));
+        std::fs::copy(&original, &bad).unwrap();
+        let ds = H5File::open_rw(&bad).unwrap();
+        match change {
+            "missing" => ds.delete_dataset("precipitation").unwrap(),
+            "type" => {
+                ds.delete_dataset("precipitation").unwrap();
+                let variable = ds
+                    .new_dataset::<f32>()
+                    .shape([1, 2, 2])
+                    .create("precipitation")
+                    .unwrap();
+                variable.write_raw(&[0_f32; 4]).unwrap();
+            }
+            "time_bounds" => {
+                ds.dataset_writer("time_bounds")
+                    .unwrap()
+                    .write_raw(&[0_i64, 1])
+                    .unwrap();
+            }
+            "dimensions" => {
+                ds.dataset_writer("precipitation")
+                    .unwrap()
+                    .new_attr::<i32>()
+                    .shape([3])
+                    .create("_Netcdf4Coordinates")
+                    .unwrap()
+                    .write_array(&[0_i32, 3, 2])
+                    .unwrap();
+            }
+            "scale" => {
+                let variable = ds.dataset_writer("precipitation").unwrap();
+                let wrong_scale = ds.dataset_writer("longitude").unwrap();
+                variable.attach_scale(1, &wrong_scale).unwrap();
+            }
+            "fill" => {
+                ds.dataset_writer("precipitation")
+                    .unwrap()
+                    .new_attr::<u8>()
+                    .create("_FillValue")
+                    .unwrap()
+                    .write_string("NaN")
+                    .unwrap();
+            }
+            _ => {
+                let variable = if change == "coordinate" {
+                    "latitude"
+                } else {
+                    "precipitation"
+                };
+                ds.dataset_writer(variable)
+                    .unwrap()
+                    .new_attr::<u8>()
+                    .create("units")
+                    .unwrap()
+                    .write_string("invalid")
+                    .unwrap();
+            }
+        }
+        ds.close().unwrap();
+        assert!(read_grid_series(&bad).is_err(), "accepted {change}");
+    }
 }

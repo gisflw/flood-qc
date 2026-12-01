@@ -6,8 +6,6 @@ use tempfile::TempDir;
 
 const INPUTS: &[&str] = &[
     "PARHIG.hig",
-    "Previsao.meta",
-    "MINI.gtp",
     "albiaf.hig",
     "paruso.hig",
     "Cell.hig",
@@ -27,7 +25,7 @@ fn fixture() -> TempDir {
     let w = temp.path();
     put(
         &w.join("config.toml"),
-        b"[spatial]\ngpkg_path = 'geometry.gpkg'\n",
+        b"[spatial]\nmini_layers = 'geometry.gpkg'\n",
     );
     put(&w.join("geometry.gpkg"), b"geometry");
     put(&w.join("model/engine"), b"#!/bin/sh\ntouch MARKER\n");
@@ -74,11 +72,11 @@ fn example_and_configuration_contract() {
     let w = t.path();
     assert!(inspect(request(w)).ok);
     for invalid in [
-        "[spatial]\ngpkg_path = 3",
+        "[spatial]\nmini_layers = 3",
         "[spatial]\nunknown = 1",
-        "[spatial]\ngpkg_path = 'x'\ngpkg_path = 'y'",
+        "[spatial]\nmini_layers = 'x'\nmini_layers = 'y'",
         "spatial: x",
-        "[spatial]\ngpkg_path = '   '",
+        "[spatial]\nmini_layers = '   '",
     ] {
         put(&w.join("config.toml"), invalid.as_bytes());
         let mut r = request(w);
@@ -93,7 +91,7 @@ fn example_and_configuration_contract() {
     }
     put(
         &w.join("config.toml"),
-        b"[spatial]\ngpkg_path = ''\n[engine]\nexecutable = ''\ninput_dir = ''\n",
+        b"[spatial]\nmini_layers = ''\n[model]\nexecutable = ''\ninput_dir = ''\n",
     );
     let mut r = request(w);
     r.gpkg_path = Some("geometry.gpkg".into());
@@ -110,18 +108,18 @@ fn aggregates_failures_and_suppresses_children() {
     let t = fixture();
     let w = t.path();
     fs::remove_file(w.join("geometry.gpkg")).unwrap();
-    put(&w.join("model/Input/MINI.gtp"), b"");
+    put(&w.join("model/Input/albiaf.hig"), b"");
     fs::remove_file(w.join("model/Input/Cell.hig")).unwrap();
     fs::create_dir(w.join("model/Input/Cell.hig")).unwrap();
     let r = inspect(request(w));
     assert!(!r.ok);
     assert_eq!(code(&r, "geometry"), mgb_ops::FindingCode::Missing);
     assert_eq!(
-        code(&r, "engine.input.MINI.gtp"),
+        code(&r, "engine.input.albiaf.hig"),
         mgb_ops::FindingCode::Empty
     );
     assert_eq!(
-        code(&r, "engine.input.Cell.hig"),
+        code(&r, "engine.input.geometry"),
         mgb_ops::FindingCode::WrongKind
     );
     assert_eq!(code(&r, "optional.database"), mgb_ops::FindingCode::Absent);
@@ -139,7 +137,7 @@ fn aggregates_failures_and_suppresses_children() {
     assert!(
         !r.findings
             .iter()
-            .any(|f| f.check == "engine.input.MINI.gtp")
+            .any(|f| f.check == "engine.input.albiaf.hig")
     );
 }
 #[cfg(unix)]
@@ -165,11 +163,11 @@ fn permissions_and_symlinks() {
         code(&inspect(request(w)), "geometry"),
         mgb_ops::FindingCode::Missing
     );
-    let input = w.join("model/Input/MINI.gtp");
+    let input = w.join("model/Input/albiaf.hig");
     fs::set_permissions(&input, fs::Permissions::from_mode(0o000)).unwrap();
     if fs::File::open(&input).is_err() {
         assert_eq!(
-            code(&inspect(request(w)), "engine.input.MINI.gtp"),
+            code(&inspect(request(w)), "engine.input.albiaf.hig"),
             mgb_ops::FindingCode::Unreadable
         );
     }
@@ -209,12 +207,12 @@ fn cli_paths_output_and_preservation() {
     let external_config = other.path().join("config.toml");
     put(
         &external_config,
-        b"[spatial]\ngpkg_path = 'geometry.gpkg'\n",
+        b"[spatial]\nmini_layers = 'geometry.gpkg'\n",
     );
     for name in [
-        "assets/observations",
-        "assets/observations-wal",
-        "assets/observations-shm",
+        "assets/registry.sqlite",
+        "assets/registry.sqlite-wal",
+        "assets/registry.sqlite-shm",
     ] {
         put(&w.join(name), b"sentinel");
     }
@@ -283,7 +281,7 @@ fn config_precedence_and_invalid_values() {
     let t = fixture();
     let w = t.path();
     let cfg = w.join("config.toml");
-    put(&cfg, b"[spatial]\ngpkg_path='geometry.gpkg'\n[engine]\nexecutable='no-engine'\ninput_dir='no-input'\n");
+    put(&cfg, b"[spatial]\nmini_layers='geometry.gpkg'\n[model]\nexecutable='no-engine'\ninput_dir='no-input'\n");
     let report = inspect(request(w));
     assert_eq!(
         code(&report, "engine.executable"),
@@ -297,7 +295,7 @@ fn config_precedence_and_invalid_values() {
     req.engine_executable = Some("model/engine".into());
     req.engine_input_dir = Some("model/Input".into());
     assert!(inspect(req).ok);
-    for source in ["", "[spatial]\n", "[engine]\n"] {
+    for source in ["", "[spatial]\n", "[model]\n"] {
         put(&cfg, source.as_bytes());
         assert_eq!(
             code(&inspect(request(w)), "config"),
@@ -309,9 +307,9 @@ fn config_precedence_and_invalid_values() {
     }
     for source in [
         "unknown = 1",
-        "[engine]\nunknown = 1",
-        "[engine]\nexecutable = 42",
-        "[engine]\ninput_dir = 42",
+        "[model]\nunknown = 1",
+        "[model]\nexecutable = 42",
+        "[model]\ninput_dir = 42",
     ] {
         put(&cfg, source.as_bytes());
         let mut req = request(w);

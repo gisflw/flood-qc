@@ -1,9 +1,11 @@
 # VB.NET and bundled Python reference map
 
-Current VB.NET reference worktree: `/workspace/legacy_vbnet/`, branch
-`legacy/vbnet` at `10b61520d43512e8a5923989f38c0745398b01c5`.
+Preserved VB.NET source snapshot: `legacy/vbnet` at
+`10b61520d43512e8a5923989f38c0745398b01c5`.
 Source paths below are relative to the retained
-`Sistema_de_Previsao_RSH_2025_versao0.99/` directory in that worktree.
+`Sistema_de_Previsao_RSH_2025_versao0.99/` directory in that source tree.
+See [AGENTS.md](../AGENTS.md#sources-and-experiments) for available refs and
+local source locations; a separate legacy worktree may be absent.
 See the [operator workflow inventory](vbnet_gui_flow.md) for the menu order,
 forecast steps and actions available in each screen.
 
@@ -42,13 +44,15 @@ to that directory. Plugin paths are relative to the source root.
 
 ## How to use this map
 
-For each migrated feature, follow the UI handler into its calculation and file
+When using a feature as a reference, follow the UI handler into its calculation and file
 writes, then record only the inputs, behavior, outputs, and a representative
 example needed for implementation. Inspect bundled Python plugins as part of
 the same system. Find source for executable-only tools where possible; otherwise
 use manuals and reproducible input/output examples.
 
-ONS meteorological forecasts are excluded from the migration. ONS hydraulic
-observations and reservoir schedules remain in scope. Do not treat commented
+The Rust application's [product scope](../docs/architecture.md#product-direction)
+excludes ONS meteorological forecasts and includes ONS hydraulic observations
+and reservoir schedules. Legacy menus do not establish additional requirements.
+Do not treat commented
 code, dormant menu items, or version notes as verified behavior. The available
 source snapshot and deployed binaries may differ.

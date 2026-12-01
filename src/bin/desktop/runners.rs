@@ -5,6 +5,7 @@ use mgb_ops::app::{
     AcquisitionReport, ForecastAdjustment, ForecastPreview, OperationalRun, OperationalRunReport,
     RunScenario, RunSetupRevision, ScenarioBase, Session, WorkspaceConfig, WorkspaceJob,
 };
+use mgb_ops::store::HistoricalRainfall;
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -39,13 +40,17 @@ pub enum Action {
     Run,
     CaptureInputs,
     ForecastChoices,
-    PreviewForecast(RunScenario),
+    ImergChoices,
+    RegisterImerg(PathBuf),
+    PreviewForecast(Box<RunScenario>),
     Workflow(super::workflows::Task),
 }
 
 pub enum Outcome {
     Configuration(Box<WorkspaceConfig>, Option<Box<OperationalRun>>),
     Completed,
+    Captured(String),
+    InputsDiscarded,
     Run(Box<OperationalRunReport>),
     Choices {
         window: [String; 4],
@@ -53,6 +58,11 @@ pub enum Outcome {
         defaults: Vec<RunScenario>,
     },
     Preview(RunSetupRevision, ForecastPreview),
+    ImergChoices(Vec<String>),
+    ImergRegistered {
+        ids: Vec<String>,
+        choices: Vec<String>,
+    },
     Workflow(super::workflows::Output),
 }
 pub struct Active {
@@ -100,12 +110,14 @@ pub struct Runners {
     acquisition: Option<Box<AcquisitionReport>>,
     window: Option<[String; 4]>,
     assets: Vec<String>,
+    imerg_assets: Option<Vec<String>>,
     defaults: Vec<RunScenario>,
     scenario_choice: String,
     preview: Option<(RunSetupRevision, ForecastPreview)>,
     preview_step: usize,
-    pending_input_action: Option<Action>,
-    next_input_disposition: Option<mgb_ops::app::InputDisposition>,
+    pending_replacement: Option<(Action, String)>,
+    replacement: Option<mgb_ops::store::CacheReplacement>,
+    captured_input: Option<String>,
 }
 
 impl Runners {
@@ -117,9 +129,7 @@ impl Runners {
     }
 
     pub fn unsaved_inputs(&self) -> bool {
-        self.session.as_ref().is_some_and(|session| {
-            mgb_ops::app::workspace_inputs_need_decision(session.workspace()).unwrap_or(true)
-        })
+        false
     }
     pub fn save_inputs_dialog(&mut self, ctx: &egui::Context) {
         if let Some(destination) = self.input_save_destination(ctx) {
@@ -137,35 +147,28 @@ impl Runners {
         self.start(Action::DiscardInputs, ctx);
     }
     pub fn input_retention_dialog(&mut self, ctx: &egui::Context, pt: bool) {
-        if self.pending_input_action.is_none() || self.busy() {
+        let Some((_, id)) = &self.pending_replacement else {
             return;
-        }
-        let mut run = false;
-        egui::Modal::new(egui::Id::new("replace-unsaved-inputs")).show(ctx, |ui| {
-            ui.heading(text(pt, "Keep current inputs?", "Manter entradas atuais?"));
-            ui.label(text(
-                pt,
-                "Save current inputs before starting a new run.",
-                "Salve as entradas atuais antes de iniciar uma nova execução.",
-            ));
-            ui.horizontal(|ui| {
-                if ui.button(text(pt, "Save", "Salvar")).clicked()
-                    && let Some(destination) = self.input_save_destination(ctx)
-                {
-                    self.next_input_disposition =
-                        Some(mgb_ops::app::InputDisposition::Save { destination });
-                    run = true;
-                }
-                if ui.button(text(pt, "Discard", "Descartar")).clicked() {
-                    self.next_input_disposition = Some(mgb_ops::app::InputDisposition::Discard);
-                    run = true;
-                }
-                if ui.button(text(pt, "Cancel", "Cancelar")).clicked() {
-                    self.pending_input_action = None;
-                }
-            });
+        };
+        let id = id.clone();
+        let mut decision = None;
+        let mut cancel = false;
+        egui::Window::new(text(pt, "Replace active experiment", "Substituir experimento ativo")).collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.label(format!("{}: {id}", text(pt, "Active experiment", "Experimento ativo")));
+            ui.label(text(pt, "Retain its recipe and required inputs for replay, or discard the experiment. Results remain disposable.", "Retenha a receita e os dados necessários para reproduzir, ou descarte o experimento. Os resultados são temporários."));
+            if ui.button(text(pt, "Retain recipe and inputs", "Reter receita e dados")).clicked() { decision = Some(mgb_ops::store::RetentionDecision::Retain); }
+            if ui.button(text(pt, "Discard experiment", "Descartar experimento")).clicked() { decision = Some(mgb_ops::store::RetentionDecision::Discard); }
+            cancel = ui.button(text(pt, "Cancel", "Cancelar")).clicked();
         });
-        if run && let Some(action) = self.pending_input_action.take() {
+        if cancel {
+            self.pending_replacement = None;
+        } else if let Some(decision) = decision
+            && let Some((action, id)) = self.pending_replacement.take()
+        {
+            self.replacement = Some(mgb_ops::store::CacheReplacement {
+                expected_active: Some(id),
+                decision,
+            });
             self.start(action, ctx);
         }
     }
@@ -203,15 +206,26 @@ impl Runners {
             return;
         };
         if matches!(
-            action,
-            Action::Run
-                | Action::CaptureInputs
-                | Action::Workflow(super::workflows::Task::Regenerate(..))
-        ) && self.next_input_disposition.is_none()
-            && self.unsaved_inputs()
-        {
-            self.pending_input_action = Some(action);
-            return;
+            &action,
+            Action::Run | Action::Workflow(super::workflows::Task::Regenerate(..))
+        ) {
+            let current = match mgb_ops::store::active_experiment_id(session.workspace()) {
+                Ok(id) => id,
+                Err(error) => {
+                    self.status = error;
+                    return;
+                }
+            };
+            if let Some(choice) = &self.replacement {
+                if choice.expected_active != current {
+                    self.replacement = None;
+                    self.status = "Active experiment changed; review the replacement again".into();
+                    return;
+                }
+            } else if let Some(id) = current {
+                self.pending_replacement = Some((action, id));
+                return;
+            }
         }
         let (guard, setup) = match session.start_job_with_setup() {
             Ok(snapshot) => snapshot,
@@ -226,10 +240,11 @@ impl Runners {
         let config_path = self.config_path.clone();
         let config = self.config.clone();
         let baseline = self.baseline.clone();
-        let mut control = mgb_ops::app::OperationControl::default();
-        if let Some(disposition) = self.next_input_disposition.take() {
-            control = control.with_input_disposition(disposition);
-        }
+        let captured_input = self.captured_input.clone();
+        let control = match self.replacement.take() {
+            Some(choice) => mgb_ops::app::OperationControl::default().with_replacement(choice),
+            None => mgb_ops::app::OperationControl::default(),
+        };
         let operation_control = control.clone();
         let automation = match &action {
             Action::Workflow(task) if task.needs_automation_control() => {
@@ -273,12 +288,20 @@ impl Runners {
                         Ok(Outcome::Configuration(Box::new(config), run))
                     }
                     Action::SaveInputs(destination) => {
-                        mgb_ops::app::save_workspace_inputs(workspace, &destination)?;
+                        if let Some(id) = captured_input.as_deref() {
+                            mgb_ops::app::save_registered_inputs(workspace, id, &destination)?;
+                        } else {
+                            mgb_ops::app::save_workspace_inputs(workspace, &destination)?;
+                        }
                         Ok(Outcome::Completed)
                     }
                     Action::DiscardInputs => {
-                        mgb_ops::app::discard_workspace_inputs(workspace)?;
-                        Ok(Outcome::Completed)
+                        if let Some(id) = captured_input.as_deref() {
+                            mgb_ops::app::keep_workspace_results(workspace, id, false)?;
+                        } else {
+                            mgb_ops::app::discard_workspace_inputs(workspace)?;
+                        }
+                        Ok(Outcome::InputsDiscarded)
                     }
                     Action::SaveConfig => {
                         let config = config.ok_or("Open a workspace first")?;
@@ -306,6 +329,14 @@ impl Runners {
                     Action::Workflow(task) => task
                         .run(workspace, &operation_control, automation_control.as_ref())
                         .map(Outcome::Workflow),
+                    Action::ImergChoices => Ok(Outcome::ImergChoices(mgb_ops::app::imerg_choices(
+                        workspace,
+                    )?)),
+                    Action::RegisterImerg(source) => {
+                        let ids = mgb_ops::app::register_imerg_acquisition(workspace, &[source])?;
+                        let choices = mgb_ops::app::imerg_choices(workspace)?;
+                        Ok(Outcome::ImergRegistered { ids, choices })
+                    }
                     Action::ForecastChoices => {
                         let operation = setup.ok_or("Open the run form first")?.operation;
                         Ok(Outcome::Choices {
@@ -321,9 +352,10 @@ impl Runners {
                     }
                     Action::CaptureInputs => {
                         let operation = setup.ok_or("Open the run form first")?.operation;
-                        mgb_ops::app::capture_run_inputs(&operation, &operation_control)
-                            .map_err(|e| e.to_string())?;
-                        Ok(Outcome::Completed)
+                        let captured =
+                            mgb_ops::app::capture_run_inputs(&operation, &operation_control)
+                                .map_err(|e| e.to_string())?;
+                        Ok(Outcome::Captured(captured.id))
                     }
                     Action::Run => {
                         let operation = setup.ok_or("Open the run form first")?.operation;
@@ -398,6 +430,15 @@ impl Runners {
                 self.status = error;
                 None
             }
+            Ok(Outcome::InputsDiscarded) => {
+                self.captured_input = None;
+                None
+            }
+            Ok(Outcome::Captured(id)) => {
+                self.status = format!("Captured experiment inputs: {id}");
+                self.captured_input = Some(id);
+                None
+            }
             Ok(Outcome::Configuration(config, operation)) => {
                 let config = *config;
                 self.baseline = Some(config.clone());
@@ -422,6 +463,15 @@ impl Runners {
                 self.window = Some(window);
                 self.assets = assets;
                 self.defaults = defaults;
+                None
+            }
+            Ok(Outcome::ImergChoices(choices)) => {
+                self.imerg_assets = Some(choices);
+                None
+            }
+            Ok(Outcome::ImergRegistered { ids, choices }) => {
+                self.imerg_assets = Some(choices);
+                self.status = format!("Registered IMERG: {}", ids.join(", "));
                 None
             }
             Ok(Outcome::Preview(revision, preview)) => {
@@ -537,6 +587,31 @@ impl Runners {
             return;
         };
         let operation = &setup.operation;
+        if !self.busy()
+            && ui
+                .button(text(pt, "Keep active results", "Manter resultados ativos"))
+                .clicked()
+        {
+            let result = mgb_ops::app::discover_trials(session.workspace())
+                .map_err(|error| error.to_string())
+                .and_then(|roots| {
+                    roots
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| "No active results".to_owned())
+                })
+                .and_then(|root| {
+                    let id = root
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .ok_or("Invalid active result ID")?;
+                    mgb_ops::app::keep_workspace_results(session.workspace(), id, true)
+                });
+            self.status = match result {
+                Ok(()) => text(pt, "Active results retained", "Resultados ativos mantidos"),
+                Err(error) => error,
+            };
+        }
         let mut parameters = operation.parameters().clone();
         let mut reference = operation.reference().to_owned();
         ui.label(text(pt, "Reference hour", "Hora de referência"));
@@ -572,6 +647,104 @@ impl Runners {
                 parameters.forecast_days = Some(days);
             }
         });
+        ui.label(text(
+            pt,
+            "Historical rainfall source",
+            "Fonte de chuva observada",
+        ));
+        let mut rainfall = operation.historical_rainfall();
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(
+                    matches!(rainfall, HistoricalRainfall::Stations),
+                    text(pt, "Stations", "Estações"),
+                )
+                .clicked()
+            {
+                rainfall = HistoricalRainfall::Stations;
+                parameters.historical_rainfall = Some(rainfall.clone());
+            }
+            if ui
+                .selectable_label(
+                    matches!(rainfall, HistoricalRainfall::Imerg { .. }),
+                    "IMERG",
+                )
+                .clicked()
+            {
+                rainfall = HistoricalRainfall::Imerg {
+                    object_ids: Vec::new(),
+                };
+                parameters.historical_rainfall = Some(rainfall.clone());
+            }
+        });
+        let mut imerg_changed = false;
+        let mut imerg_action = None;
+        if let HistoricalRainfall::Imerg { object_ids } = &mut rainfall {
+            if ui
+                .add_enabled(
+                    !self.busy(),
+                    egui::Button::new(text(
+                        pt,
+                        "Register IMERG NetCDF…",
+                        "Registrar NetCDF IMERG…",
+                    )),
+                )
+                .clicked()
+                && let Some(path) = super::dialogs::file(
+                    ui.ctx(),
+                    "register-imerg",
+                    session.workspace(),
+                    "NetCDF",
+                    &["nc"],
+                )
+            {
+                imerg_action = Some(Action::RegisterImerg(path));
+            }
+            if ui
+                .add_enabled(
+                    !self.busy(),
+                    egui::Button::new(text(pt, "Refresh IMERG days", "Atualizar dias IMERG")),
+                )
+                .clicked()
+            {
+                imerg_action = Some(Action::ImergChoices);
+            }
+            match &self.imerg_assets {
+                None => {
+                    ui.label(text(
+                        pt,
+                        "Loading registered IMERG days…",
+                        "Carregando dias IMERG registrados…",
+                    ));
+                    if !self.busy() && imerg_action.is_none() {
+                        imerg_action = Some(Action::ImergChoices);
+                    }
+                }
+                Some(choices) if choices.is_empty() => {
+                    ui.label(text(
+                        pt,
+                        "No registered IMERG days",
+                        "Nenhum dia IMERG registrado",
+                    ));
+                }
+                Some(choices) => {
+                    for id in choices {
+                        let mut selected = object_ids.contains(id);
+                        if ui.checkbox(&mut selected, id).changed() {
+                            if selected {
+                                object_ids.push(id.clone());
+                            } else {
+                                object_ids.retain(|v| v != id);
+                            }
+                            imerg_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if imerg_changed {
+            parameters.historical_rainfall = Some(rainfall);
+        }
         let mut current = operation.clone();
         current.set_parameters(parameters.clone());
         let coverage = current.coverage();
@@ -662,7 +835,7 @@ impl Runners {
                     .button(text(pt, "Preview scenario", "Prévia do cenário"))
                     .clicked()
                 {
-                    preview_action = Some(Action::PreviewForecast(scenario.clone()));
+                    preview_action = Some(Action::PreviewForecast(Box::new(scenario.clone())));
                 }
             });
         }
@@ -689,6 +862,7 @@ impl Runners {
                 .clicked()
             {
                 selections.push(RunScenario {
+                    inputs: None,
                     id: next_id(&selections),
                     base: ScenarioBase::Zero,
                     edits: vec![],
@@ -708,6 +882,7 @@ impl Runners {
             {
                 let id = selections.last().unwrap().id.clone();
                 selections.push(RunScenario {
+                    inputs: None,
                     id: next_id(&selections),
                     base: ScenarioBase::Scenario { id },
                     edits: vec![],
@@ -745,6 +920,7 @@ impl Runners {
             .clicked()
         {
             selections.push(RunScenario {
+                inputs: None,
                 id: next_id(&selections),
                 base: ScenarioBase::Forecast {
                     forecast: self.scenario_choice.clone(),
@@ -767,6 +943,15 @@ impl Runners {
                 .is_some_and(|setup| &setup.revision == revision)
         {
             forecast_preview(ui, pt, preview, &mut self.preview_step);
+        }
+        if !self.busy()
+            && let Some(action) = imerg_action
+        {
+            if matches!(action, Action::ImergChoices) {
+                self.imerg_assets = Some(Vec::new());
+            }
+            self.start(action, ui.ctx());
+            return;
         }
         let valid = coverage.is_ok();
         if !self.busy() && valid && coverage.ok().as_ref() != self.window.as_ref() {
@@ -803,7 +988,7 @@ impl Runners {
             }
             if ui
                 .add_enabled(
-                    self.unsaved_inputs(),
+                    self.session.is_some() && !self.busy(),
                     egui::Button::new(text(pt, "Save current inputs", "Salvar entradas atuais")),
                 )
                 .clicked()
@@ -827,7 +1012,6 @@ impl Runners {
             ui.label(match progress.stage {
                 mgb_ops::app::OperationStage::Acquisition => text(pt, "Acquisition", "Aquisição"),
                 mgb_ops::app::OperationStage::Preparation => text(pt, "Preparation", "Preparação"),
-                mgb_ops::app::OperationStage::History => text(pt, "History", "Histórico"),
                 mgb_ops::app::OperationStage::Scenarios => text(pt, "Scenarios", "Cenários"),
                 mgb_ops::app::OperationStage::Finalization => {
                     text(pt, "Finalization", "Finalização")
@@ -887,8 +1071,12 @@ fn show_acquisition(ui: &mut egui::Ui, pt: bool, report: &AcquisitionReport) {
                 if let Some(error) = &station.error {
                     ui.label(error);
                 }
-                for path in station.csv.iter().chain(&station.raw_xml) {
-                    ui.label(path.display().to_string());
+                if station.canonical_revision.is_some() {
+                    ui.label(text(
+                        pt,
+                        "Observations are available for review and simulation.",
+                        "As observações estão disponíveis para revisão e simulação.",
+                    ));
                 }
             });
         }
@@ -919,10 +1107,7 @@ fn show_acquisition(ui: &mut egui::Ui, pt: bool, report: &AcquisitionReport) {
                 if let Some(id) = &forecast.asset_id {
                     ui.label(id);
                 }
-                for path in [&forecast.retained_source, &forecast.native_artifact]
-                    .into_iter()
-                    .flatten()
-                {
+                for path in [&forecast.native_artifact].into_iter().flatten() {
                     ui.label(path.display().to_string());
                 }
             },

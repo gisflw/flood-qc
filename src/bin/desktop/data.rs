@@ -99,7 +99,7 @@ pub fn open(
         .engine
         .and_then(|e| e.input_dir)
         .unwrap_or_else(|| "model/Input".into());
-    let mini = workspace.join(input).join("MINI.gtp");
+    let mini = mgb_ops::app::engine_geometry_file(&workspace.join(input));
     let geometry_source = settings
         .spatial
         .and_then(|s| s.gpkg_path)
@@ -878,7 +878,7 @@ mod tests {
             precipitation_valid: vec![true; 4],
             flow: vec![0., 1., 2., 3.],
             flow_valid: vec![true; 4],
-            raw_level_cm: vec![-2, -1, 0, 1],
+            raw_level_m: vec![-0.02, -0.01, 0.0, 0.01],
             raw_level_valid: vec![true; 4],
             provenance: provenance.clone(),
         };
@@ -892,9 +892,9 @@ mod tests {
             level_valid: vec![true; 4],
             provenance,
         };
-        std::fs::create_dir_all(root.join("results/good")).unwrap();
-        canonical::write_result_series(&root.join("results/good/basin.nc"), &basin).unwrap();
-        canonical::write_station_results(&root.join("results/good/station.nc"), &station).unwrap();
+        std::fs::create_dir_all(root.join("good")).unwrap();
+        canonical::write_result_series(&root.join("good/simulation.nc"), &basin).unwrap();
+        canonical::write_station_results(&root.join("good/station.nc"), &station).unwrap();
         let scenario = |id: &str, state: &str| canonical::ScenarioRecord {
             id: id.into(),
             state: state.into(),
@@ -905,14 +905,13 @@ mod tests {
             error: None,
             stdout: None,
             stderr: None,
-            basin_result: None,
-            station_result: None,
+            simulation_result: None,
         };
         let manifest = canonical::OperationManifest {
-            schema_version: 1,
             preparation_sha256: None,
             state: "failed".into(),
-            recipe: serde_json::Value::Null,
+            recipe: toml::from_str(&std::fs::read_to_string("tests/fixtures/recipe.toml").unwrap())
+                .unwrap(),
             inputs: vec![],
             scenarios: vec![
                 scenario("broken", "completed"),
@@ -923,11 +922,7 @@ mod tests {
             finished_at: None,
             error: Some("synthetic sibling failure".into()),
         };
-        std::fs::write(
-            root.join("manifest.json"),
-            serde_json::to_vec(&manifest).unwrap(),
-        )
-        .unwrap();
+        canonical::write_run_manifest(root, &manifest).unwrap();
     }
     #[test]
     fn partial_runs_keep_usable_siblings_and_reject_unsafe_scenario_paths() {
@@ -937,7 +932,7 @@ mod tests {
         assert_eq!(run.scenarios, ["good"]);
         assert_eq!(run.findings.len(), 1);
         assert_eq!(run.manifest.state, "failed");
-        std::fs::remove_file(dir.path().join("results/good/basin.nc")).unwrap();
+        std::fs::remove_file(dir.path().join("good/simulation.nc")).unwrap();
         let no_results = read_run(dir.path().into()).unwrap();
         assert_eq!(no_results.manifest.state, "failed");
         assert!(no_results.scenarios.is_empty());
@@ -946,11 +941,7 @@ mod tests {
 
         let mut manifest = run.manifest.clone();
         manifest.scenarios[0].id = "../outside".into();
-        std::fs::write(
-            dir.path().join("manifest.json"),
-            serde_json::to_vec(&manifest).unwrap(),
-        )
-        .unwrap();
+        canonical::write_run_manifest(dir.path(), &manifest).unwrap();
         assert!(read_run(dir.path().into()).is_err());
     }
     #[test]
@@ -962,15 +953,15 @@ mod tests {
         std::fs::write(
             root.join("config.toml"),
             r#"[spatial]
-gpkg_path = "/workspace/rs_hydro_forecast/source/rs_hydro.gpkg"
-[engine]
-input_dir = "/workspace/rs_hydro_forecast/mgb_runner/Input"
-executable = "/workspace/rs_hydro_forecast/mgb_runner/MGB_Inercial_Prev_RSH"
+mini_layers = "/workspace/mgb-ops/target/rs_hydro_forecast/source/rs_hydro.gpkg"
+[model]
+input_dir = "/workspace/mgb-ops/target/rs_hydro_forecast/mgb_runner/Input"
+executable = "/workspace/mgb-ops/target/rs_hydro_forecast/mgb_runner/MGB_Inercial_Prev_RSH"
 "#,
         )
         .unwrap();
         let geometry = canonical::read_basin_geometry(Path::new(
-            "/workspace/rs_hydro_forecast/mgb_runner/Input/MINI.gtp",
+            "/workspace/mgb-ops/target/rs_hydro_forecast/mgb_runner/Input/MINI.gtp",
         ))
         .unwrap();
         let synthetic = root.join("data/runs/synthetic");
@@ -978,7 +969,7 @@ executable = "/workspace/rs_hydro_forecast/mgb_runner/MGB_Inercial_Prev_RSH"
             std::fs::remove_dir_all(&synthetic).unwrap();
         }
         saved_trial(&synthetic, geometry.longitudes[0], geometry.latitudes[0]);
-        let history = root.join("assets/observations");
+        let history = root.join("assets/registry.sqlite");
         if !history.exists() {
             let mut database = canonical::ObservationStore::create(&history, "UTC").unwrap();
             let station_id = "002".to_owned();
@@ -1048,7 +1039,7 @@ executable = "/workspace/rs_hydro_forecast/mgb_runner/MGB_Inercial_Prev_RSH"
         saved_trial(dir.path(), 0., 0.);
         let root = dir.path();
         let config = root.join("workspace.toml");
-        std::fs::write(&config, "[spatial]\ngpkg_path = \"missing.gpkg\"\n").unwrap();
+        std::fs::write(&config, "[spatial]\nmini_layers = \"missing.gpkg\"\n").unwrap();
         let mut project = open(config, root.into(), None).unwrap();
         Arc::get_mut(&mut project).unwrap().topology = vec![
             MiniTopology {
@@ -1082,7 +1073,7 @@ executable = "/workspace/rs_hydro_forecast/mgb_runner/MGB_Inercial_Prev_RSH"
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let config = root.join("workspace.toml");
-        std::fs::write(&config, "[spatial]\ngpkg_path = \"missing.gpkg\"\n").unwrap();
+        std::fs::write(&config, "[spatial]\nmini_layers = \"missing.gpkg\"\n").unwrap();
         let mut previous = open(config.clone(), root.into(), None).unwrap();
         let old = Arc::get_mut(&mut previous).unwrap();
         old.topology = vec![MiniTopology {
@@ -1097,7 +1088,8 @@ executable = "/workspace/rs_hydro_forecast/mgb_runner/MGB_Inercial_Prev_RSH"
         }]));
         std::fs::create_dir_all(root.join("data")).unwrap();
         let mut database =
-            canonical::ObservationStore::create(&root.join("assets/observations"), "UTC").unwrap();
+            canonical::ObservationStore::create(&root.join("assets/registry.sqlite"), "UTC")
+                .unwrap();
         database
             .write_batch(&canonical::ObservationBatch {
                 stations: vec![canonical::Station {
@@ -1131,10 +1123,11 @@ executable = "/workspace/rs_hydro_forecast/mgb_runner/MGB_Inercial_Prev_RSH"
         std::fs::create_dir_all(root.join("config")).unwrap();
         std::fs::create_dir_all(root.join("data")).unwrap();
         let config = root.join("config.toml");
-        std::fs::write(&config, "[spatial]\ngpkg_path = \"missing.gpkg\"\n").unwrap();
+        std::fs::write(&config, "[spatial]\nmini_layers = \"missing.gpkg\"\n").unwrap();
         let original = std::fs::read(&config).unwrap();
         let mut database =
-            canonical::ObservationStore::create(&root.join("assets/observations"), "UTC").unwrap();
+            canonical::ObservationStore::create(&root.join("assets/registry.sqlite"), "UTC")
+                .unwrap();
         let start = timestamp("2026-01-01T00:00:00").unwrap();
         database
             .write_batch(&canonical::ObservationBatch {

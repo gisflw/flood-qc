@@ -1,6 +1,10 @@
 //! Regional mask qualification is separate from engine execution: frozen engine
 //! depths are the inputs, so host-dependent engine drift cannot hide mask checks.
-//! Keep this executable free of child launches while native NetCDF files are open.
+use rust_hdf5::H5File;
+
+#[path = "support/hdf.rs"]
+mod hdf;
+
 use chrono::{Duration, NaiveDateTime};
 use mgb_ops::app::{
     InundationProcessRequest, InundationProcessStatus, OperationControl, process_inundation,
@@ -127,59 +131,18 @@ fn flood_source(
     let timeline = &expected.timeline;
     let times = timeline.historical_count + timeline.forecast_count;
     assert_eq!(depths.len(), times * ids.len());
-    let mut file = netcdf::create(path).unwrap();
-    file.add_attribute("schema_version", 1_i32).unwrap();
-    file.add_attribute("historical_count", timeline.historical_count as i64)
-        .unwrap();
     let provenance = serde_json::json!({"source_ids":["saved-rs-handtudo"], "processing":{"flood_source":{"scenario":scenario,"depth_datum":"model_channel_bed"}}}).to_string();
-    for (name, value) in [
-        ("artifact_kind", "flood_source"),
-        ("units", "m"),
-        ("operation_timezone", timeline.time_zone.as_str()),
-        ("source_id", "saved-rs-handtudo"),
-        ("crs", "EPSG:4326"),
-        ("processing_json", provenance.as_str()),
-    ] {
-        file.add_attribute(name, value).unwrap();
-    }
-    for (name, size) in [("time", times), ("bounds", 2), ("basin", ids.len())] {
-        file.add_dimension(name, size).unwrap();
-    }
     let origin = timeline.first_end - Duration::hours(1);
     let units = format!("seconds since {}", origin.format("%Y-%m-%d %H:%M:%S"));
-    let mut time = file.add_variable::<i64>("time", &["time"]).unwrap();
-    for (name, value) in [
-        ("units", units.as_str()),
-        ("calendar", "proleptic_gregorian"),
-        ("bounds", "time_bounds"),
-    ] {
-        time.put_attribute(name, value).unwrap();
-    }
-    time.put_values(
-        &(1..=times as i64).map(|i| i * 3600).collect::<Vec<_>>(),
-        ..,
-    )
-    .unwrap();
-    let bounds: Vec<_> = (0..times as i64)
-        .flat_map(|i| [i * 3600, (i + 1) * 3600])
-        .collect();
-    file.add_variable::<i64>("time_bounds", &["time", "bounds"])
-        .unwrap()
-        .put_values(&bounds, ..)
-        .unwrap();
-    file.add_variable::<i64>("mini_id", &["basin"])
-        .unwrap()
-        .put_values(ids, ..)
-        .unwrap();
-    for (name, dimensions, values) in [
-        ("depth", &["time", "basin"][..], depths),
-        ("channel_depth", &["basin"][..], channel),
-    ] {
-        let mut variable = file.add_variable::<f32>(name, dimensions).unwrap();
-        variable.put_attribute("units", "m").unwrap();
-        variable.put_values(values, ..).unwrap();
-    }
-    file.close().unwrap();
+    hdf::flood_source(
+        path,
+        &timeline.time_zone,
+        &units,
+        timeline.historical_count,
+        &provenance,
+        ids,
+        (depths, channel),
+    );
 }
 
 fn compare_mask(path: &Path, expected: &Expected, scenario: &Scenario) {
@@ -230,14 +193,7 @@ fn compare_mask(path: &Path, expected: &Expected, scenario: &Scenario) {
     assert_eq!(
         metadata.provenance.run_manifest_sha256,
         digest_file(
-            &path
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join("manifest.json")
+            &mgb_ops::store::run_manifest_path(path.parent().unwrap().parent().unwrap()).unwrap()
         )
         .unwrap()
         .0
@@ -247,20 +203,13 @@ fn compare_mask(path: &Path, expected: &Expected, scenario: &Scenario) {
     assert_eq!(metadata.provenance.hand_vertical_shift_m, 0);
     assert!(metadata.provenance.hand_sidecars.is_empty());
     assert!(metadata.provenance.catchments_sidecars.is_empty());
-    let file = netcdf::open(path).unwrap();
+    let file = H5File::open(path).unwrap();
     for (name, level) in LEVELS {
         let reference = &scenario.sha256[name];
         assert_eq!(reference.len(), times);
-        let variable = file.variable(name).unwrap();
+        let variable = file.dataset(name).unwrap();
         let (width, height) = metadata.dimensions(level);
-        assert_eq!(
-            variable
-                .dimensions()
-                .iter()
-                .map(|dim| dim.len())
-                .collect::<Vec<_>>(),
-            [times, height, width]
-        );
+        assert_eq!(variable.shape(), [times, height, width]);
         let mut hashes = vec![Sha256::new(); times];
         let span = expected.tile_size / level.factor();
         let mut pixels = Vec::new();
@@ -272,7 +221,7 @@ fn compare_mask(path: &Path, expected: &Expected, scenario: &Scenario) {
                 pixels.resize(rows * columns, 0_u8);
                 for (time, hash) in hashes.iter_mut().enumerate() {
                     variable
-                        .get_values_into(&mut pixels, ([time, y, x], [1, rows, columns]))
+                        .read_slice_into(&mut pixels, &[time, y, x], &[1, rows, columns])
                         .unwrap();
                     hash.update(&pixels);
                     if !checked_rust_reader && pixels.iter().any(|pixel| *pixel != 255) {
@@ -354,12 +303,14 @@ fn saved_rs_inundation_masks() {
         .tempdir_in("runs")
         .unwrap();
     let run = directory.path().canonicalize().unwrap();
-    let manifest = serde_json::json!({"schema_version":1,"state":"completed","recipe":{},"inputs":[],"scenarios":expected.scenarios.iter().map(|s| serde_json::json!({"id":s.id,"state":"completed"})).collect::<Vec<_>>(),"created_at":"2026-07-20T00:00:00-03:00"});
-    fs::write(
-        run.join("manifest.json"),
-        serde_json::to_vec(&manifest).unwrap(),
+    let mut manifest = serde_json::json!({"state":"completed","recipe":{},"inputs":[],"scenarios":expected.scenarios.iter().map(|s| serde_json::json!({"id":s.id,"state":"completed"})).collect::<Vec<_>>(),"created_at":"2026-07-20T00:00:00-03:00"});
+    manifest["recipe"] = serde_json::to_value(
+        toml::from_str::<mgb_ops::store::ExecutionRecipe>(include_str!("fixtures/recipe.toml"))
+            .unwrap(),
     )
     .unwrap();
+    let manifest: mgb_ops::store::OperationManifest = serde_json::from_value(manifest).unwrap();
+    mgb_ops::store::write_run_manifest(&run, &manifest).unwrap();
     for scenario in &expected.scenarios {
         let raw_path = reference
             .join("capture/runs")
@@ -368,7 +319,7 @@ fn saved_rs_inundation_masks() {
         assert_identity(&raw_path, &expected.sources[&scenario.id]);
         let mut depths = history.clone();
         depths.extend(raw_depths(&raw_path, ids.len(), 121));
-        let results = run.join("results").join(&scenario.id);
+        let results = run.join(&scenario.id);
         fs::create_dir_all(&results).unwrap();
         flood_source(
             &results.join("flood_source.nc"),

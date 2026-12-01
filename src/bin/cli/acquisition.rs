@@ -64,9 +64,9 @@ pub(super) struct Dates {
 
 #[derive(Args)]
 pub(super) struct Destination {
-    /// Create a new directory at this path.
+    /// Workspace receiving canonical datasets in its registry.
     #[arg(long)]
-    output: PathBuf,
+    workspace: PathBuf,
     /// Timezone of normalized timestamps, defaulting to America/Sao_Paulo.
     #[arg(long)]
     time_zone: Option<Tz>,
@@ -135,16 +135,17 @@ pub(super) fn run(
     let report = acquire_source(
         &SourceAcquisitionRequest {
             source,
-            output: destination.output,
+            workspace: destination.workspace,
             time_zone: destination
                 .time_zone
                 .unwrap_or(chrono_tz::America::Sao_Paulo),
         },
         control,
     )?;
-    serde_json::to_writer_pretty(&mut *out, &report)?;
+    let value = serde_json::to_value(&report)?;
+    serde_json::to_writer_pretty(&mut *out, &value)?;
     writeln!(out)?;
-    Ok(report.issues.is_empty())
+    Ok(report.issues.is_empty() && report.error.is_none() && !report.cancelled)
 }
 
 #[cfg(test)]
@@ -164,8 +165,8 @@ mod tests {
             "2026-11-22T00:00:00Z",
             "--end",
             "2026-11-22T01:00:00Z",
-            "--output",
-            "standalone",
+            "--workspace",
+            "workspace",
         ])
         .unwrap();
         let Command::Acquisition {

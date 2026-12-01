@@ -33,8 +33,10 @@ mgb-ops observation import-inventory --workspace /regional/workspace --input /re
 Import the ANA station inventory before acquisition. Use `observation
 export-inventory --workspace /regional/workspace --output inventory.csv` to
 export the saved inventory for editing. Per-station variables are
-stored with the station inventory under `assets/observations/`. Acquisition
-updates the canonical assets. Raw captures can be removed after normalization. CLI JSON reports station or provider outcomes.
+stored with the station inventory in `assets/registry.sqlite`. Acquisition
+updates the canonical assets. ANA downloads are discarded after registration;
+forecast and additional provider registration are described below. CLI JSON reports
+station or provider outcomes.
 Standalone acquisition keeps successful sibling results on failure or cancellation.
 
 ## CLI download progress
@@ -56,19 +58,19 @@ selection and enabled variables from the canonical inventory.
 ## ANA observations
 
 ANA is the integrated workspace station-acquisition path. BNDMET/INMET and ONS
-produce files through [standalone acquisition](#standalone-source-acquisition)
+use [additional source acquisition](#additional-source-acquisition)
 for later ingestion.
 
 ```mermaid
 flowchart TD
     accTitle: ANA station acquisition and downstream preparation
-    accDescr: Inventory and settings select stations and uncovered dates. ANA responses are retained and normalized into hourly raw series, then coverage is recorded. Review and forcing preparation follow acquisition.
+    accDescr: Inventory and settings select stations and uncovered dates. ANA responses are normalized into immutable hourly station datasets and their catalog and coverage publish together. Review and forcing preparation follow acquisition.
     inventory[Import inventory CSV] --> stations[Canonical stations and enabled variables]
     stations --> plan[Select stations and uncovered dates]
     settings[Settings and reference hour] --> plan
     coverage[Saved full-day and partial-day coverage] --> plan
     plan --> fetch[Request ANA XML in bounded date windows]
-    fetch --> raw[Retain XML and normalized CSV]
+    fetch --> raw[Temporarily capture XML and normalize readings]
     raw --> hourly[Convert to canonical hourly samples]
     hourly --> commit[Publish raw-series updates]
     commit --> record[Record successful request coverage]
@@ -105,20 +107,22 @@ are grouped into requests bounded by the configured window size.
 
 Missing measurements alone do not invalidate successful historical coverage.
 Use `--force` to retrieve revisions or retry a previously empty historical day.
-Full-day coverage is stored with canonical observations; current-day progress
-is retained in `assets/ana-partial-coverage.json`. Future and incomplete-hour
+Full-day and partial-day coverage are stored in typed relational tables with
+station dataset references in `assets/registry.sqlite`, in the same acquisition
+transaction as response provenance. Immutable station sample files are installed
+before that transaction commits. Future and incomplete-hour
 readings are excluded using the current completed-hour cutoff.
 
-### Retained responses and normalization
+### Source provenance and normalization
 
 Requests use the [ANA ServiceANA operation](https://telemetriaws1.ana.gov.br/serviceana.asmx?op=DadosHidrometeorologicos).
-XML is retained before parsing. A completed station also retains the normalized CSV:
-
-```text
-downloads/ana/<attempt>/<station>/
-├── YYYYMMDD__YYYYMMDD.xml       Original response for each requested date window
-└── observed.csv                Normalized source readings before hourly import
-```
+XML downloads are temporary. Registration preserves the response checksum,
+byte length, provider, station, requested variables and dates, reference time and
+source format, without retaining a path to a discarded response. Normalized CSV
+is an in-memory adapter format; station sample files register automatically.
+Successful registration reports its `canonical_revision` rather than download
+paths; failed or skipped station outcomes may have no revision.
+CSV imports preserve the user's original file and create no permanent copy.
 
 The CSV columns are `provider_code`, `station_code`, `observed_at`,
 `variable_code`, and `value`. Source timestamps are reduced to minutes and
@@ -140,22 +144,22 @@ and missing-value semantics.
 ### Publication, failures and downstream use
 
 Incoming values revise the station's unambiguous raw series in one transaction;
-a raw series is created when needed. Coverage is recorded after successful
-station processing. Higher-ranked series, manual replacements, and already
+a raw series is created when needed. The station samples and their complete and
+partial acquisition coverage publish in the same revision. Higher-ranked series, manual replacements, and already
 frozen run inputs retain their values. The regular
 [canonical JSON intake](saved-data.md#canonical-data-and-review) still rejects
 conflicting raw samples.
 
 | Outcome | Retained data |
 | --- | --- |
-| Station succeeds | Published raw observations, normalized CSV, XML and coverage |
-| Station fails | Already captured XML and previously committed data; the failure is reported and other stations can continue |
-| Acquisition is cancelled | Committed station data and responses already captured |
+| Station succeeds | Immutable raw observation files, catalog, source provenance and coverage |
+| Station fails | Previously committed data; the failure is reported and other stations can continue |
+| Acquisition is cancelled | Committed station data; temporary downloads are removed |
 
 Acquisition stores raw canonical measurements. Automatic precipitation flags,
 ordered manual replacements and interpolation belong to later
 [review and preparation](observations.md#selection-reviews-and-preparation).
-Run All completes acquisition before [freezing its input set](inputs.md).
+Run All completes acquisition before [registering its selected inputs](inputs.md).
 
 | Owner | Responsibility in this flow |
 | --- | --- |
@@ -194,65 +198,97 @@ uses the usable catalog cycles. Explicit selections require their chosen cycle
 and coverage. A failed or cancelled run leaves the previous active generation
 available.
 
-## Standalone source acquisition
+## Registered IMERG
 
-Use `acquisition` to acquire and normalize files for later ingestion. Select a
-new output directory under an existing parent. These commands do not open a
-workspace or register an asset for Run All.
+IMERG acquisition automatically publishes complete regional UTC days as flat
+`assets/objects/observed/<id>.nc` objects in the typed catalog. Select those IDs
+with `run.historical_rainfall = { kind = "imerg", object_ids = [...] }` or its typed
+run/scenario override. Selected days must cover the complete historical axis;
+missing coverage does not fall back to stations. Revisions coexist and replay
+pins the selected versions.
+
+`register_workspace_imerg` and the explicit registration command also accept a
+user-supplied canonical day. The original import stays untouched and its checksum
+is recorded as canonical-import provenance; it is not represented as an acquired
+NASA granule. Normal acquisition needs no promotion command.
+
+## Additional source acquisition
+
+These commands acquire, normalize and register directly in the workspace:
 
 ```sh
-mgb-ops acquisition bndmet --product rain --station A801 \
-  --start 2026-11-21 --end 2026-11-22 --output /regional/workspace/downloads/inmet-rain
-mgb-ops acquisition bndmet --product wind --station A801 \
-  --start 2026-11-21 --end 2026-11-22 --output /regional/workspace/downloads/inmet-wind
-mgb-ops acquisition ons --reservoir RIGAR --reservoir JIPREA \
-  --start 2026-11-21 --end 2026-11-22 --output /regional/workspace/downloads/ons-flow
-mgb-ops acquisition imerg --bbox=-59,-35,-48,-26 \
-  --start 2026-11-22T00:00:00Z --end 2026-11-22T01:00:00Z \
-  --output /regional/workspace/downloads/imerg
+mgb-ops acquisition bndmet --workspace /region --product rain --station A801 --start 2026-11-21 --end 2026-11-22
+mgb-ops acquisition bndmet --workspace /region --product wind --station A801 --start 2026-11-21 --end 2026-11-22
+mgb-ops acquisition ons --workspace /region --reservoir GRFURN --start 2026-11-21 --end 2026-11-22
+mgb-ops acquisition imerg --workspace /region --start 2026-11-21T00:00:00Z --end 2026-11-22T00:00:00Z --bbox=-59,-35,-48,-26
 ```
 
-The output retains original responses under `raw/`. The JSON report lists
-retained files and issues, and `acquisition.json` records the request, output
-timezone, and paths relative to the output directory. The default output
-timezone is `America/Sao_Paulo`. An acquisition with reported issues exits
-unsuccessfully and can still contain normalized files from successful
-requests. If interrupted or unable to finish, the attempt keeps original
-files already written. Choose a new directory when retrying.
+The Rust API accepts `SourceAcquisitionRequest { workspace, source, time_zone }`.
+The output timezone defaults to America/Sao_Paulo in the CLI and must match an
+existing station registry before downloading. Source UTC labels are converted
+explicitly. Downloads occupy private temporary directories under `downloads/`
+and are discarded on completion, failure or cancellation; a later acquisition
+removes abandoned owned staging directories. User-supplied import files are
+never used as disposable downloads.
 
-- **BNDMET** requires `INMET_API_KEY` in the environment. Dates are inclusive
-  São Paulo calendar dates. Repeat `--station` to request multiple stations.
-  Rain (`I175`) produces `rain-<station>.csv` with millimetres summed into
-  hour-ending buckets. Identical readings at the same instant count once.
-  Conflicting readings at that instant fail the request window. Wind
-  (`I111` speed in m/s and `I113` direction in degrees) produces
-  [canonical wind JSON](saved-data.md#forcing-state-and-calibration) named
-  `wind-<station>.json`, with series ID `inmet:<station>`. Samples need two
-  valid measurements at the same hourly instant to form a wind vector.
-  [DECEA BNDMET API access](https://ajuda.decea.mil.br/base-de-conhecimento/como-solicitar-e-preencher-o-formulario-da-api-bndmet/)
-- **ONS** downloads monthly public hourly CSVs for the inclusive São Paulo
-  calendar dates requested. Repeat `--reservoir` with ONS `id_reservatorio`
-  values. `flow-<reservoir>.csv` contains inflow and defluence in m³/s with
-  separate station codes `<reservoir>:inflow` and `<reservoir>:outflow`.
-  Source labels at 23:59 map to the following midnight. Other unexpected
-  non-hourly labels and conflicting duplicate hours are reported and omitted.
-  Invalid flow measurements are reported and recorded as missing. Inflow can
-  be signed. ONS may revise previously published observations.
-  [ONS hourly reservoir data](https://dados.ons.org.br/dataset/dados_hidrologicos_ho)
-- **IMERG** uses an Earthdata Login user token in `EARTHDATA_TOKEN` with
-  GES DISC access. It discovers half-hourly Early Run V07 granules through
-  NASA CMR, retains the native HDF5 and crops them locally. The time window
-  uses inclusive start and exclusive end UTC hour boundaries, up to 31 days.
-  The output size is bounded by the selected area and duration. The bbox is
-  west, south, east, north and includes native cells with positive overlap.
-  `imerg.nc` uses the canonical [grid series](series.md), with hourly
-  precipitation depths in mm, time bounds, and a validity mask. The depth is
-  half the sum of the two rates in mm/h, and a missing cell in either half
-  makes that cell missing for the hour. A missing granule blocks NetCDF output.
-  [NASA IMERG documentation](https://gpm.nasa.gov/resources/documents/imerg-v07-technical-documentation),
-  [Earthdata user tokens](https://urs.earthdata.nasa.gov/documentation/for_users/user_token)
+Reports identify registered paths and station revisions, independent issues,
+terminal errors and cancellation. A sibling failure or cancellation preserves
+already committed datasets and their reported identities. Credentials do not
+enter reports or scientific files. BNDMET/ONS source hashes, byte lengths,
+product/request identity and date bounds are retained with station revisions;
+meteorological/grid source rows use typed catalog columns.
 
-Rain and flow CSV files use `provider_code,station_code,observed_at,variable_code,value`.
-Local hour labels are `YYYY-MM-DDTHH:00:00`. A blank value is missing and a
-numeric zero is valid. The provider codes are `inmet` and `ons`. Provider
-credentials are read from the environment and omitted from retained files.
+- BNDMET requires `INMET_API_KEY`. Inclusive provider calendar-date requests are
+  bounded to 30 days per station/product. I175 rain becomes hour-ending sums in
+  mm. Identical duplicates count once; conflicting duplicates reject that station
+  contribution. Failed request/parse windows are reported rather than marked
+  covered. Successful sparse samples preserve explicit missing values and zero.
+  I111 speed (m/s) and I113 direction (degrees clockwise from north, indicating
+  the direction from which wind comes) pair at the same instant. An absent
+  component makes the whole vector missing. No scalar averaging of directions
+  occurs. Acquired wind is canonical paired NetCDF, reusable as an additional
+  forcing input. [BNDMET access](https://ajuda.decea.mil.br/base-de-conhecimento/como-solicitar-e-preencher-o-formulario-da-api-bndmet/)
+- ONS downloads monthly hourly CSVs and registers separate reservoir inflow and
+  outflow station/series identities in m³/s. Signed inflow, zero and explicit
+  missing values are preserved. São Paulo 23:59 labels become next midnight;
+  unexpected non-hourly labels and conflicting hours are reported and omitted.
+  Successful monthly contributions retain their actual monthly source bounds.
+  Measured outflow does not become an operator release schedule.
+  [ONS hydraulic observations](https://dados.ons.org.br/dataset/dados_hidrologicos_ho)
+- IMERG requires `EARTHDATA_TOKEN` with GES DISC access. Each UTC day discovers
+  Early Run V07 half-hours via CMR, crops HDF fields and publishes independently.
+  The requested range is complete UTC days, at most 31 days, with bounded area
+  and output size. A complete acquired day requires 48 distinct source IDs,
+  hashes, byte lengths and matching UTC half-hour intervals on one grid. Hourly
+  depth is half the sum of both mm/h rates. Either half missing at a cell makes
+  the hour missing; missing granules or a changed grid prevent publication of
+  that day. Earlier successful days survive later-day failure. Canonical grids
+  have explicit UTC bounds, coordinates and masks; processing provenance also
+  records the requested operation timezone.
+  [IMERG documentation](https://gpm.nasa.gov/resources/documents/imerg-v07-technical-documentation)
+
+The common application intake API also registers declared meteorological scalar
+station data, including signed temperature, through canonical NetCDF and the
+same catalog publication path. Its declaration specifies variable, units,
+instantaneous or interval-ending support, optional valid range, timezone,
+ordered labels and validity masks. Interval samples include explicit bounds.
+Paired wind declares its angular convention and enforces matching component
+missingness. Repeated native values with changed source provenance receive an
+independent immutable provenance revision. These schemas and fixtures do not
+claim a live temperature provider. New provider-specific normalization and
+interpolation choices remain separate work.
+
+### Declared meteorological grids
+
+`register_meteorological_grid` accepts a `MeteorologicalGridDataset` with an
+explicit scalar variable name, units, optional valid range, operation timezone,
+regular grid and interval bounds. The declared statistic is mean, accumulation,
+minimum or maximum, recorded as CF `cell_methods`. Every interval must match the
+declared interval-ending duration. Instantaneous grids require their own schema
+and are rejected by this API.
+
+Values are f64 with explicit masks; signed temperature, valid zero and missing
+cells remain distinct. Registration validates the native file and typed catalog
+metadata before publication. Revised provenance creates another immutable object
+even if its numerical payload is identical. These common station/grid APIs do
+not add a live temperature provider or temperature interpolation and forcing.

@@ -52,22 +52,3 @@ const OBSERVATION_CSV_HEADER: [&str; 5] = [
     "variable_code",
     "value",
 ];
-
-pub(crate) fn observation_csv<'a>(
-    rows: impl IntoIterator<Item = (&'a str, &'a str, NaiveDateTime, &'a str, Option<f64>)>,
-) -> Result<Vec<u8>, String> {
-    let mut csv = csv::Writer::from_writer(Vec::new());
-    csv.write_record(OBSERVATION_CSV_HEADER)
-        .map_err(|e| e.to_string())?;
-    for (provider, station, at, variable, value) in rows {
-        csv.serialize((
-            provider,
-            station,
-            at.format("%Y-%m-%dT%H:%M:%S").to_string(),
-            variable,
-            value,
-        ))
-        .map_err(|e| e.to_string())?;
-    }
-    csv.into_inner().map_err(|e| e.to_string())
-}

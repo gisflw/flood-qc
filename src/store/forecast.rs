@@ -1,3 +1,4 @@
+mod relational;
 use super::{
     ForecastCorrection, ForecastSource, GridSeries, StoreError, read_grid_series, write_grid_series,
 };
@@ -6,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{BufReader, Write},
+    io::Write,
     path::{Component, Path, PathBuf},
 };
 
@@ -17,29 +18,15 @@ pub struct ForecastAssetChoice {
     pub model: String,
     pub product: String,
     pub cycle_utc: String,
+    pub registered_at: String,
 }
 #[derive(Debug, Clone)]
 pub struct ForecastAsset {
     pub asset_id: String,
     pub source_id: String,
-    pub retained_source: PathBuf,
     pub native_artifact: PathBuf,
 }
-impl ForecastAsset {
-    pub fn snapshot_source_path(&self) -> PathBuf {
-        let extension = if self
-            .retained_source
-            .extension()
-            .is_some_and(|ext| ext == "nc")
-        {
-            "nc"
-        } else {
-            "grib2"
-        };
-        PathBuf::from(format!("sources/original/{}.{extension}", self.asset_id))
-    }
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CanonicalForecastMetadata {
     pub provider: String,
@@ -90,11 +77,66 @@ fn canonical_source_id(hash: &str, settings: &str) -> String {
     identity.update(settings.as_bytes());
     format!("{:x}", identity.finalize())
 }
-fn forecast_asset_id(identity: &serde_json::Value) -> Result<String, StoreError> {
+fn forecast_asset_id(identity: &ForecastIdentity, source_id: &str) -> Result<String, StoreError> {
     let mut digest = Sha256::new();
-    digest.update(b"forecast-asset-v2:");
-    digest.update(serde_json::to_vec(identity).map_err(|e| invalid(e.to_string()))?);
-    Ok(format!("{:x}", digest.finalize()))
+    digest.update(b"forecast-asset:");
+    digest.update(
+        serde_json::to_vec(&serde_json::to_value(identity).map_err(|e| invalid(e.to_string()))?)
+            .map_err(|e| invalid(e.to_string()))?,
+    );
+    digest.update(source_id.as_bytes());
+    Ok(format!(
+        "{}-{:x}",
+        forecast_label(identity)?,
+        digest.finalize()
+    ))
+}
+fn forecast_label(identity: &ForecastIdentity) -> Result<String, StoreError> {
+    let label = |key: &str| -> Result<String, StoreError> {
+        let text = match key {
+            "provider" => &identity.provider,
+            "model" => &identity.model,
+            "product" => &identity.product,
+            _ => return Err(invalid("unknown identity label")),
+        };
+        let label: String = text
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .take(24)
+            .collect();
+        if label.is_empty() {
+            return Err(invalid("empty forecast identity field"));
+        }
+        Ok(label)
+    };
+    let cycle = &identity.cycle_utc;
+    let cycle = DateTime::parse_from_rfc3339(cycle)
+        .map_err(|e| invalid(e.to_string()))?
+        .with_timezone(&Utc)
+        .format("%Y%m%dT%H%M%SZ");
+    Ok(format!(
+        "{}-{}-{}-{}",
+        label("provider")?,
+        label("model")?,
+        label("product")?,
+        cycle,
+    ))
+}
+fn valid_asset_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 160
+        && id.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'T' || b == b'Z'
+        })
+}
+pub(super) fn valid_forecast_filename(filename: &str) -> bool {
+    filename.strip_suffix(".nc").is_some_and(valid_asset_id)
 }
 fn logical_identity(
     provider: &str,
@@ -102,9 +144,19 @@ fn logical_identity(
     product: &str,
     cycle: &str,
     native: &GridSeries,
-) -> serde_json::Value {
-    let grid = &native.grid;
-    serde_json::json!({"provider": provider, "model": model, "product": product, "cycle_utc": cycle, "grid": {"resolution_degrees": grid.resolution_degrees, "latitudes": grid.latitudes, "longitudes": grid.longitudes}, "operation_timezone": native.timeline.time_zone})
+) -> ForecastIdentity {
+    ForecastIdentity {
+        provider: provider.into(),
+        model: model.into(),
+        product: product.into(),
+        cycle_utc: cycle.into(),
+        grid: ForecastGridIdentity {
+            resolution_degrees: native.grid.resolution_degrees,
+            latitudes: native.grid.latitudes.clone(),
+            longitudes: native.grid.longitudes.clone(),
+        },
+        operation_timezone: native.timeline.time_zone.clone(),
+    }
 }
 fn same_physical_grid(left: &super::RegularGridSpec, right: &super::RegularGridSpec) -> bool {
     left.resolution_degrees == right.resolution_degrees
@@ -117,6 +169,7 @@ pub struct ForecastSnapshotSelection {
 pub struct ForecastCatalog {
     workspace: PathBuf,
     root: PathBuf,
+    database: PathBuf,
     writable: bool,
 }
 fn invalid(s: impl Into<String>) -> StoreError {
@@ -283,34 +336,89 @@ pub fn check_correction(c: &ForecastCorrection) -> Result<(), StoreError> {
     }
     Ok(())
 }
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForecastIdentity {
+    provider: String,
+    model: String,
+    product: String,
+    cycle_utc: String,
+    grid: ForecastGridIdentity,
+    operation_timezone: String,
+}
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForecastGridIdentity {
+    resolution_degrees: f64,
+    latitudes: Vec<f64>,
+    longitudes: Vec<f64>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum ForecastNormalization {
+    Canonical(CanonicalForecastMetadata),
+    Grib(GribNormalization),
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GribNormalization {
+    provider: super::ForecastProvider,
+    model: String,
+    product: String,
+    cycle_utc: DateTime<Utc>,
+    operation_timezone: chrono_tz::Tz,
+    crop_bbox: [f64; 4],
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AssetRecord {
     asset_id: String,
     source_id: String,
-    logical_identity: serde_json::Value,
+    logical_identity: ForecastIdentity,
+    registered_at: String,
     provider: String,
     model: String,
     product: String,
     cycle_utc: String,
-    retained_source: PathBuf,
     native_artifact: PathBuf,
     native_sha256: String,
     native_byte_length: u64,
     source_format: String,
     source_sha256: String,
     source_byte_length: u64,
-    normalization: serde_json::Value,
+    normalization: ForecastNormalization,
     operation_timezone: String,
     valid_from: String,
     valid_to: String,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForecastInstall {
+    asset_id: String,
+    filename: String,
+    staging: String,
+}
+
 impl ForecastCatalog {
-    fn access_lock(&self, exclusive: bool) -> Result<File, StoreError> {
-        let path = self.workspace.join(&self.root).join("access.lock");
+    pub(super) fn access_lock(&self, exclusive: bool) -> Result<File, StoreError> {
+        let path = self
+            .workspace
+            .join(&self.database)
+            .with_extension("forecast.lock");
+        if path
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_symlink())
+        {
+            return Err(invalid("symlink in forecast catalog lock"));
+        }
         let file = if exclusive {
-            OpenOptions::new().read(true).write(true).open(path)?
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)?
         } else {
             File::open(path)?
         };
@@ -321,52 +429,25 @@ impl ForecastCatalog {
         }
         Ok(file)
     }
-    fn initialize_lock(workspace: &Path, root: &Path) -> Result<(), StoreError> {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(workspace.join(root).join("access.lock"))?;
-        Ok(())
-    }
     fn record(&self, id: &str) -> Result<AssetRecord, StoreError> {
-        if id.len() != 64
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        {
+        if !valid_asset_id(id) {
             return Err(invalid("invalid asset ID"));
         }
-        let relative_path = self.root.join(id).join("metadata.json");
-        let path = resolve(&self.workspace, &relative_path)?;
-        let record: AssetRecord = serde_json::from_reader(BufReader::new(File::open(path)?))
-            .map_err(|e| StoreError::Integrity(e.to_string()))?;
-        if record.asset_id != id || forecast_asset_id(&record.logical_identity)? != id {
-            return Err(StoreError::Integrity("asset identity mismatch".into()));
+        let record = relational::record(self, id)?;
+        if forecast_asset_id(&record.logical_identity, &record.source_id)? != id {
+            return Err(StoreError::Integrity("forecast identity mismatch".into()));
         }
         Ok(record)
     }
     fn records(&self) -> Result<Vec<AssetRecord>, StoreError> {
-        let mut records = Vec::new();
-        for entry in fs::read_dir(self.workspace.join(&self.root))? {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            let name = entry.file_name();
-            let Some(id) = name.to_str() else {
-                continue;
-            };
-            if id.len() == 64
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            {
-                records.push(self.record(id)?);
-            }
-        }
-        Ok(records)
+        let _guard = self.access_lock(false)?;
+        self.records_unlocked()
+    }
+    fn records_unlocked(&self) -> Result<Vec<AssetRecord>, StoreError> {
+        relational::ids(&self.workspace.join(&self.database))?
+            .iter()
+            .map(|id| self.record(id))
+            .collect()
     }
     fn choice(r: &AssetRecord) -> ForecastAssetChoice {
         ForecastAssetChoice {
@@ -375,13 +456,21 @@ impl ForecastCatalog {
             model: r.model.clone(),
             product: r.product.clone(),
             cycle_utc: r.cycle_utc.clone(),
+            registered_at: r.registered_at.clone(),
         }
     }
     pub fn asset_choices(&self) -> Result<Vec<ForecastAssetChoice>, StoreError> {
-        let mut result: Vec<_> = self.records()?.iter().map(Self::choice).collect();
+        let _objects =
+            super::input_sets::input_read_lock(&self.workspace).map_err(StoreError::Integrity)?;
+        let _guard = self.access_lock(false)?;
+        self.asset_choices_unlocked()
+    }
+    pub(super) fn asset_choices_unlocked(&self) -> Result<Vec<ForecastAssetChoice>, StoreError> {
+        let mut result: Vec<_> = self.records_unlocked()?.iter().map(Self::choice).collect();
         result.sort_by(|a, b| {
             b.cycle_utc
                 .cmp(&a.cycle_utc)
+                .then(b.registered_at.cmp(&a.registered_at))
                 .then(a.asset_id.cmp(&b.asset_id))
         });
         Ok(result)
@@ -411,6 +500,7 @@ impl ForecastCatalog {
             (&a.provider, &a.model, &a.product)
                 .cmp(&(&b.provider, &b.model, &b.product))
                 .then(b.cycle_utc.cmp(&a.cycle_utc))
+                .then(b.registered_at.cmp(&a.registered_at))
                 .then(a.asset_id.cmp(&b.asset_id))
         });
         Ok(result)
@@ -422,8 +512,21 @@ impl ForecastCatalog {
         Self::open_existing(workspace, catalog, true)
     }
     fn open_existing(workspace: &Path, catalog: &Path, writable: bool) -> Result<Self, StoreError> {
+        let result = Self::location(workspace, catalog, writable)?;
+        let path = resolve(&result.workspace, &result.database)?;
+        if !path.is_file() {
+            return Err(invalid("forecast catalog must be a SQLite registry"));
+        }
+        relational::ids(&path)?;
+        if writable {
+            let _guard = result.access_lock(true)?;
+            result.recover_install()?;
+        }
+        Ok(result)
+    }
+    fn location(workspace: &Path, catalog: &Path, writable: bool) -> Result<Self, StoreError> {
         let workspace = workspace.canonicalize()?;
-        let root = if catalog.is_absolute() {
+        let database = if catalog.is_absolute() {
             catalog
                 .strip_prefix(&workspace)
                 .map_err(|_| invalid("catalog outside workspace"))?
@@ -431,17 +534,21 @@ impl ForecastCatalog {
         } else {
             catalog.to_path_buf()
         };
-        if !resolve(&workspace, &root)?.is_dir() {
-            return Err(invalid("forecast catalog must be a directory"));
+        relative(&database)?;
+        if database
+            .extension()
+            .is_none_or(|extension| extension != "sqlite")
+        {
+            return Err(invalid("forecast catalog must name the SQLite registry"));
         }
-        if writable {
-            Self::initialize_lock(&workspace, &root)?;
-        } else {
-            File::open(workspace.join(&root).join("access.lock"))?;
-        }
+        let parent = database
+            .parent()
+            .ok_or_else(|| invalid("registry needs a parent directory"))?;
+        let root = parent.join("objects/forecast");
         Ok(Self {
             workspace,
             root,
+            database,
             writable,
         })
     }
@@ -450,34 +557,109 @@ impl ForecastCatalog {
         catalog: &Path,
         artifact_root: &Path,
     ) -> Result<Self, StoreError> {
-        let workspace = workspace.canonicalize()?;
-        let root = if artifact_root.is_absolute() {
+        let result = Self::location(workspace, catalog, true)?;
+        let artifacts = if artifact_root.is_absolute() {
             artifact_root
-                .strip_prefix(&workspace)
+                .strip_prefix(&result.workspace)
                 .map_err(|_| invalid("artifacts outside workspace"))?
         } else {
             artifact_root
         };
-        let catalog = if catalog.is_absolute() {
-            catalog
-                .strip_prefix(&workspace)
-                .map_err(|_| invalid("catalog outside workspace"))?
-        } else {
-            catalog
-        };
-        if root != catalog {
-            return Err(invalid("forecast catalog and artifact root must match"));
+        if artifacts != result.root {
+            return Err(invalid(
+                "forecast objects must be adjacent to the registry under objects/forecast",
+            ));
         }
-        create_workspace_dir(&workspace, root)?;
-        Self::initialize_lock(&workspace, root)?;
-        Ok(Self {
-            workspace,
-            root: root.to_path_buf(),
-            writable: true,
-        })
+        create_workspace_dir(&result.workspace, &result.root)?;
+        if result.workspace.join(&result.database).exists() {
+            relational::ids(&result.workspace.join(&result.database))?;
+        }
+        {
+            let _guard = result.access_lock(true)?;
+            result.recover_install()?;
+        }
+        Ok(result)
+    }
+    fn intent_path(&self) -> PathBuf {
+        self.workspace
+            .join(&self.database)
+            .with_extension("forecast-publication.toml")
+    }
+    pub(super) fn recover_install(&self) -> Result<(), StoreError> {
+        let path = self.intent_path();
+        if !path.exists() {
+            return self.clean_staging();
+        }
+        let intent: ForecastInstall = super::read_draft(&path).map_err(StoreError::Integrity)?;
+        if !valid_asset_id(&intent.asset_id)
+            || !valid_forecast_filename(&intent.filename)
+            || !intent.staging.starts_with(".forecast-")
+            || Path::new(&intent.staging).components().count() != 1
+        {
+            return Err(invalid("invalid forecast installation intent"));
+        }
+        let root = self.workspace.join(&self.root);
+        let target = root.join(&intent.filename);
+        let committed =
+            relational::ids(&self.workspace.join(&self.database))?.contains(&intent.asset_id);
+        let payload = root.join(&intent.staging).join("native.nc");
+        if !committed
+            && target.exists()
+            && payload.exists()
+            && same_file::is_same_file(&target, &payload)?
+        {
+            fs::remove_file(target)?;
+        }
+        let stage = root.join(intent.staging);
+        if stage.exists() {
+            if stage.symlink_metadata()?.is_symlink() {
+                return Err(invalid("symlink in forecast stage"));
+            }
+            fs::remove_dir_all(stage)?;
+        }
+        super::sync_directory(&root).map_err(StoreError::Integrity)?;
+        fs::remove_file(path)?;
+        super::sync_directory(
+            self.workspace
+                .join(&self.database)
+                .parent()
+                .ok_or_else(|| invalid("registry needs a parent"))?,
+        )
+        .map_err(StoreError::Integrity)?;
+        self.clean_staging()
+    }
+    fn clean_staging(&self) -> Result<(), StoreError> {
+        let root = self.workspace.join(&self.root);
+        if !root.exists() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(&root)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".forecast-")
+            {
+                if !entry.file_type()?.is_dir() {
+                    return Err(invalid("invalid abandoned forecast stage"));
+                }
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
+        super::sync_directory(&root).map_err(StoreError::Integrity)
     }
     pub(crate) fn check_native_available(&self, id: &str) -> Result<(), StoreError> {
         let _guard = self.access_lock(false)?;
+        self.check_native_available_unlocked(id)
+    }
+    pub(super) fn native_path_unlocked(&self, id: &str) -> Result<PathBuf, StoreError> {
+        Ok(self.record(id)?.native_artifact)
+    }
+    pub(crate) fn native_path(&self, id: &str) -> Result<PathBuf, StoreError> {
+        let _guard = self.access_lock(false)?;
+        self.native_path_unlocked(id)
+    }
+    pub(super) fn check_native_available_unlocked(&self, id: &str) -> Result<(), StoreError> {
         let record = self.record(id)?;
         let path = resolve(&self.workspace, &record.native_artifact)?;
         if digest(&path)? != (record.native_sha256, record.native_byte_length) {
@@ -491,20 +673,31 @@ impl ForecastCatalog {
         source: &Path,
         series: &GridSeries,
         canonical: bool,
-        force: bool,
+        _force: bool,
     ) -> Result<ForecastAsset, StoreError> {
         if !self.writable {
             return Err(invalid("forecast catalog is read-only"));
         }
-        let _guard = self.access_lock(true)?;
-        let root = resolve(&self.workspace, &self.root)?;
-        let dir = root.join(&record.asset_id);
-        if dir.exists() && !fs::symlink_metadata(&dir)?.is_dir() {
-            return Err(StoreError::InvalidPath(
-                "forecast asset is not a directory".into(),
+        let _objects =
+            super::input_sets::input_read_lock(&self.workspace).map_err(StoreError::Integrity)?;
+        if self
+            .workspace
+            .join("work/.prune-publication.toml")
+            .try_exists()?
+        {
+            return Err(invalid(
+                "pending history pruning must recover before forecast registration",
             ));
         }
-        if dir.exists() && !force {
+        let _guard = self.access_lock(true)?;
+        let root = resolve(&self.workspace, &self.root)?;
+        self.recover_install()?;
+        let database = self.workspace.join(&self.database);
+        if !database.exists() {
+            super::ObservationStore::create(&database, &series.timeline.time_zone)
+                .map_err(|error| invalid(error.to_string()))?;
+        }
+        if relational::ids(&database)?.contains(&record.asset_id) {
             let (asset, previous) = self.load_native_unlocked(&record.asset_id)?;
             if previous.timeline != series.timeline
                 || !same_physical_grid(&previous.grid, &series.grid)
@@ -523,82 +716,82 @@ impl ForecastCatalog {
         let stage = tempfile::Builder::new()
             .prefix(".forecast-")
             .tempdir_in(&root)?;
-        let original = if canonical {
-            "source.nc"
-        } else {
-            "source.grib2"
-        };
-        copy_source(source, &stage.path().join(original))?;
-        if digest(&stage.path().join(original))?
-            != (record.source_sha256.clone(), record.source_byte_length)
-        {
-            return Err(StoreError::Integrity(
-                "source changed during registration".into(),
-            ));
-        }
         let native = stage.path().join("native.nc");
         if canonical {
-            copy_source(&stage.path().join(original), &native)?;
+            copy_source(source, &native)?;
         } else {
             write_grid_series(&native, series)?;
-            File::open(&native)?.sync_all()?;
         }
+        File::open(&native)?.sync_all()?;
+        super::file_catalog::publication_boundary("forecast_staged");
         (record.native_sha256, record.native_byte_length) = digest(&native)?;
-        let relative_dir = self.root.join(&record.asset_id);
-        if force && dir.is_dir() {
-            let suffix = stage
+        if canonical
+            && record.source_format == "netcdf"
+            && (record.native_sha256.clone(), record.native_byte_length)
+                != (record.source_sha256.clone(), record.source_byte_length)
+        {
+            return Err(StoreError::Integrity(
+                "source changed during canonical registration".into(),
+            ));
+        }
+        let verified = read_grid_series(&native)?;
+        if verified.timeline != series.timeline
+            || !same_physical_grid(&verified.grid, &series.grid)
+            || verified.valid != series.valid
+            || verified
+                .values
+                .iter()
+                .zip(&series.values)
+                .zip(&series.valid)
+                .any(|((left, right), valid)| *valid && left != right)
+        {
+            return Err(StoreError::Integrity(
+                "normalized forecast differs after serialization".into(),
+            ));
+        }
+
+        let reserved = super::ObservationStore::with_catalog(&database, false, |connection| {
+            pollster::block_on(super::file_names::registered(connection, "forecast"))
+        })
+        .map_err(StoreError::Integrity)?;
+        let filename = super::file_names::available(
+            &root,
+            &forecast_label(&record.logical_identity)?,
+            "nc",
+            &reserved,
+        )
+        .map_err(StoreError::Integrity)?;
+        record.native_artifact = self.root.join(&filename);
+        let intent = ForecastInstall {
+            asset_id: record.asset_id.clone(),
+            filename,
+            staging: stage
                 .path()
                 .file_name()
-                .and_then(|v| v.to_str())
-                .ok_or_else(|| invalid("invalid staging name"))?;
-            let source_name = format!("source-{suffix}.{}", if canonical { "nc" } else { "grib2" });
-            let native_name = format!("native-{suffix}.nc");
-            record.retained_source = relative_dir.join(&source_name);
-            record.native_artifact = relative_dir.join(&native_name);
-            // Readers retain the shared lock until they finish using the old files.
-            fs::rename(stage.path().join(original), dir.join(source_name))?;
-            fs::rename(&native, dir.join(native_name))?;
-            super::sync_directory(&dir).map_err(std::io::Error::other)?;
-            super::write_draft(&dir.join("metadata.json"), &record)
-                .map_err(std::io::Error::other)?;
-            super::sync_directory(&dir).map_err(std::io::Error::other)?;
-            let keep_native = record
-                .native_artifact
-                .file_name()
-                .ok_or_else(|| invalid("missing native name"))?;
-            let keep_source = record
-                .retained_source
-                .file_name()
-                .ok_or_else(|| invalid("missing source name"))?;
-            for entry in fs::read_dir(&dir)? {
-                let entry = entry?;
-                let name = entry.file_name();
-                if name != "metadata.json" && name != keep_native && name != keep_source {
-                    if entry.file_type()?.is_dir() {
-                        return Err(invalid("unexpected forecast asset directory"));
-                    }
-                    fs::remove_file(entry.path())?;
-                }
-            }
-            super::sync_directory(&dir).map_err(std::io::Error::other)?;
-            return Ok(ForecastAsset {
-                asset_id: record.asset_id,
-                source_id: record.source_id,
-                retained_source: record.retained_source,
-                native_artifact: record.native_artifact,
-            });
-        }
-        record.retained_source = relative_dir.join(original);
-        record.native_artifact = relative_dir.join("native.nc");
-        let file = File::create(stage.path().join("metadata.json"))?;
-        serde_json::to_writer_pretty(&file, &record).map_err(|e| invalid(e.to_string()))?;
-        file.sync_all()?;
-        super::sync_directory(stage.path()).map_err(std::io::Error::other)?;
-        match fs::rename(stage.path(), &dir) {
-            Ok(()) => super::sync_directory(&root).map_err(std::io::Error::other)?,
-            Err(_) if dir.is_dir() => {}
-            Err(e) => return Err(e.into()),
-        }
+                .ok_or_else(|| invalid("missing stage name"))?
+                .to_string_lossy()
+                .into_owned(),
+        };
+        super::write_draft(&self.intent_path(), &intent).map_err(StoreError::Integrity)?;
+        super::sync_directory(
+            self.intent_path()
+                .parent()
+                .ok_or_else(|| invalid("missing catalog parent"))?,
+        )
+        .map_err(StoreError::Integrity)?;
+        super::file_catalog::publication_boundary("forecast_intent");
+        let result = (|| {
+            fs::hard_link(&native, self.workspace.join(&record.native_artifact))?;
+            super::sync_directory(&root).map_err(StoreError::Integrity)?;
+            super::file_catalog::publication_boundary("forecast_payload");
+            relational::insert(&database, &record, series)?;
+            super::file_catalog::publication_boundary("forecast_catalog");
+            Ok::<_, StoreError>(())
+        })();
+        // Once the catalog commits, a surviving cleanup intent is recoverable
+        // bookkeeping and does not invalidate the installed canonical dataset.
+        let _recovered = self.recover_install();
+        result?;
         let (asset, previous) = self.load_native_unlocked(&record.asset_id)?;
         if previous.timeline != series.timeline
             || !same_physical_grid(&previous.grid, &series.grid)
@@ -649,21 +842,21 @@ impl ForecastCatalog {
             &series,
         );
         let record = AssetRecord {
-            asset_id: forecast_asset_id(&logical_identity)?,
+            asset_id: forecast_asset_id(&logical_identity, &source_id)?,
             source_id,
             logical_identity,
+            registered_at: Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
             provider: metadata.provider.clone(),
             model: metadata.model.clone(),
             product: metadata.product.clone(),
             cycle_utc: metadata.cycle(),
-            retained_source: PathBuf::new(),
             native_artifact: PathBuf::new(),
             native_sha256: String::new(),
             native_byte_length: 0,
             source_format: "netcdf".into(),
             source_sha256: sha,
             source_byte_length: len,
-            normalization: settings,
+            normalization: serde_json::from_value(settings).map_err(|e| invalid(e.to_string()))?,
             operation_timezone: series.timeline.time_zone.clone(),
             valid_from: start,
             valid_to: end,
@@ -712,21 +905,22 @@ impl ForecastCatalog {
             native,
         );
         let record = AssetRecord {
-            asset_id: forecast_asset_id(&logical_identity)?,
+            asset_id: forecast_asset_id(&logical_identity, &source.source_id)?,
             source_id: source.source_id.clone(),
             logical_identity,
+            registered_at: Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
             provider: provider.into(),
             model: source.model.clone(),
             product: source.product.clone(),
             cycle_utc: source.cycle_utc.to_rfc3339_opts(SecondsFormat::Secs, true),
-            retained_source: PathBuf::new(),
             native_artifact: PathBuf::new(),
             native_sha256: String::new(),
             native_byte_length: 0,
             source_format: "grib2".into(),
             source_sha256: source.sha256.clone(),
             source_byte_length: source.byte_length,
-            normalization: source.normalization_json.clone(),
+            normalization: serde_json::from_value(source.normalization_json.clone())
+                .map_err(|e| invalid(e.to_string()))?,
             operation_timezone: native.timeline.time_zone.clone(),
             valid_from: start,
             valid_to: end,
@@ -741,6 +935,8 @@ impl ForecastCatalog {
         Ok((record.native_sha256, record.native_byte_length))
     }
     pub fn load_native(&self, asset_id: &str) -> Result<(ForecastAsset, GridSeries), StoreError> {
+        let _objects =
+            super::input_sets::input_read_lock(&self.workspace).map_err(StoreError::Integrity)?;
         let _guard = self.access_lock(false)?;
         self.load_native_unlocked(asset_id)
     }
@@ -749,18 +945,8 @@ impl ForecastCatalog {
         asset_id: &str,
     ) -> Result<(ForecastAsset, GridSeries), StoreError> {
         let r = self.record(asset_id)?;
-        let expected_parent = self.root.join(asset_id);
-        let valid_name = r
-            .native_artifact
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| {
-                name == "native.nc" || (name.starts_with("native-") && name.ends_with(".nc"))
-            });
-        if r.native_artifact.parent() != Some(expected_parent.as_path())
-            || !valid_name
-            || digest(&resolve(&self.workspace, &r.native_artifact)?)?
-                != (r.native_sha256.clone(), r.native_byte_length)
+        if digest(&resolve(&self.workspace, &r.native_artifact)?)?
+            != (r.native_sha256.clone(), r.native_byte_length)
         {
             return Err(StoreError::Integrity(
                 "native forecast digest mismatch".into(),
@@ -780,9 +966,10 @@ impl ForecastCatalog {
             return Err(StoreError::Integrity("forecast metadata mismatch".into()));
         }
         if r.source_format == "netcdf" {
-            let metadata: CanonicalForecastMetadata =
-                serde_json::from_value(r.normalization.clone())
-                    .map_err(|e| StoreError::Integrity(e.to_string()))?;
+            let metadata: CanonicalForecastMetadata = serde_json::from_value(
+                serde_json::to_value(&r.normalization).map_err(|e| invalid(e.to_string()))?,
+            )
+            .map_err(|e| StoreError::Integrity(e.to_string()))?;
             let encoded = serde_json::to_string(&metadata).map_err(|e| invalid(e.to_string()))?;
             if canonical_source_id(&r.source_sha256, &encoded) != r.source_id
                 || metadata.provider != r.provider
@@ -811,7 +998,8 @@ impl ForecastCatalog {
                     .to_utc(),
                 sha256: r.source_sha256.clone(),
                 byte_length: r.source_byte_length,
-                normalization_json: r.normalization.clone(),
+                normalization_json: serde_json::to_value(&r.normalization)
+                    .map_err(|e| invalid(e.to_string()))?,
             };
             check_source(&source, &series)?;
         } else {
@@ -821,7 +1009,6 @@ impl ForecastCatalog {
             ForecastAsset {
                 asset_id: r.asset_id,
                 source_id: r.source_id,
-                retained_source: r.retained_source,
                 native_artifact: r.native_artifact,
             },
             series,
@@ -850,53 +1037,110 @@ impl ForecastCatalog {
         }
         Ok(())
     }
+    pub(super) fn remove_catalog_entry(&self, id: &str) -> Result<(), StoreError> {
+        if !valid_asset_id(id) {
+            return Err(invalid("invalid forecast identity"));
+        }
+        super::ObservationStore::with_catalog(
+            &self.workspace.join(&self.database),
+            true,
+            |connection| {
+                pollster::block_on(async {
+                    connection
+                        .execute("DELETE FROM forecast_coordinate WHERE asset_id=?1", [id])
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    connection
+                        .execute("DELETE FROM forecast_asset WHERE asset_id=?1", [id])
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    Ok(())
+                })
+            },
+        )
+        .map_err(StoreError::Integrity)
+    }
+    pub(crate) fn import_selected(&self, origin: &Self, ids: &[String]) -> Result<(), StoreError> {
+        let _objects =
+            super::input_sets::input_read_lock(&origin.workspace).map_err(StoreError::Integrity)?;
+        for id in ids {
+            let (asset, native) = origin.load_native(id)?;
+            let record = origin.record(id)?;
+            self.commit(
+                record,
+                &origin.workspace.join(asset.native_artifact),
+                &native,
+                true,
+                false,
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn snapshot_selected_values(
         &self,
         destination: &Path,
         selections: &[ForecastSnapshotSelection],
     ) -> Result<Vec<(ForecastAsset, GridSeries)>, StoreError> {
+        self.snapshot_selected_named(destination, selections, &std::collections::BTreeMap::new())
+    }
+    pub(crate) fn snapshot_selected_named(
+        &self,
+        destination: &Path,
+        selections: &[ForecastSnapshotSelection],
+        filenames: &std::collections::BTreeMap<String, PathBuf>,
+    ) -> Result<Vec<(ForecastAsset, GridSeries)>, StoreError> {
+        let _objects =
+            super::input_sets::input_read_lock(&self.workspace).map_err(StoreError::Integrity)?;
         let _guard = self.access_lock(false)?;
         fs::create_dir_all(destination)?;
-        Self::initialize_lock(destination, Path::new(""))?;
+        let snapshot = Self::open(
+            destination,
+            Path::new("registry.sqlite"),
+            Path::new("objects/forecast"),
+        )?;
         let mut selected = Vec::new();
-        let mut records = Vec::new();
         for selection in selections {
             let (asset, mut native) = self.load_native_unlocked(&selection.asset_id)?;
-            self.selected_provenance(&asset, &mut native)?;
             let mut record = self.record(&selection.asset_id)?;
-            if record.native_artifact != asset.native_artifact {
-                return Err(StoreError::Integrity(
-                    "forecast changed during snapshot".into(),
-                ));
+            let database = destination.join("registry.sqlite");
+            if !database.exists() {
+                super::ObservationStore::create(&database, &native.timeline.time_zone)
+                    .map_err(|error| invalid(error.to_string()))?;
             }
-            let directory = destination.join(&selection.asset_id);
-            fs::create_dir_all(&directory)?;
-            let target = directory.join("native.nc");
+            let filename = filenames
+                .get(&asset.asset_id)
+                .map(PathBuf::as_path)
+                .unwrap_or(Path::new(
+                    asset
+                        .native_artifact
+                        .file_name()
+                        .ok_or_else(|| invalid("missing forecast filename"))?,
+                ));
+            if filename
+                .to_str()
+                .is_none_or(|name| !valid_forecast_filename(name))
+            {
+                return Err(invalid("invalid snapshot forecast filename"));
+            }
+            let target = destination.join("objects/forecast").join(filename);
             if !target.exists() {
-                copy_source(&resolve(&self.workspace, &asset.native_artifact)?, &target)?;
+                copy_source(&self.workspace.join(&asset.native_artifact), &target)?;
             }
             if digest(&target)? != (record.native_sha256.clone(), record.native_byte_length) {
-                return Err(StoreError::Integrity(
-                    "snapshot native digest mismatch".into(),
-                ));
+                return Err(StoreError::Integrity("snapshot forecast changed".into()));
             }
-            let relative = Path::new("sources/forecasts").join(&selection.asset_id);
-            record.native_artifact = relative.join("native.nc");
-            record.retained_source = relative.join(if record.source_format == "netcdf" {
-                "source.nc"
-            } else {
-                "source.grib2"
-            });
-            records.push(record);
+            if !relational::ids(&database)?.contains(&asset.asset_id) {
+                record.native_artifact = Path::new("objects/forecast").join(filename);
+                relational::insert(&database, &record, &native)?;
+            }
+            self.selected_provenance(&asset, &mut native)?;
+            snapshot.load_native(&asset.asset_id)?;
             selected.push((asset, native));
         }
-        fs::create_dir_all(destination)?;
-        for record in records {
-            let directory = destination.join(&record.asset_id);
-            fs::create_dir_all(&directory)?;
-            let file = File::create(directory.join("metadata.json"))?;
-            serde_json::to_writer_pretty(&file, &record).map_err(|e| invalid(e.to_string()))?;
-            file.sync_all()?;
+        if !selected.is_empty() {
+            super::ObservationStore::checkpoint_catalog(&destination.join("registry.sqlite"))
+                .map_err(StoreError::Integrity)?;
         }
         Ok(selected)
     }
@@ -950,12 +1194,11 @@ mod tests {
         };
         let mut catalog = ForecastCatalog::open(
             workspace,
-            Path::new("assets/forecasts"),
-            Path::new("assets/forecasts"),
+            Path::new("assets/registry.sqlite"),
+            Path::new("assets/objects/forecast"),
         )
         .unwrap();
         let asset = catalog.register_canonical(&input, &metadata).unwrap();
-        fs::remove_file(workspace.join(&asset.retained_source)).unwrap();
         fs::remove_file(input).unwrap();
         assert_eq!(catalog.load_native(&asset.asset_id).unwrap().1.values, [3.]);
         fs::write(workspace.join(&asset.native_artifact), b"corrupt").unwrap();

@@ -1,23 +1,25 @@
 # Canonical observations and observed forcing
 
-Workspaces store observations and station metadata under `assets/observations/`.
-Standalone observation APIs accept an explicit canonical asset directory. See
+Workspaces index observations and station metadata in `assets/registry.sqlite`.
+Immutable station samples reside in adjacent `assets/objects/observed/*.nc` files.
+Standalone observation APIs accept an explicit registry database and use
+`objects/observed/` relative to its parent directory. See
 [input sets](inputs.md) for run capture and retention.
 
 ## Persistence
 
-`ObservationStore::create(path, time_zone)` creates a new asset directory and rejects an
+`ObservationStore::create(path, time_zone)` creates a new registry database and rejects an
 existing destination. `open_read_only(path)` validates its tables and IANA
 timezone without creating data. `write_batch` commits all
 supplied rows together and rolls back invalid batches. Publication validates referential integrity and atomically selects a complete generation.
 
-Typed Parquet tables implement the [data model](#data-model). IDs are
+SQLite metadata and NetCDF sample files implement the [data model](#data-model). IDs are
 nonempty strings. Station coordinates are both present or both absent. Missing
 station coordinates are permitted for search and data-only review; forcing
 interpolation requires coordinates for selected rain stations.
 Duplicate keys, orphan rows, invalid units and nonfinite values fail.
 Replacement reason text may be empty or omitted; supplied text is preserved.
-`open_writable` opens an existing asset directory without creating one.
+`open_writable` opens an existing registry database without creating one.
 Workspace edits are an ordered table. Review or change them in
 **Observation review** or [import/export them as CSV](saved-data.md#canonical-data-and-review).
 Saving replaces the list in an atomic publication.
@@ -27,7 +29,7 @@ Saving replaces the list in an atomic publication.
 ```mermaid
 erDiagram
     STATION ||--o{ SERIES : has
-    SERIES ||--o{ SAMPLE : contains
+    SERIES ||--o{ DATASET : indexes
     SERIES ||--o{ PRECIPITATION_FLAG : flags
     STATION ||--o{ REPLACEMENT : receives
     STATION ||--o| OFFSET : references_model_mini
@@ -36,20 +38,33 @@ erDiagram
     STATION ||--o{ COVERAGE : tracks_requests
 ```
 
-The following are logical records; application-managed generations can store
-their rows across multiple files. IDs and timestamp labels are text unless
+The [SQL schema](../../src/store/sql/observations.sql) defines the metadata and
+dataset catalog tables. A dataset records its series, revision, first and last
+sample labels, file identity, checksum and byte length. Each immutable file holds
+at most 65,536 sorted samples from one series. Revisions select the latest
+sample at each label; metadata deletion rows preserve previous selections.
+Stable station and series records own their relationships. Station metadata and
+other changing values retain only their changed versions. Acquisition coverage
+and source evidence have explicit rain, flow and level request columns.
+Database keys, constraints and transactions enforce ownership and atomic updates.
+Validated sample files are installed before their catalog references and coverage
+commit together. Temporary publication intent permits a writable open to remove
+uncommitted files after interruption while preserving committed files. Read-only
+opens do not perform cleanup. Source-file checksums identify acquired evidence;
+canonical file checksums are checked on reads. Database rows have no checksums.
+IDs and timestamp labels are text unless
 otherwise specified.
 
 | Record | Fields |
 | --- | --- |
 | Station | `station_id`, `provider_code`, `station_code`, `name`, `latitude` and `longitude` (f64, both present or both absent) |
 | Series | `series_id`, `station_id`, `variable`, `state`, `unit`, `interval_seconds` (optional i64), `created_at` |
-| Sample | `series_id`, `observed_at`, nullable `rain` (f64), `flow` (f64), `level` (i32); the series identifies the applicable variable |
-| Replacement | `replacement_id`, `station_id`, `variable`, `kind`, `start_at`, optional `end_at`, nullable `value` (f64), optional `reason` |
+| Sample file | Series/variable/unit/timezone attributes; whole-second local labels, typed numeric values and an explicit validity mask |
+| Replacement | `replacement_id`, `station_id`, `variable`, `kind`, `start_at`, optional `end_at`, `action` (`exclude` or `replace`), optional numeric `value`, optional `reason` |
 | Station offset | `station_id`, `mini_id` (positive i64), `offset_m` (finite f64) |
 | Level reference | `station_id`, `kind`, optional `date`, `level_cm` (finite f64 retaining source precision) |
 | Inventory variable | `station_id`, `variable` |
-| ANA coverage | `station_id`, `variables_key`, `day`; see [request selection](acquisition.md#inventory-and-request-selection) |
+| ANA coverage | `station_id`, requested `rain`, `flow`, `level`, `day`; partial coverage also records `through_utc`; see [request selection](acquisition.md#inventory-and-request-selection) |
 | Precipitation flag | `series_id`, `observed_at`, `reason` |
 
 | Variable | Canonical value | Interval |
@@ -58,8 +73,13 @@ otherwise specified.
 | Level | Signed `LevelCm(i32)`, cm | Instantaneous |
 | Flow | Finite `FlowM3s(f64)`, m3/s | Instantaneous |
 
+Floating samples use NetCDF f64 without rounding; levels use i32. Metadata uses
+ordinary SQLite numbers and NULL. Positive and negative zero
+are equivalent; no sign markers or bit encodings are stored. Updates compare
+numeric values directly. No sample or metadata field is serialized JSON.
+
 Missing samples use `None`; a recorded missing row remains distinct from an
-absent row and from a valid zero. Levels use Parquet INT32, including zero,
+absent row and from a valid zero. Levels use signed i32 values, including zero,
 negative values and both i32 limits. Reads reject fractional or out-of-range
 canonical levels. They never round or convert units. Finite suspicious raw rain,
 including negative measurements, is retained for review.
@@ -90,7 +110,7 @@ overrides ranking; gaps are never filled from a lower-ranked series.
 value, replacement kind and applied instruction IDs. A point matches its exact
 label; a period matches `[start,end)`, or every label at/after start when end is
 absent. Selected instructions apply in request order, with the last match winning.
-A NULL instruction removes availability; a numeric instruction can insert a
+An exclusion instruction removes availability; a numeric instruction can insert a
 missing sample. Instructions do not rewrite raw observations. Applicable edits
 for an unselected station fail; inactive edits remain recorded.
 
@@ -145,10 +165,10 @@ validity remain unverified.
 
 ## Station reference levels
 
-Import station reference levels into an initialized observation asset directory.
+Import station reference levels into an initialized observation registry database.
 
 ```sh
-mgb-ops references import --assets /regional/workspace/assets/observations --provider ana --thresholds station_level_reference.csv --history registered_floods.csv --json
+mgb-ops references import --assets /regional/workspace/assets/registry.sqlite --provider ana --thresholds station_level_reference.csv --history registered_floods.csv --json
 ```
 
 The shared action is `import_level_references(assets, provider, thresholds, history)`. Paths resolve
@@ -183,3 +203,15 @@ values with kinds `attention`, `alert`, `flood`, `severe` or dated `historical`.
 validated supplied records. References are optional
 chart lines, independent of offsets. Station coordinates and explicit mini-link
 availability follow the [spatial contract](spatial.md).
+
+## Portable station snapshots
+
+`export_revision` and `snapshot_revision` write the selected SQLite catalog and
+adjacent `objects/observed` files into a dedicated destination directory. The
+APIs reject the source database's directory and an existing destination object
+store. Complete snapshots are built privately and publish their catalog last;
+recovery rolls back an interrupted unpublished snapshot or preserves a committed
+one before accepting a retry. Move or copy the complete destination directory; a SQLite file alone is
+not a portable observation snapshot. Exports resolve one series at a time;
+encoding is bounded per file rather than materializing the entire archive in one
+NetCDF document. Existing incompatible stores fail without conversion.

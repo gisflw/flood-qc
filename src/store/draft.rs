@@ -8,14 +8,26 @@ use std::{
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn record_bytes(path: &Path, value: &impl Serialize) -> Result<Vec<u8>, String> {
+    if path.extension().is_some_and(|e| e == "toml") {
+        toml::to_string_pretty(value)
+            .map(String::into_bytes)
+            .map_err(|e| e.to_string())
+    } else {
+        serde_json::to_vec_pretty(value).map_err(|e| e.to_string())
+    }
+}
 pub fn read_draft<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    if path.extension().is_some_and(|e| e == "toml") {
+        toml::from_str(std::str::from_utf8(&bytes).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())
+    } else {
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    }
 }
-
 pub fn write_draft<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
-    write_atomic(path, &[bytes.as_slice(), b"\n"].concat())
+    write_atomic(path, &record_bytes(path, value)?)
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {

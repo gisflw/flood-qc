@@ -1,23 +1,10 @@
 use super::input::metadata_fields;
 use super::output::read_stream_bytes;
 use super::{EnginePlan, GeometryFile};
-use crate::store::{BasinForcing, FloodSource, TimeInterval, digest_file};
+use crate::store::{FloodSource, ResultSeries, TimeInterval};
 use chrono::{Duration, NaiveDate, NaiveDateTime};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
-
-const HAND_STREAM: &str = "HANDTUDO.MGB";
-
-pub(crate) struct FloodHistory {
-    timeline: Vec<TimeInterval>,
-    mini_ids: Vec<i64>,
-    depth: Vec<f32>,
-    channel_depth: Vec<f32>,
-    bed: Vec<f32>,
-    hand_sha256: String,
-    cell_sha256: String,
-    cota_sha256: String,
-}
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|error| format!("{}: {error}", path.display()))
@@ -49,56 +36,26 @@ fn match_hours(mut end: NaiveDateTime, bounds: &[TimeInterval]) -> Result<(), St
     Ok(())
 }
 
-fn check_timing(
-    plan: &EnginePlan,
-    forcing: &BasinForcing,
-    historical_count: usize,
-    history_only: bool,
-) -> Result<(), String> {
-    let bounds = &forcing.timeline.bounds;
-    let (history, forecast) = bounds
-        .split_at_checked(historical_count)
-        .filter(|(h, f)| !h.is_empty() && !f.is_empty())
-        .ok_or("invalid flood source timeline counts")?;
-    if forcing.timeline.time_zone != plan.time_zone {
-        return Err("engine timezone differs from flood source timeline".into());
+fn check_timing(plan: &EnginePlan, simulation: &ResultSeries) -> Result<(), String> {
+    let bounds = &simulation.timeline.bounds;
+    if simulation.timeline.time_zone != plan.time_zone || bounds.is_empty() {
+        return Err("engine timezone or simulation interval differs from flood source".into());
     }
-    let par = read(&plan.input.join("PARHIG.hig"))?;
+    let par = read(&plan.input.join(&plan.definition.controls))?;
     let fields = metadata_fields(&par, &[b"DIA", b"MES", b"ANO", b"HORA"])?;
     let [day, month, year, hour] = fields[..] else {
-        return Err("invalid PARHIG.hig start".into());
+        return Err("invalid simulation start".into());
     };
-    let history_start = start_time(year, month, day, hour).ok_or("invalid PARHIG.hig start")?;
+    let start = start_time(year, month, day, hour).ok_or("invalid simulation start")?;
     let fields = metadata_fields(&par, &[b"NT", b"DT"])?;
     let [count, step] = fields[..] else {
-        return Err("invalid PARHIG.hig count or step".into());
+        return Err("invalid simulation count or step".into());
     };
-    let expected = if history_only {
-        history.len()
-    } else {
-        bounds.len()
-    };
-    if count.parse::<usize>().ok() != Some(expected) || step.parse::<f32>().ok() != Some(3600.0) {
-        return Err("PARHIG.hig count or step differs from flood source timeline".into());
-    }
-    let meta = read(&plan.input.join("Previsao.meta"))?;
-    let fields = metadata_fields(&meta, &[b"HORIZ(NT)"])?;
-    let [year, month, day, hour, count] = fields[..] else {
-        return Err("invalid Previsao.meta start or count".into());
-    };
-    let forecast_start = start_time(year, month, day, hour).ok_or("invalid Previsao.meta start")?;
-    let expected = if history_only { 0 } else { forecast.len() };
-    if count.parse::<usize>().ok() != Some(expected) {
-        return Err("Previsao.meta horizon differs from flood source timeline".into());
-    }
-    match_hours(history_start, history)?;
-    match_hours(forecast_start, forecast)?;
-    if history.last().map(|interval| interval.end)
-        != forecast.first().map(|interval| interval.start)
+    if count.parse::<usize>().ok() != Some(bounds.len()) || step.parse::<f32>().ok() != Some(3600.0)
     {
-        return Err("engine history and forecast intervals are not contiguous".into());
+        return Err("engine count or step differs from flood source timeline".into());
     }
-    Ok(())
+    match_hours(start, bounds)
 }
 
 fn read_z0(bytes: &[u8], mini_ids: &[i64]) -> Result<Vec<f64>, String> {
@@ -150,7 +107,7 @@ fn read_hand(plan: &EnginePlan, rows: usize, minis: usize) -> Result<(Vec<f32>, 
     let samples = rows
         .checked_mul(minis)
         .ok_or("flood stream length overflow")?;
-    let path = plan.output.join(HAND_STREAM);
+    let path = plan.output.join(&plan.definition.depth);
     let bytes = read_stream_bytes(&path, samples)?;
     let depth: Vec<_> = bytes
         .as_chunks::<4>()
@@ -206,16 +163,16 @@ fn check_levels(
     Ok(())
 }
 
-pub(crate) fn capture_flood_history(
+pub(crate) fn capture_flood_source(
     plan: &EnginePlan,
-    forcing: &BasinForcing,
+    scenario: &str,
+    simulation: &ResultSeries,
     historical_count: usize,
-    levels: &[f64],
-) -> Result<FloodHistory, String> {
-    let mini_ids = &forcing.basins.mini_ids;
-    let (depth, hand_sha256) = read_hand(plan, historical_count, mini_ids.len())?;
-    check_timing(plan, forcing, historical_count, true)?;
-    let cell_path = plan.input.join("Cell.hig");
+) -> Result<FloodSource, String> {
+    let mini_ids = &simulation.basins.mini_ids;
+    let (depth_m, hand_sha256) = read_hand(plan, simulation.timeline.bounds.len(), mini_ids.len())?;
+    check_timing(plan, simulation)?;
+    let cell_path = plan.input.join(&plan.definition.geometry);
     let cell = read(&cell_path)?;
     let cell_sha256 = sha256(&cell);
     let cells =
@@ -226,10 +183,10 @@ pub(crate) fn capture_flood_history(
         .map(|row| row.mini as i64)
         .eq(mini_ids.iter().copied())
     {
-        return Err("Cell.hig MINI file order disagrees with canonical MINI order".into());
+        return Err("engine geometry MINI order disagrees with simulation".into());
     }
-    let channel_depth: Vec<_> = cells.rows().iter().map(|row| row.depth as f32).collect();
-    let cota = read(&plan.input.join("COTA_AREA.FLP"))?;
+    let channel_depth_m = cells.rows().iter().map(|row| row.depth as f32).collect();
+    let cota = read(&plan.input.join(&plan.definition.floodplain))?;
     let cota_sha256 = sha256(&cota);
     let z0 = read_z0(&cota, mini_ids)?;
     let bed: Vec<_> = z0
@@ -237,105 +194,38 @@ pub(crate) fn capture_flood_history(
         .zip(cells.rows())
         .map(|(z0, row)| (z0 - row.depth) as f32)
         .collect();
-    let timeline = forcing.timeline.bounds[..historical_count].to_vec();
-    check_levels(&depth, levels, &bed, &timeline, mini_ids)?;
-    Ok(FloodHistory {
-        timeline,
-        mini_ids: mini_ids.clone(),
-        depth,
-        channel_depth,
-        bed,
-        hand_sha256,
-        cell_sha256,
-        cota_sha256,
-    })
-}
-
-pub(crate) fn capture_flood_source(
-    plan: &EnginePlan,
-    scenario: &str,
-    history: &FloodHistory,
-    forcing: &BasinForcing,
-    levels: &[f64],
-) -> Result<FloodSource, String> {
-    let historical_count = history.timeline.len();
-    let bounds = &forcing.timeline.bounds;
-    check_timing(plan, forcing, historical_count, false)?;
-    let forecast = &bounds[historical_count..];
-    if bounds[..historical_count] != history.timeline || forcing.basins.mini_ids != history.mini_ids
-    {
-        return Err("scenario timeline or MINI order disagrees with flood history".into());
-    }
-    let minis = history.mini_ids.len();
-    let (scenario_depth, scenario_sha256) =
-        read_hand(plan, historical_count.max(forecast.len()), minis)?;
-    for (name, expected) in [
-        ("Cell.hig", &history.cell_sha256),
-        ("COTA_AREA.FLP", &history.cota_sha256),
-    ] {
-        if digest_file(&plan.input.join(name))?.0 != *expected {
-            return Err(format!("scenario {name} differs from flood history"));
-        }
-    }
-    // The forecast reuses the start of the direct-access stream. The remaining
-    // historical rows must match the independent history-only run.
-    let forecast_size = forecast.len() * minis;
-    if !scenario_depth[forecast_size..]
-        .iter()
-        .map(|value| value.to_bits())
-        .eq(history
-            .depth
-            .iter()
-            .skip(forecast_size)
-            .map(|value| value.to_bits()))
-    {
-        return Err("scenario HANDTUDO historical suffix differs from shared history".into());
-    }
-    let forecast_depth = &scenario_depth[..forecast_size];
-    let forecast_levels = levels
-        .get(history.depth.len()..)
-        .ok_or("missing forecast raw levels")?;
     check_levels(
-        forecast_depth,
-        forecast_levels,
-        &history.bed,
-        forecast,
-        &history.mini_ids,
+        &depth_m,
+        &simulation.raw_level_m,
+        &bed,
+        &simulation.timeline.bounds,
+        mini_ids,
     )?;
-
-    let mut depth_m = history.depth.clone();
-    depth_m.extend_from_slice(forecast_depth);
-    let mut provenance = forcing.provenance.clone();
+    let mut provenance = simulation.provenance.clone();
     let processing = provenance
         .processing
         .as_object_mut()
         .ok_or("invalid flood source provenance")?;
-    let evidence = [
+    let mut source = serde_json::Map::new();
+    for (key, value) in [
         ("scenario", scenario),
         ("depth_datum", "model_channel_bed"),
         (
             "bed_elevation",
-            "COTA_AREA.FLP Z0 minus Cell.hig Depth (float32)",
+            "floodplain Z0 minus geometry channel depth (float32)",
         ),
-        ("history_handtudo_sha256", &history.hand_sha256),
-        ("scenario_handtudo_sha256", &scenario_sha256),
-        ("cell_hig_sha256", &history.cell_sha256),
-        ("cota_area_flp_sha256", &history.cota_sha256),
-    ];
-    processing.insert(
-        "flood_source".into(),
-        serde_json::Value::Object(
-            evidence
-                .into_iter()
-                .map(|(key, value)| (key.into(), value.into()))
-                .collect(),
-        ),
-    );
+        ("handtudo_sha256", &hand_sha256),
+        ("cell_hig_sha256", &cell_sha256),
+        ("cota_area_flp_sha256", &cota_sha256),
+    ] {
+        source.insert(key.into(), value.into());
+    }
+    processing.insert("flood_source".into(), source.into());
     Ok(FloodSource {
-        timeline: forcing.timeline.clone(),
-        mini_ids: history.mini_ids.clone(),
+        timeline: simulation.timeline.clone(),
+        mini_ids: mini_ids.clone(),
         depth_m,
-        channel_depth_m: history.channel_depth.clone(),
+        channel_depth_m,
         historical_count,
         provenance,
     })

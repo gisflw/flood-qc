@@ -1,6 +1,8 @@
 # Rust saved-path qualification
 
-The comparisons below describe the qualified implementation and correction rules at the time of each capture. Status of the Parquet and hourly working-grid replacement is tracked in the [migration checklist](../../../docs/migration/summary.md).
+The comparisons below describe the qualified implementation and correction rules
+at the time of each capture. Current work and acceptance gaps are tracked in the
+[implementation specification](../../../.dev/changes/workspace-data-and-model-contract.md).
 
 The accepted reference and its scientific limits are described in the
 [case record](README.md). Qualification used independent disposable copies;
@@ -95,15 +97,14 @@ and coordinates matched, and the original geometry identity is retained among
 manifest input references. Implementation-specific artifact names, source IDs
 and processing metadata are not numerical comparisons.
 
-The current Linux regression test consumes an independently prepared Parquet
-observation asset directory for the frozen case. Supply the canonical export of
-`capture/fixtures/observations.sqlite`, with series creation timestamps in the
-documented local ISO format. The executable and forecast GRIBs come from the
-original frozen bundle. The test exercises the unchanged zero, ECMWF and NOAA
-scenarios.
+The current Linux regression test loads the fixed scientific fixture
+`capture/fixtures/observations.sqlite` read-only into a disposable typed registry.
+The case-specific test reader preserves its values and ordering and parses the
+recorded creation labels without changing their meaning. No application storage
+converter is used. The executable and forecast GRIBs come from the original
+frozen bundle. The test exercises the unchanged zero, ECMWF and NOAA scenarios.
 
 ```sh
-MGB_RS_OBSERVATIONS=/path/to/exported/observations \
   MGB_RS_REFERENCE=/workspace/mgb-ops/target/regression-rs-hourly \
   cargo test --locked --release --test rs_saved -- --ignored --nocapture
 ```
@@ -190,3 +191,52 @@ reproducibility difference, without identifying which runtime or CPU change
 caused it. The frozen evidence and strict byte-comparison requirement remain unchanged. Matching the
 executable alone does not freeze the numerical runtime, and this probe does not
 establish hydrological validity.
+
+## Complete-scenario engine contract
+
+The preserved regional executable has SHA-256
+`263381e450484e5bc345e269f21c54e84d89afdff97ca2d9752eb951907f88eb`.
+Its entry point overwrites `ICALIB` with `2` immediately before calling
+`flood_previsao_`. Disassembly and a runtime breakpoint confirm that a configured
+`ICALIB = 0` reaches that routine as `2`. The file's mode setting does not disable
+forecast execution in this particular binary.
+
+`Previsao.meta` is opened and parsed unconditionally. Removing it causes an open
+failure; an empty file causes an EOF failure. Those failures establish a startup
+requirement, not an inability to produce a complete ordinary simulation.
+
+Controlled runs used independent copies of the frozen engine and captured
+inputs, the full 362-label forcing interval beginning July 10, 2026 00:00 local
+time, and a state-save request outside the simulation interval. With configured
+`ICALIB = 0`, the results were:
+
+| Metadata selection | Ordinary flow/level/depth rows | Forecast flow/level rows |
+| --- | ---: | ---: |
+| First forecast July 20 01:00; horizon 121 | 241 each | 121 each |
+| First forecast July 25 02:00, immediately after the interval; horizon 0 | 362 each | 0 each |
+
+The ordinary-only run completed in one invocation. Each ordinary stream held
+12,523,752 bytes: 362 rows by 8,649 mini-basins by four-byte values, all finite.
+Its first 241 flow rows matched the active-forecast run exactly. Its last 120 historical level and HAND rows matched the unaffected suffix of
+that run; the overwritten prefix differed, as expected. Short consistent controls also
+produced identical streams with configured modes 0 and 2. Changing ordinary
+rainfall from zero to 100 mm changed flow, level and depth, confirming that the
+ordinary forcing was consumed. Inconsistent metadata dates and horizons are not
+qualified; a zero horizon alone must not be paired with a start inside the
+simulation interval.
+
+The existing executable can therefore supply complete ordinary outputs if its
+adapter generates valid inert startup metadata from the complete simulation
+axis. The engine still requires that file in its private Input directory; it
+cannot simply be omitted or left empty. No replacement executable has been
+shown necessary for this route. The application workflow still needs to be
+adapted and qualified separately; these probes do not establish hydrological
+validity or complete the workspace-contract implementation.
+
+Reproduce the startup, configured-mode and full-interval checks with the ignored
+[engine contract tests](../../../tests/engine_contract.rs):
+
+```sh
+MGB_RS_REFERENCE=/path/to/regression-rs-hourly \
+  cargo test --locked --release --test engine_contract -- --ignored --nocapture
+```

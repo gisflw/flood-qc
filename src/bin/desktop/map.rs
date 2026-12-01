@@ -2259,7 +2259,7 @@ mod tests {
     fn overlay_meshes_are_lazy_and_reused_during_short_pans() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("workspace.toml");
-        std::fs::write(&config, "[spatial]\ngpkg_path = \"missing.gpkg\"\n").unwrap();
+        std::fs::write(&config, "[spatial]\nmini_layers = \"missing.gpkg\"\n").unwrap();
         let mut project = super::super::data::open(config, dir.path().into(), None).unwrap();
         let ring = vec![(0., 0.), (1., 0.), (1., 1.), (0., 1.), (0., 0.)];
         let hole = vec![(0.2, 0.2), (0.8, 0.2), (0.8, 0.8), (0.2, 0.8), (0.2, 0.2)];

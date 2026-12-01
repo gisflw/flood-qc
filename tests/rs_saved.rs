@@ -35,15 +35,10 @@ fn saved_rs_full_workflow() {
     let dir = tempfile::tempdir_in("runs").unwrap();
     let root = dir.keep().canonicalize().unwrap();
     eprintln!("RS qualification artifacts: {}", root.display());
-    let observations = PathBuf::from(
-        std::env::var_os("MGB_RS_OBSERVATIONS")
-            .expect("MGB_RS_OBSERVATIONS must name an exported canonical observation set"),
+    load_frozen_observation_fixture(
+        &reference.join("capture/fixtures/observations.sqlite"),
+        &root.join("observations"),
     );
-    assert!(
-        observations.is_dir(),
-        "MGB_RS_OBSERVATIONS must be a directory"
-    );
-    copy_tree(&observations, &root.join("observations")).unwrap();
     let store = ObservationStore::open_read_only(&root.join("observations")).unwrap();
     let station_ids: Vec<_> = store
         .station_locations()
@@ -82,7 +77,7 @@ fn saved_rs_full_workflow() {
         let source_path = root.join(format!("{provider}.grib2"));
         fs::copy(reference.join(source), &source_path).unwrap();
         let text = format!(
-            "schema_version = 1\nprovider = \"{provider}\"\nmodel = \"{model}\"\nproduct = \"fc\"\ncycle_utc = \"2026-07-20T00:00:00Z\"\noperation_timezone = \"America/Sao_Paulo\"\nsource = \"{}\"\ncrop_bbox = [-79.13530,-50.61209,-28.67245,-10.08729]\ncatalog = \"forecast-assets\"\nartifact_root = \"forecast-assets\"\n",
+            "provider = \"{provider}\"\nmodel = \"{model}\"\nproduct = \"fc\"\ncycle_utc = \"2026-07-20T00:00:00Z\"\noperation_timezone = \"America/Sao_Paulo\"\nsource = \"{}\"\ncrop_bbox = [-79.13530,-50.61209,-28.67245,-10.08729]\ncatalog = \"forecast-assets\"\nartifact_root = \"forecast-assets\"\n",
             source_path.display()
         );
         let path = root.join(format!("normalize-{provider}.toml"));
@@ -103,8 +98,7 @@ fn saved_rs_full_workflow() {
         .collect::<Vec<_>>()
         .join(",");
     let request = format!(
-        r#"schema_version = 1
-time_zone = "America/Sao_Paulo"
+        r#"time_zone = "America/Sao_Paulo"
 reference_time = "2026-07-20T00:00:00"
 step_seconds = 3600
 historical_first_end = "2026-07-10T00:00:00"
@@ -157,11 +151,11 @@ asset_id = "{}"
         output: "prepared".into(),
     })
     .unwrap();
-    let manifest_path = root.join("prepared/manifest.json");
+    let manifest_path = root.join("prepared/manifest.toml");
     let original_manifest = fs::read(&manifest_path).unwrap();
-    let mut altered: serde_json::Value = serde_json::from_slice(&original_manifest).unwrap();
+    let mut altered: serde_json::Value = mgb_ops::store::read_draft(&manifest_path).unwrap();
     altered["recipe"]["document"]["reference_time"] = "2026-07-21T00:00:00".into();
-    fs::write(&manifest_path, serde_json::to_vec(&altered).unwrap()).unwrap();
+    mgb_ops::store::write_draft(&manifest_path, &altered).unwrap();
     assert!(matches!(
         execute_prepared(ExecutionRequest {
             workspace: root.clone(),
@@ -173,7 +167,7 @@ asset_id = "{}"
     fs::write(&manifest_path, original_manifest).unwrap();
     fs::remove_dir_all(root.join("Input")).unwrap();
     fs::remove_file(root.join("engine")).unwrap();
-    fs::remove_dir_all(root.join("observations")).unwrap();
+    fs::remove_file(root.join("observations")).unwrap();
     fs::remove_dir_all(root.join("forecast-assets")).unwrap();
     fs::remove_file(root.join("ecmwf.grib2")).unwrap();
     fs::remove_file(root.join("noaa.grib2")).unwrap();
@@ -349,7 +343,7 @@ asset_id = "{}"
                 .join("results")
                 .join(scenario)
                 .join("flood_source.nc");
-            let flood = terrio::multidim::open(path.to_str().unwrap()).unwrap_or_else(|error| {
+            let flood = rust_hdf5::H5File::open(&path).unwrap_or_else(|error| {
                 let diagnostic =
                     fs::read_to_string(path.with_file_name("flood_source_unavailable.txt"));
                 panic!(
@@ -357,10 +351,17 @@ asset_id = "{}"
                     path.display()
                 );
             });
-            assert_eq!(flood.root.attributes["historical_count"], 241);
-            let depth = flood.array("depth").unwrap();
+            assert_eq!(
+                flood
+                    .attr("historical_count")
+                    .unwrap()
+                    .read_numeric::<i64>()
+                    .unwrap(),
+                241
+            );
+            let depth = flood.dataset("depth").unwrap();
             assert_eq!(depth.shape(), [362, 8649]);
-            let bytes = depth.read().unwrap().bytes;
+            let bytes = depth.read_raw_bytes().unwrap();
             assert_eq!(
                 &bytes[..history_hand.len()],
                 history_hand,
@@ -376,25 +377,19 @@ asset_id = "{}"
 }
 
 fn compare_arrays(actual: &Path, expected: &Path, names: &[&str]) {
-    let actual = terrio::multidim::open(actual.to_str().unwrap()).unwrap();
-    let expected = terrio::multidim::open(expected.to_str().unwrap()).unwrap();
+    let actual = rust_hdf5::H5File::open(actual).unwrap();
+    let expected = rust_hdf5::H5File::open(expected).unwrap();
     for name in names {
-        let actual = actual.array(name).unwrap();
-        let expected = expected.array(name).unwrap();
+        let actual = actual.dataset(name).unwrap();
+        let expected = expected.dataset(name).unwrap();
         assert_eq!(
-            actual.info.data_type, expected.info.data_type,
+            actual.datatype().unwrap(),
+            expected.datatype().unwrap(),
             "{name} type"
         );
-        let actual_shape: Vec<_> = actual.info.dimensions.iter().map(|dim| dim.size).collect();
-        let expected_shape: Vec<_> = expected
-            .info
-            .dimensions
-            .iter()
-            .map(|dim| dim.size)
-            .collect();
-        assert_eq!(actual_shape, expected_shape, "{name} shape");
+        assert_eq!(actual.shape(), expected.shape(), "{name} shape");
         assert!(
-            actual.read().unwrap().bytes == expected.read().unwrap().bytes,
+            actual.read_raw_bytes().unwrap() == expected.read_raw_bytes().unwrap(),
             "{name} values"
         );
     }
@@ -459,4 +454,131 @@ fn compare_metadata(baseline: &Path, expected: &Path, actual: &Path, headers: &[
             );
         }
     }
+}
+
+// This is the fixed scientific case's independent relational fixture, not an
+// application storage reader. It is loaded only by the explicit qualification.
+fn load_frozen_observation_fixture(source: &Path, destination: &Path) {
+    use mgb_ops::store::{
+        ObservationBatch, ObservationReplacement, ObservationSample, ObservationSeries,
+        ObservationValue, ReplacementKind, Station, StationOffset,
+    };
+    use turso::Value;
+    let snapshot = destination.with_extension("frozen-fixture.sqlite");
+    fs::copy(source, &snapshot).unwrap();
+    let text = |row: &turso::Row, i: usize| match row.get_value(i).unwrap() {
+        Value::Text(v) => v,
+        _ => panic!("fixture text"),
+    };
+    let number = |row: &turso::Row, i: usize| match row.get_value(i).unwrap() {
+        Value::Null => None,
+        Value::Real(v) => Some(v),
+        Value::Integer(v) => Some(v as f64),
+        _ => panic!("fixture number"),
+    };
+    let local = |s: &str| {
+        chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")
+            .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S"))
+            .unwrap()
+    };
+    let batch = pollster::block_on(async {
+        let db = turso::Builder::new_local(snapshot.to_str().unwrap())
+            .read_only(true)
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        let mut batch = ObservationBatch::default();
+        let mut rows=conn.query("SELECT station_id,provider_code,station_code,name,latitude,longitude FROM station ORDER BY rowid",()).await.unwrap();
+        while let Some(r) = rows.next().await.unwrap() {
+            batch.stations.push(Station {
+                station_id: text(&r, 0),
+                provider_code: text(&r, 1),
+                station_code: text(&r, 2),
+                name: text(&r, 3),
+                latitude: number(&r, 4),
+                longitude: number(&r, 5),
+            });
+        }
+        let mut rows=conn.query("SELECT series_id,station_id,variable,state,unit,interval_seconds,created_at FROM observation_series ORDER BY rowid",()).await.unwrap();
+        while let Some(r) = rows.next().await.unwrap() {
+            batch.series.push(ObservationSeries {
+                series_id: text(&r, 0),
+                station_id: text(&r, 1),
+                variable: text(&r, 2),
+                state: text(&r, 3),
+                unit: text(&r, 4),
+                interval_seconds: number(&r, 5).map(|v| v as i64),
+                created_at: local(&text(&r, 6)),
+            });
+        }
+        let mut rows=conn.query("SELECT series_id,observed_at,value FROM observation WHERE observed_at>='2026-07-09T23:00:00' AND observed_at<='2026-07-20T00:00:00' ORDER BY series_id,observed_at",()).await.unwrap();
+        while let Some(r) = rows.next().await.unwrap() {
+            let series_id = text(&r, 0);
+            let variable = &batch
+                .series
+                .iter()
+                .find(|s| s.series_id == series_id)
+                .unwrap()
+                .variable;
+            let value = number(&r, 2).map(|v| match variable.as_str() {
+                "rain" => ObservationValue::RainMm(v),
+                "flow" => ObservationValue::FlowM3s(v),
+                "level" => {
+                    assert!(v.fract() == 0.0 && v >= i32::MIN as f64 && v <= i32::MAX as f64);
+                    ObservationValue::LevelCm(v as i32)
+                }
+                _ => panic!("fixture variable"),
+            });
+            batch.samples.push(ObservationSample {
+                series_id,
+                observed_at: local(&text(&r, 1)),
+                value,
+            });
+        }
+        let mut rows=conn.query("SELECT replacement_id,station_id,variable,kind,start_at,end_at,value,reason FROM observation_replacement ORDER BY rowid",()).await.unwrap();
+        while let Some(r) = rows.next().await.unwrap() {
+            batch.replacements.push(ObservationReplacement {
+                replacement_id: text(&r, 0),
+                station_id: text(&r, 1),
+                variable: text(&r, 2),
+                kind: match text(&r, 3).as_str() {
+                    "point" => ReplacementKind::Point,
+                    "period" => ReplacementKind::Period,
+                    _ => panic!("fixture replacement"),
+                },
+                start_at: local(&text(&r, 4)),
+                end_at: match r.get_value(5).unwrap() {
+                    Value::Null => None,
+                    Value::Text(v) => Some(local(&v)),
+                    _ => panic!("fixture end"),
+                },
+                value: number(&r, 6),
+                reason: text(&r, 7),
+            });
+        }
+        let mut rows = conn
+            .query(
+                "SELECT station_id,mini_id,offset_m FROM station_offset ORDER BY rowid",
+                (),
+            )
+            .await
+            .unwrap();
+        while let Some(r) = rows.next().await.unwrap() {
+            batch.offsets.push(StationOffset {
+                station_id: text(&r, 0),
+                mini_id: number(&r, 1).unwrap() as i64,
+                offset_m: number(&r, 2).unwrap(),
+            });
+        }
+        batch
+    });
+    assert_eq!(batch.stations.len(), 440);
+    assert_eq!(batch.series.len(), 31);
+    assert_eq!(batch.replacements.len(), 6);
+    assert_eq!(batch.offsets.len(), 101);
+    assert!(!batch.samples.is_empty());
+    let mut store = ObservationStore::create(destination, "America/Sao_Paulo").unwrap();
+    store.write_batch(&batch).unwrap();
+    fs::remove_file(snapshot).unwrap();
 }

@@ -16,7 +16,7 @@ rules or establish precedent for other dependencies.
 | Desktop time presentation and interaction | [Desktop contract](desktop.md) |
 | Setup, basic usage and navigation | [README](../../README.md) |
 | Agent delegation, local source locations and final build handoff | [AGENTS.md](../../AGENTS.md) |
-| Temporary capability progress, blockers, platform evidence and next work | [Migration checklist](../migration/summary.md) |
+| Delivery status, gaps and acceptance evidence for active work | The relevant specification under [`.dev/changes/`](../../.dev/changes/) |
 | Frozen expectations, scientific provenance and reproduction | [References](../../references/regression/rs-hourly/README.md) and the other records under `references/` |
 
 Keep each fact in one authoritative home and link to it elsewhere. Preserve the
@@ -42,6 +42,39 @@ used. Preserve valid zero, unknown values, timezones, original inputs and
 scientific provenance. Desktop controls display local times; timezone names and
 UTC offsets appear only in the bottom status strip, as specified in the desktop
 contract.
+
+## Persistence and reproducibility
+
+Application-owned SQLite data uses typed relational columns, indexed keys,
+foreign keys and domain constraints. Do not store JSON documents, serialized
+metadata payloads, or opaque serialized domain objects in database columns.
+Keep scientific numeric precision, recorded missingness and instruction order.
+Use ordinary SQL numbers and NULL; positive and negative zero are equivalent.
+Use readable domain tables and natural keys. Do not add database row checksums,
+metadata checksums, revision membership hashes or a self-authentication layer.
+Checksums identify acquired source files and registered file inputs.
+Immutable data revisions identify scientific data; they are not schema versions.
+
+Write application TOML directly from domain types. Use ordinary root fields and
+named domain tables. Do not introduce generic record envelopes, intermediate JSON
+documents, reserved null tags or a general-purpose null codec. An exclusion is
+an explicit domain action; optional metadata is absent when unknown.
+
+Do not emit or require application schema-version fields in SQLite, TOML,
+NetCDF or flood masks. Validate the actual required structure, types, units,
+relationships and values. Do not add application storage converters, automatic
+migrations, compatibility readers, version dispatch or old-layout fallbacks.
+An incompatible store fails without migration. External provider/protocol
+formats, external standard identifiers, scientific revisions and preserved
+frozen-reference evidence retain their own identities and formats.
+
+A workspace has one authoritative operation record per attempt in
+`runs/<id>.toml`. Results reference that ID. Recovery bookkeeping is temporary.
+Keep enough immutable inputs to replay retained history, and preserve canonical
+observations as archival data. Explicit pruning may reclaim only inputs proven
+unreferenced by the supported retention roots. Verify these requirements against
+actual database structure and generated artifacts, as well as behavior tests for
+publication, reader retirement, pruning, interruption and replay.
 
 ## Rust safety and dependency policy
 
@@ -75,9 +108,6 @@ with the reference. They do not grant an application-library exception.
 
 | Rust/native path | Permitted scope | Reason and retirement condition |
 | --- | --- | --- |
-| `netcdf` → `netcdf-sys` → netCDF-C | Inundation-mask generation and validation, including input fixtures used solely to qualify that workflow | Incremental compressed writes keep regional masks within bounded memory. Replace when the Rust writer meets the qualification below. |
-| `netcdf-sys` → `hdf5-metno-sys` → HDF5 | NetCDF-4 storage for the permitted mask I/O and qualification scope | Required by the approved NetCDF-4 implementation; retire with the native writer. |
-| `netcdf-sys` → `libz-sys` → zlib/DEFLATE | Compression for the permitted mask I/O and qualification scope | Required for the current compressed HDF5 chunks; retire with the native writer. |
 | Rust standard library and OS bindings such as `rustix`, `libc`, `windows` and `windows-sys` | Files, processes, sockets, clocks, signals and other platform services through safe APIs | Platform integration is permitted. This does not authorize C-backed application algorithms. |
 | X11/XCB, XKB and Wayland bindings, including `x11-dl`, `xkbcommon-dl`, `wayland-sys` and the Wayland logging shim | Native window and keyboard integration through safe APIs, including libX11, libxcb, libxkbcommon and libwayland-client | Required platform integration for the selected desktop backends. |
 | `wgpu` platform bindings and graphics loaders, including Vulkan/EGL and Windows graphics APIs | Rendering through safe Rust APIs | Graphics-driver integration is permitted; software-rendering evidence and hardware evidence remain distinct. |
@@ -90,23 +120,21 @@ in-process Rust dependency or permission to add other C-backed application code.
 
 ### NetCDF replacement qualification
 
-The pinned Rust writer behind Terrio currently materializes the complete encoded
-file and does not expose incremental compressed output. Regional masks contain
-tens of gigabytes of decoded pixels, so replacing the current writer with that
-API would increase memory and storage requirements substantially.
+The former netCDF-C, HDF5 and native zlib mask-I/O exceptions are retired.
+Application NetCDF/HDF5 I/O now uses Rust, including incremental compressed mask
+output and qualification fixtures. Independent native reference tools remain
+permitted only under the separate reference-capture rule above.
 
-Reassess the Rust writer when updating scientific I/O dependencies. Retire the
-native exception when a Rust implementation supports bounded-memory incremental
-writes, compatible chunking and compression, the supported mask metadata and
-overview formats, and passes regional value, memory and performance checks.
-The [inundation reference](../../references/regression/rs-hourly/inundation.md)
-owns numerical evidence; the migration checklist owns current progress.
-
-The native SDK has a known Linux descriptor-inheritance limitation: a child
-launched while a native writer is open can retain its file lock after the parent
-closes the writer. Isolating independent tests removes harness interference; it
-does not repair the native SDK. Current qualification does not establish safe
-overlap between native writing and unrelated launches in the same process.
+When changing scientific I/O dependencies or enabled features, retain
+bounded-memory compressed writes, compatible dimensions/scales and typed
+metadata, fill semantics and all supported overview formats. Check regional
+values, memory, storage and runtime; report resource tradeoffs rather than
+assuming that equal filter settings produce identical bytes or sizes.
+The [I/O qualification record](../../references/regression/registry-storage.md#rust-netcdfhdf5-io-consolidation)
+owns the measured evidence, while the
+[inundation reference](../../references/regression/rs-hourly/inundation.md)
+owns the numerical expectations. One implementation or platform's tests do not
+qualify another. Keep final delivery status in the active specification.
 
 ### Existing deviations without approval
 
@@ -117,19 +145,13 @@ noncompliance; it does not extend the NetCDF or platform exceptions.
 | --- | --- | --- |
 | `reqwest` → Rustls → `aws-lc-rs` → `aws-lc-sys` | AWS-LC C and assembly | Unapproved application-crypto dependency; replacement or an explicit scoped exception remains open. |
 | `lettre` and TLS verification → `ring` | C and assembly crypto primitives | Unapproved application-crypto dependency; replacement or an explicit scoped exception remains open. |
-| `parquet` → `zstd` → `zstd-safe` → `zstd-sys` | Zstandard C | Unapproved application-compression dependency; replacement or an explicit scoped exception remains open. |
 
-System netCDF builds can additionally link optional DAP/network, XML, filter,
-compression, TLS and authentication libraries. The observed Linux system build
-includes libraries from the libcurl, libxml2, libsz/libaec, Zstandard, Brotli,
-liblzma, OpenSSL and GnuTLS/nettle families, with further transitive libraries.
-This extra application-library linkage is an unapproved deployment-specific
-deviation even when those optional functions are never invoked. It is not
-covered by the narrow native-writer exception. Audit the actual release linkage
-and any loadable filters; system closure compliance remains open. Cargo feature
-unification currently includes both AWS-LC and ring, although their direct
-feature-enabling routes differ. Windows native runtime linkage remains
-unverified until checked on Windows.
+Removing native NetCDF also removes its former deployment-specific DAP,
+network, XML and filter-library closure. Continue auditing static and dynamic
+linkage: a short dynamic-library list does not establish the absence of native
+code. Cargo feature unification still includes AWS-LC and ring through their
+existing routes. Windows runtime linkage remains unverified until checked on
+Windows.
 
 ## Documentation rules
 
@@ -142,10 +164,9 @@ need and check for an existing document at the same planning level.
 | `README.md` | Setup, basic usage and navigation |
 | `docs/architecture.md` | Lasting scope, ownership, dependency, lifecycle and enforcement design decisions and their reasons |
 | `docs/contracts/` | Supported behavior, configuration and formats; this file owns repository governance |
-| `docs/migration/` | Temporary migration scope, capability progress, evidence, gaps and next work; checklist in `summary.md` |
 | `references/` | Legacy source maps, frozen expectations, irreplaceable provenance and reproduction |
 | `.dev/plans/` | Broader functionality plans spanning implementation increments; retain their full scope |
-| `.dev/changes/` | One increment's scope, interactions, acceptance criteria and validation |
+| `.dev/changes/` | One increment's scope, interactions, delivery status, remaining acceptance criteria and validation |
 | `.dev/reports/` | Brief disposable implementation/review records; historical evidence, not architecture or required reading |
 
 A broader plan does not replace an implementation specification. Put an
@@ -155,10 +176,10 @@ Do not create a completion report by default.
 
 Retire plans and specifications after their entire scope is accepted or
 abandoned. Acceptance of one increment does not retire its broader plan, and a
-specification stays while acceptance is disputed. Before retiring migration
-documents, preserve unique durable decisions in architecture, supported behavior
-in contracts, and scientific provenance in references. Repair links and remove
-temporary navigation. Reports may remain for Git history and later be deleted;
+specification stays while acceptance is disputed. When retiring temporary
+tracking documents, preserve unique durable decisions in architecture, supported
+behavior in contracts, and scientific provenance in references. Repair links and
+remove temporary navigation. Reports may remain for Git history and later be deleted;
 do not move them into permanent documentation.
 
 Keep private helpers, checker allowlists, parser mechanics and test procedures
@@ -192,8 +213,10 @@ Lint exceptions must be narrowly scoped and give a concrete reason. Documentatio
 changes require link and content checks; documentation alone does not require
 rerunning Rust tests. Graphics tests remain explicit ignored checks.
 
-While migration is active, update the checklist when capabilities, evidence,
-blockers or next work change. Distinguish planned from implemented behavior.
+Update the active implementation specification when capabilities, evidence,
+blockers or remaining requirements change. Distinguish planned from implemented
+behavior. Legacy applications supply reference material, not an implicit parity
+requirement; qualify the behavior specified for this implementation.
 State platform evidence explicitly: Linux first; Windows remains unverified
 until checked. Prerequisite inspection establishes neither engine execution,
 numerical equivalence nor hydrological validity. Preserve frozen comparison

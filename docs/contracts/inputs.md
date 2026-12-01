@@ -1,119 +1,68 @@
-# Run input sets
+# Registered run inputs
 
-The [workspace](workspace.md#operating-layout) keeps reusable observations and
-normalized forecasts, and operators can select imported wind and reservoir
-tables. See [acquisition](acquisition.md) for coverage, refresh and reuse.
-After normalization, runs use the canonical inputs independently of raw downloads.
+The workspace registers immutable versions of selected inputs and records their
+identities in a run manifest. Station metadata, corrections, offsets,
+flags, acquisition coverage and station-dataset references are stored in
+`assets/registry.sqlite` as revisions. Station samples reside in immutable
+NetCDF files under `assets/objects/observed/`. Forecast grids, IMERG grids, model baselines and other file inputs
+are shared objects under `assets/objects/`; object metadata includes checksums.
+A change creates another version. A retained manifest continues to select its
+original revision and objects after acquisition or editing.
 
 ## Manifest and payload
 
-A run freezes its selected input values and effective configuration into one
-self-contained set under `cache/inputs/`. The set includes observations and review
-instructions, station metadata/offsets, normalized forecast bases, selected wind
-and reservoir data, model inputs/calibration/initial state, and an executable
-identity. `input-set.json` indexes every retained file by path, length and SHA-256
-and records the resolved recipe. Each run has its own copies. Derived scenarios,
-interpolated forcing and results can be regenerated and are excluded from a saved
-input set. The executable must be installed separately and match the recorded
-identity. Exact numerical replay also depends on the engine’s platform and
-runtime, which are not packaged in the input set. See the [regional execution
-evidence](../../references/regression/rs-hourly/rust-qualification.md#current-execution-environment).
+`runs/<id>.toml` alone records the recipe, selected file references, observation
+revisions, ordered corrections and outcome. Independent scenario selections are
+resolved inside that record. Shared objects are flat files in `observed/`,
+`forecast/` and `model/`. There is no permanent `selections/`, current-input
+pointer or separate recipe document. A temporary preparation can carry a checked
+projection for materialization; it is discarded after execution.
 
-```text
-<input-set>/
-├── input-set.json              Identity, resolved recipe and complete payload index
-├── baseline/
-│   └── Input/                  Frozen model configuration, calibration and state
-└── sources/
-    ├── recipe.json                 Indexed copy of the resolved recipe
-    ├── observations/               Selected canonical data, flags and edits
-    ├── forecasts/                  Selected normalized bases and metadata
-    ├── wind-observations.parquet    Optional selected wind table
-    └── reservoir-schedules.parquet  Optional selected reservoir table
-```
-
-The tree shows retained payload categories. A materialized preparation also
-contains generated files; see [prepared execution files](operations.md#prepared-dependencies-and-run-files).
-
-| `input-set.json` field | Meaning |
-| --- | --- |
-| `version` | Input-set format version |
-| `id`, `created_at` | Set identity and creation label |
-| `engine` | Executable reference: `path`, `kind`, `size` in bytes and `sha256`; executable bytes are excluded from the saved set |
-| `recipe` | Resolved configuration, selected data, ordered scenario recipes and engine settings |
-| `files` | Complete retained payload index; each entry has `path`, `kind`, `size` and `sha256` |
-
-Opening or replaying a set verifies its payload index, recipe and engine binding.
-Files containing only hashes or mutable source paths cannot substitute for
-retained input values.
+Application-owned TOML is written directly from typed records. Optional fields
+are omitted when unknown. Corrections explicitly select `action = "exclude"`
+or `action = "replace"` with a numeric `value`; an empty instruction list applies
+no corrections. Ordered arrays preserve correction and scenario-edit order.
+There are no generic envelopes or null markers. Provider and protocol formats
+retain their original representations.
 
 ## Defaults and experiments
 
-TOML supplies defaults to the shared application session. Session experiments
-are revision checked and captured atomically with job admission. Saving workspace
-settings is an explicit action. A past run never silently supplies defaults.
-The run manifest records resolved values and its input-set identity, including
-configuration that may later change.
+Workspace TOML supplies routine defaults; the shared session owns current
+experiments and revision-checked job admission. Saving settings is explicit.
+A run records resolved settings and does not supply defaults to a later run.
+Historical rainfall explicitly selects stations or registered IMERG; see
+[acquisition](acquisition.md#registered-imerg).
 
-| Source | Responsibility | Persistence rule |
-| --- | --- | --- |
-| Workspace TOML | Routine defaults, including configured scenarios | Only through an explicit settings save |
-| Shared session | Current experiment parameters and revision-checked job admission | Session changes do not save TOML |
-| Frozen recipe and run manifest | Resolved historical values and identities | Historical records do not update TOML or supply defaults |
+## Capture, export and replay
 
-## Capture, save and replay
+Capture registers the necessary additional model inputs and retains a dated
+operation record. Acquired canonical data is reused directly. `inputs capture`
+returns its ID; `inputs save --run-id ID --workspace /region --output /saved`
+exports that exact capture, while omission of `--run-id` selects the active
+experiment. The desktop remembers its captured ID for export or release.
 
-```sh
-mgb-ops inputs capture --workspace /region --json
-mgb-ops inputs save --workspace /region --output /archive/inputs-july20
-mgb-ops inputs open --inputs /archive/inputs-july20
-mgb-ops inputs execute --workspace /region --inputs /archive/inputs-july20 \
-  --engine /region/model/engine --discard-inputs --json
-mgb-ops inputs discard --workspace /region
-```
-
-```mermaid
-flowchart LR
-    accTitle: Input capture, independent saving and replay
-    accDescr: Acquisition and selection freeze current inputs. Inputs may be saved independently or materialized for execution. Saved inputs can be replayed with a matching installed engine.
-    acquire[Acquire and select canonical data] --> current[Freeze current input set]
-    current --> save[Verify and sync independent save]
-    current --> prepare[Materialize forcing and engine inputs]
-    save --> replay[Replay with matching installed engine]
-    replay --> prepare
-    prepare --> execute[Execute and validate]
-    execute --> publish[Publish successful results]
-```
-
-Capturing inputs acquires configured sources and stops before MGB execution.
-Run All composes acquisition, capture, materialization, execution and publication.
-Before replacing unsaved current inputs, callers must choose save or discard.
-Use `--save-inputs-to PATH` or `--discard-inputs` with Run All, `inputs
-capture`, `inputs execute`, `operation execute` or `run regenerate`. Omitting
-both returns `InputDecisionRequired` when the workspace has unsaved inputs. Automation steps use `inputs = { action = "discard" }` or
-`inputs = { action = "save", destination = "..." }`. The desktop offers
-save/discard/cancel before a new run and when closing or switching workspaces.
+An independent export contains one run record and actual selected files,
+including observation SQLite snapshots with adjacent station NetCDFs and a typed
+forecast catalog. A typed dataset catalog snapshot retains selected generic
+station/grid metadata and provenance without duplicating their native payloads.
+The portable run indexes these metadata files by checksum; unexpected, missing or
+changed catalogs fail verification. They are transport projections of the sole
+run authority. Distinct scenario observation revisions receive distinct
+snapshots. No executable is included. Replay verifies all dependencies, imports
+foreign canonical observations into the receiving registry, rebinds per-scenario
+references and regenerates forcing with a matching installed executable.
+The original workspace may be deleted before replay; the resulting run remains
+reproducible after pruning and another export.
 
 ## Retention and failure behavior
 
-Current inputs are an atomically published cache: they survive ordinary process
-failures, but may be lost or incomplete after a power loss. Saving makes an
-independent verified copy and syncs it before marking the inputs saved. Explicit
-Discard also resets an incomplete input cache after a power loss. Discarding removes current inputs;
-run manifests remain, but regeneration requires a saved input set. A failed engine
-run retains its newly frozen inputs and leaves the previous successful results
-active. Inputs and successful results therefore have independent lifecycles.
-Users choose how long to retain independently saved inputs and exported results.
+The active experiment and explicitly retained or captured recipes pin their
+necessary inputs. Before replacement, choose retain or discard for the reviewed
+active ID in the Rust API, CLI, desktop or automation. Retain preserves recipes
+and necessary inputs; results and reports remain disposable. Export a result
+bundle before replacement to preserve them independently.
 
-| Action or outcome | Current inputs | Active successful results |
-| --- | --- | --- |
-| Save inputs | Remain current and are marked saved after verified independent publication | Unchanged |
-| Discard inputs | Removed; past manifests remain | Unchanged |
-| Capture new inputs after resolving retention | New frozen set becomes current | Unchanged |
-| Engine execution fails | Newly frozen set remains available | Previous successful generation remains active |
-| Execution and publication succeed | Frozen set remains current | New results and rainfall become active together |
-| Export completed results | Unchanged | Independent result bundle is retained at the chosen destination |
-
-Saving inputs supports regeneration; exporting results preserves completed
-outputs. Neither action implies the other. A completed-run bundle may include
-matching inputs through the [sharing workflow](saved-data.md#sharing-and-automation).
+Failures preserve previous cache and useful diagnostics. Explicit pruning can
+reclaim inactive, unretained records and unreferenced model/forecast objects.
+Canonical observed data remains archival. Missing or corrupt dependencies stop
+pruning. See [execution and retention](operations.md#active-run-and-rainfall-cache).

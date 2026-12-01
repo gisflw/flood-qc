@@ -321,7 +321,13 @@ fn soil_validates_dense_blocks_and_supports_copy_and_staging() {
     .unwrap();
     assert!(SoilCalibration::read(&bad, &geom, &hrc).is_err());
     assert!(
-        crate::model::install_calibration(dir.path(), Some(&selected_geom), Some(&bad)).is_err()
+        crate::model::install_calibration(
+            crate::model::regional(),
+            dir.path(),
+            Some(&selected_geom),
+            Some(&bad)
+        )
+        .is_err()
     );
     assert_eq!(fs::read(&src).unwrap(), original);
     assert_eq!(fs::read(&baseline_soil).unwrap(), original_soil);
@@ -332,14 +338,25 @@ fn soil_validates_dense_blocks_and_supports_copy_and_staging() {
     fs::write(&bad_geometry, incompatible_geometry).unwrap();
     assert!(validate_selected_calibration(dir.path(), Some(&bad_geometry), None).is_err());
 
-    crate::model::install_calibration(dir.path(), Some(&selected_geom), Some(&selected_soil))
-        .unwrap();
+    crate::model::install_calibration(
+        crate::model::regional(),
+        dir.path(),
+        Some(&selected_geom),
+        Some(&selected_soil),
+    )
+    .unwrap();
     let geometry = fs::read(&selected_geom).unwrap();
-    for alias in ["Cell.hig", "MINI.gtp", "MINI.mgb"] {
+    for alias in ["Cell.hig", "MINI.gtp"] {
         assert_eq!(fs::read(dir.path().join(alias)).unwrap(), geometry);
     }
     assert_eq!(fs::read(&baseline_soil).unwrap(), bytes);
-    crate::model::install_calibration(&dir.path().join("absent"), None, None).unwrap();
+    crate::model::install_calibration(
+        crate::model::regional(),
+        &dir.path().join("absent"),
+        None,
+        None,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -395,7 +412,7 @@ fn rs_calibration_bytes_are_preserved() {
     expected_soil[first_wm..first_wm + 9].copy_from_slice(b"     51.0");
     assert_eq!(fs::read(&edited_soil).unwrap(), expected_soil);
     validate_selected_calibration(&input, Some(&edited_geo), Some(&edited_soil)).unwrap();
-    for alias in ["Cell.hig", "MINI.gtp", "MINI.mgb"] {
+    for alias in ["Cell.hig", "MINI.gtp"] {
         assert_eq!(fs::read(input.join(alias)).unwrap(), cell_bytes);
     }
     assert_eq!(fs::read(&paruso).unwrap(), paruso_bytes);

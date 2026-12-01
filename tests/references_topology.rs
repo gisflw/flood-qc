@@ -379,7 +379,7 @@ fn csv_rejects_duplicate_headers_and_invalid_unmatched_rows() {
 }
 
 #[test]
-fn detached_reference_reader_rejects_duplicate_and_invalid_records() {
+fn reference_constraints_reject_duplicates_and_reader_rejects_invalid_kind() {
     let d = tempfile::tempdir().unwrap();
     let db = d.path().join("observations");
     let mut store = ObservationStore::create(&db, "UTC").unwrap();
@@ -399,19 +399,9 @@ fn detached_reference_reader_rejects_duplicate_and_invalid_records() {
 
     drop(store);
     corrupt_references(&db, false);
-    assert!(
-        ObservationStore::open_read_only(&db)
-            .unwrap()
-            .read_level_references()
-            .is_err()
-    );
+    assert!(ObservationStore::open_read_only(&db).is_ok());
     corrupt_references(&db, true);
-    assert!(
-        ObservationStore::open_read_only(&db)
-            .unwrap()
-            .read_level_references()
-            .is_err()
-    );
+    assert!(ObservationStore::open_read_only(&db).is_err());
 }
 
 #[test]
@@ -535,37 +525,37 @@ fn reference_json_cli_reports_success_and_operational_failures() {
 }
 
 fn corrupt_references(root: &std::path::Path, invalid_kind: bool) {
-    use arrow_array::{ArrayRef, Float64Array, RecordBatch, StringArray};
-    use arrow_schema::{DataType, Field, Schema};
-    use parquet::arrow::ArrowWriter;
-    use std::sync::Arc;
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(root.join("current.json")).unwrap()).unwrap();
-    let path = root.join(manifest["tables"]["references"].as_str().unwrap());
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("station_id", DataType::Utf8, true),
-        Field::new("kind", DataType::Utf8, true),
-        Field::new("date", DataType::Utf8, true),
-        Field::new("level_cm", DataType::Float64, true),
-    ]));
-    let (stations, kinds, dates, levels) = if invalid_kind {
-        (vec!["a"], vec!["historical"], vec![None::<&str>], vec![1.0])
-    } else {
-        (
-            vec!["a", "a"],
-            vec!["alert", "alert"],
-            vec![None, None],
-            vec![1.0, 2.0],
-        )
-    };
-    let arrays: Vec<ArrayRef> = vec![
-        Arc::new(StringArray::from(stations)),
-        Arc::new(StringArray::from(kinds)),
-        Arc::new(StringArray::from(dates)),
-        Arc::new(Float64Array::from(levels)),
-    ];
-    let batch = RecordBatch::try_new(schema.clone(), arrays).unwrap();
-    let mut writer = ArrowWriter::try_new(fs::File::create(path).unwrap(), schema, None).unwrap();
-    writer.write(&batch).unwrap();
-    writer.close().unwrap();
+    pollster::block_on(async {
+        let db = turso::Builder::new_local(root.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        if invalid_kind {
+            conn.execute("PRAGMA ignore_check_constraints=ON", ())
+                .await
+                .unwrap();
+            conn.execute(
+                "INSERT INTO level_reference VALUES ('a','invalid','',10,2,0)",
+                (),
+            )
+            .await
+            .unwrap();
+        } else {
+            conn.execute(
+                "INSERT INTO level_reference VALUES ('a','flood','',10,2,0)",
+                (),
+            )
+            .await
+            .unwrap();
+            assert!(
+                conn.execute(
+                    "INSERT INTO level_reference VALUES ('a','flood','',20,2,0)",
+                    ()
+                )
+                .await
+                .is_err()
+            );
+        }
+    });
 }

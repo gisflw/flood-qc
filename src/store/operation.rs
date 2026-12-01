@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, Metadata, OpenOptions},
-    io::{Read, Write},
+    io::Read,
     path::{Component, Path, PathBuf},
 };
 
@@ -24,7 +24,6 @@ pub struct InputReference {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HotStartManifest {
-    pub schema_version: u32,
     pub saved_at: chrono::NaiveDateTime,
     pub time_zone: String,
     pub scenario: String,
@@ -54,18 +53,16 @@ pub struct ScenarioRecord {
     pub error: Option<ScenarioFailure>,
     pub stdout: Option<PathBuf>,
     pub stderr: Option<PathBuf>,
-    pub basin_result: Option<PathBuf>,
-    pub station_result: Option<PathBuf>,
+    pub simulation_result: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperationManifest {
-    pub schema_version: u32,
     #[serde(default)]
     pub preparation_sha256: Option<String>,
     pub state: String,
-    pub recipe: serde_json::Value,
+    pub recipe: super::ExecutionRecipe,
     pub inputs: Vec<InputReference>,
     pub scenarios: Vec<ScenarioRecord>,
     pub created_at: String,
@@ -119,6 +116,23 @@ pub(super) fn collect_selected_inputs(
             if kind.is_dir() {
                 visit(root, &path, output)?;
             } else if kind.is_file() {
+                // SQLite access guards contain no data and are recreated on open.
+                if path
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().ends_with(".sqlite.lock"))
+                    && root
+                        .join(&path)
+                        .metadata()
+                        .map_err(|e| e.to_string())?
+                        .len()
+                        == 0
+                {
+                    let database =
+                        PathBuf::from(root.join(&path).to_string_lossy().trim_end_matches(".lock"));
+                    if database.is_file() {
+                        continue;
+                    }
+                }
                 let (sha256, size) = digest_file(&root.join(&path))?;
                 output.push(InputReference {
                     kind: path
@@ -267,12 +281,24 @@ pub(super) fn verify_input_contents(path: &Path, input: &InputReference) -> Resu
 }
 
 pub fn copy_tree(source: &Path, destination: &Path) -> Result<(), String> {
-    copy_tree_inner(source, destination, true)
+    copy_tree_inner(source, destination, true).map_err(|e| {
+        format!(
+            "copy {} to {}: {e}",
+            source.display(),
+            destination.display()
+        )
+    })
 }
 
 /// Copy into private staging. The caller discards the copy or syncs it before publication.
 pub(crate) fn copy_staged_tree(source: &Path, destination: &Path) -> Result<(), String> {
-    copy_tree_inner(source, destination, false)
+    copy_tree_inner(source, destination, false).map_err(|e| {
+        format!(
+            "copy {} to {}: {e}",
+            source.display(),
+            destination.display()
+        )
+    })
 }
 
 fn copy_tree_inner(source: &Path, destination: &Path, sync: bool) -> Result<(), String> {
@@ -342,27 +368,100 @@ fn make_working_input_writable(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn write_run_manifest(root: &Path, manifest: &OperationManifest) -> Result<(), String> {
-    let temporary = root.join("manifest.json.tmp");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .map_err(|e| e.to_string())?;
-    serde_json::to_writer_pretty(&mut file, manifest).map_err(|e| e.to_string())?;
-    file.write_all(b"\n").map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())?;
-    fs::rename(&temporary, root.join("manifest.json")).map_err(|e| e.to_string())?;
-    sync_directory(root)
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResultReference {
+    run_id: String,
 }
 
-pub fn read_retained_manifest(root: &Path) -> Result<OperationManifest, String> {
-    let manifest: OperationManifest = super::read_draft(&root.join("manifest.json"))?;
-    if manifest.state == "prepared" {
-        return read_operation_manifest(root);
+fn managed_workspace(root: &Path) -> Option<&Path> {
+    if root.file_name().is_some_and(|name| name == "cache")
+        && root
+            .parent()
+            .is_some_and(|parent| parent.join(".cache.lock").is_file())
+    {
+        root.parent()
+    } else if root
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "work")
+        && root
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|parent| parent.join(".cache.lock").is_file())
+    {
+        root.parent().and_then(Path::parent)
+    } else {
+        None
     }
-    if manifest.schema_version != 1
-        || !["completed", "failed"].contains(&manifest.state.as_str())
+}
+pub(crate) fn read_run_identity(root: &Path) -> Result<String, String> {
+    let id = if root
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "work")
+        && managed_workspace(root).is_some()
+    {
+        super::run_cache::run_stage_id(root)?.to_owned()
+    } else {
+        let reference: ResultReference = super::read_draft(&root.join("active.toml"))?;
+        reference.run_id
+    };
+    if !super::run_cache::valid_run_id(&id) {
+        return Err("invalid run reference".into());
+    }
+    Ok(id)
+}
+pub fn run_manifest_path(root: &Path) -> Result<PathBuf, String> {
+    let id = read_run_identity(root)?;
+    let workspace = managed_workspace(root).unwrap_or(root);
+    let path = workspace.join("runs").join(format!("{id}.toml"));
+    if !path.is_file() {
+        return Err("missing authoritative run record".into());
+    }
+    Ok(path)
+}
+pub fn write_run_manifest(root: &Path, manifest: &OperationManifest) -> Result<(), String> {
+    if manifest.state == "prepared" {
+        return super::write_draft(&root.join("manifest.toml"), manifest);
+    }
+    let managed = managed_workspace(root);
+    let workspace = managed.unwrap_or(root);
+    let id = if managed.is_some() {
+        if root.file_name().is_some_and(|name| name == "cache") {
+            read_run_identity(root)?
+        } else {
+            super::run_cache::run_stage_id(root)?.to_owned()
+        }
+    } else {
+        root.file_name()
+            .and_then(|name| name.to_str())
+            .filter(|id| super::run_cache::valid_run_id(id))
+            .unwrap_or("standalone")
+            .to_owned()
+    };
+    let path = workspace.join("runs").join(format!("{id}.toml"));
+    let mut attempt = if path.is_file() {
+        super::run_cache::read_run_attempt(&path)?
+    } else {
+        super::run_cache::RunAttemptManifest::new(id.clone())
+    };
+    attempt.state = manifest.state.clone();
+    attempt.finished_at = manifest.finished_at.clone();
+    attempt.error = manifest.error.clone();
+    attempt.operation = Some(manifest.clone());
+    super::run_cache::write_run_attempt(workspace, &attempt)?;
+    if managed.is_none() {
+        super::write_draft(&root.join("active.toml"), &ResultReference { run_id: id })?;
+    }
+    sync_directory(root)
+}
+pub fn read_retained_manifest(root: &Path) -> Result<OperationManifest, String> {
+    let path = run_manifest_path(root)?;
+    let manifest = super::run_cache::read_run_attempt(&path)?
+        .operation
+        .ok_or("run has no execution record")?;
+    if !["completed", "failed"].contains(&manifest.state.as_str())
         || !manifest
             .scenarios
             .iter()
@@ -374,9 +473,8 @@ pub fn read_retained_manifest(root: &Path) -> Result<OperationManifest, String> 
 }
 
 pub fn read_operation_manifest(root: &Path) -> Result<OperationManifest, String> {
-    let manifest: OperationManifest = super::read_draft(&root.join("manifest.json"))?;
-    if manifest.schema_version != 1
-        || manifest.state != "prepared"
+    let manifest: OperationManifest = super::read_draft(&root.join("manifest.toml"))?;
+    if manifest.state != "prepared"
         || manifest.scenarios.is_empty()
         || manifest
             .scenarios
@@ -395,8 +493,7 @@ pub fn read_operation_manifest(root: &Path) -> Result<OperationManifest, String>
             || scenario.error.is_some()
             || scenario.stdout.is_some()
             || scenario.stderr.is_some()
-            || scenario.basin_result.is_some()
-            || scenario.station_result.is_some()
+            || scenario.simulation_result.is_some()
         {
             return Err("prepared scenario contains outcome fields".into());
         }
@@ -410,12 +507,16 @@ pub fn read_operation_manifest(root: &Path) -> Result<OperationManifest, String>
         {
             return Err("invalid or duplicate scenario ID".into());
         }
-        let forcing = Path::new("forcing").join(format!("{}.nc", scenario.id));
+        let forcing = manifest
+            .recipe
+            .scenario_source(Path::new(""), &scenario.id)
+            .join("forcing")
+            .join(format!("{}.nc", scenario.id));
         if !manifest.inputs.iter().any(|input| input.path == forcing) {
             return Err("missing scenario forcing reference".into());
         }
     }
-    if manifest.recipe.get("workspace_scenarios").is_none()
+    if manifest.recipe.workspace_scenarios.is_none()
         && !manifest
             .inputs
             .iter()
@@ -423,32 +524,38 @@ pub fn read_operation_manifest(root: &Path) -> Result<OperationManifest, String>
     {
         return Err("missing input reference: request.toml".into());
     }
-    for required in [
-        Path::new(PREPARED_ENGINE),
-        Path::new("baseline/Input/MINI.gtp"),
-        Path::new("baseline/Input/PARHIG.hig"),
-        Path::new("baseline/Input/Previsao.meta"),
-    ] {
-        if !manifest.inputs.iter().any(|input| input.path == required) {
-            return Err(format!("missing input reference: {}", required.display()));
-        }
+    let required = Path::new(PREPARED_ENGINE);
+    if !manifest.inputs.iter().any(|input| input.path == required) {
+        return Err(format!("missing input reference: {}", required.display()));
     }
     validate_complete_inputs(
         root,
         &manifest.inputs,
-        &[Path::new("manifest.json"), Path::new("input-set.json")],
+        &[Path::new("manifest.toml"), Path::new("input-set.toml")],
     )?;
-    if root.join("input-set.json").is_file() {
-        let frozen: super::InputSetManifest = super::read_draft(&root.join("input-set.json"))?;
-        let selected: Vec<_> = manifest
+    if root.join("input-set.toml").is_file() {
+        let frozen: super::InputSetManifest = super::read_draft(&root.join("input-set.toml"))?;
+        let mut selected: Vec<_> = manifest
             .inputs
             .iter()
             .filter(|file| {
-                file.path.starts_with("sources") || file.path.starts_with("baseline/Input")
+                super::input_sets::scientific_member(&file.path)
+                    && !super::input_sets::transient_metadata(&file.path)
             })
             .cloned()
             .collect();
-        if frozen.files != selected
+        for metadata in &frozen.metadata_snapshots {
+            if !manifest.inputs.contains(metadata) {
+                return Err("materialized metadata catalog differs from its selected index".into());
+            }
+        }
+        let mut expected = frozen.files;
+        if let Some(snapshot) = frozen.observation_snapshot {
+            expected.push(snapshot);
+        }
+        selected.sort_by(|a, b| a.path.cmp(&b.path));
+        expected.sort_by(|a, b| a.path.cmp(&b.path));
+        if expected != selected
             || frozen.recipe != manifest.recipe
             || !manifest.inputs.contains(&frozen.engine)
         {

@@ -18,6 +18,7 @@ fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 fn replacements(
+    files: &super::EngineDefinition,
     input: &Path,
     geometry: Option<&Path>,
     soil: Option<&Path>,
@@ -26,7 +27,7 @@ fn replacements(
         return Ok(Vec::new());
     }
 
-    let cell_path = input.join("Cell.hig");
+    let cell_path = input.join(&files.geometry);
     let base = with_path(&cell_path, GeometryFile::parse(read_bytes(&cell_path)?))?;
     let mut replacements = Vec::new();
     if let Some(path) = geometry {
@@ -55,34 +56,16 @@ fn replacements(
             ));
         }
 
-        let gtp_path = input.join("MINI.gtp");
-        let gtp = with_path(&gtp_path, crate::store::read_basin_geometry(&gtp_path))?;
-        if gtp.mini_ids.len() != base.rows().len()
-            || base.rows().iter().enumerate().any(|(index, row)| {
-                gtp.mini_ids[index] != row.mini as i64
-                    || gtp.longitudes[index] != row.longitude
-                    || gtp.latitudes[index] != row.latitude
-            })
-        {
-            return Err(format!(
-                "{}: ordered MINI centers differ from Cell.hig",
-                gtp_path.display()
-            ));
-        }
         replacements.push((cell_path, selected.bytes().to_vec()));
-        replacements.push((gtp_path, selected.bytes().to_vec()));
-        let mgb_path = input.join("MINI.mgb");
-        match fs::read(&mgb_path) {
-            Ok(bytes) if bytes == base.bytes() => {
-                replacements.push((mgb_path, selected.bytes().to_vec()))
+        for alias in &files.geometry_aliases {
+            let path = input.join(alias);
+            if path.is_file() {
+                replacements.push((path, selected.bytes().to_vec()));
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", mgb_path.display())),
         }
     }
     if let Some(path) = soil {
-        let soil_path = input.join("paruso.hig");
+        let soil_path = input.join(&files.soil);
         let baseline = read_bytes(&soil_path)?;
         let count = watershed_count(&base);
         let names = with_path(
@@ -107,19 +90,21 @@ pub(crate) fn watershed_count(geometry: &GeometryFile) -> usize {
 }
 
 pub(crate) fn validate_calibration(
+    files: &super::EngineDefinition,
     input: &Path,
     geometry: Option<&Path>,
     soil: Option<&Path>,
 ) -> Result<(), String> {
-    replacements(input, geometry, soil).map(|_| ())
+    replacements(files, input, geometry, soil).map(|_| ())
 }
 
 pub(crate) fn install_calibration(
+    files: &super::EngineDefinition,
     stage_input: &Path,
     geometry: Option<&Path>,
     soil: Option<&Path>,
 ) -> Result<(), String> {
-    for (path, bytes) in replacements(stage_input, geometry, soil)? {
+    for (path, bytes) in replacements(files, stage_input, geometry, soil)? {
         with_path(&path, crate::store::write_atomic(&path, &bytes))?;
     }
     Ok(())

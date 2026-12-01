@@ -25,7 +25,7 @@ See the [build prerequisites](../../README.md#development).
 
 ```sh
 mgb-ops inundation process \
-  --run /region/data/cache/run/<generation> --scenario <scenario-id> \
+  --run /region/cache --scenario <scenario-id> \
   --hand /region/data/source/HAND_Flood.tif \
   --catchments /region/data/source/catchments.tif
 ```
@@ -33,19 +33,19 @@ mgb-ops inundation process \
 Use `--workspace /region --scenario <scenario-id>` to process the active run
 using paths from `config.toml`. When `spatial.catchment_raster` is omitted,
 rasterize the GeoPackage's `mini_catchments.mini_id` polygons by pixel centre
-on the HAND grid. Cache the aligned raster under `cache/spatial/` for reuse
+on the HAND grid. Cache the aligned raster under `work/.spatial/` for reuse
 with the same inputs. An explicit run uses its selected raster pair.
 
-The chosen scenario must be complete and have `results/<scenario>/flood_source.nc`.
-Supported new runs capture this compact source from the history-only and
-scenario engine streams. It retains the time and MINI axes and the channel
-depths supplied to that run. Existing runs without the source remain available
-for their other results. Run the operation again to capture it.
+The chosen scenario must be complete and have `<scenario>/flood_source.nc`
+inside the active cache or explicitly exported bundle. Each source comes from
+that scenario's single full-interval ordinary depth output. It preserves the
+simulation's time and MINI axes and selected geometry, without historical-prefix
+stitching. Runs without depth support remain usable for their other results.
 
-The processor writes `results/<scenario>/flood_mask.nc`. Add `--json` for the
-structured processing result. Repeating the same inputs reuses the existing
-product. Use `--replace` to publish a product from changed inputs. Failed or
-cancelled processing leaves any existing product available.
+The processor writes `<scenario>/flood_mask.nc` beside that source. Add `--json`
+for the structured processing result. Repeating the same inputs reuses the
+existing product. Use `--replace` to publish a product from changed inputs.
+Failed or cancelled processing leaves any existing product available.
 
 ## Mask and display
 
@@ -67,4 +67,10 @@ selected hour and the forecast boundary. The display reads the mask independentl
 of the source rasters. Both NetCDF files are included in a shared bundle when
 present at export.
 When the workspace replaces the active run, it retires its old masks and flood
-sources. The attempt manifest retains the input paths and digests for reprocessing.
+sources. The run record retains the input identities and digests for reprocessing.
+
+Readers validate required variables, dimensions, types, coordinate and time units,
+mask ranges, CRS and provenance relationships directly. No application
+schema-version field is emitted or required. Pixel validation remains lazy and
+bounded to requested windows; timeline and coordinate buffers must have exact
+lengths. Mask provenance binds to the authoritative run record.

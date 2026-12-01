@@ -209,10 +209,7 @@ impl Console<'_> {
                         "registered"
                     };
                     self.line(format_args!("{time} | {provider} | {action} {asset}"));
-                    for path in [outcome.retained_source, outcome.native_artifact]
-                        .into_iter()
-                        .flatten()
-                    {
+                    for path in [outcome.native_artifact].into_iter().flatten() {
                         self.line(format_args!("  {}", path.display()));
                     }
                 }
@@ -233,7 +230,7 @@ impl Console<'_> {
         }
         match &key.0 {
             Some(id) => self.line(format_args!("[MGB scenario {id} {stream}] {text}")),
-            None => self.line(format_args!("[MGB history {stream}] {text}")),
+            None => self.line(format_args!("[MGB engine {stream}] {text}")),
         }
     }
 
@@ -283,8 +280,7 @@ impl Console<'_> {
                     let message = match stage {
                         OperationStage::Acquisition => "Acquiring inputs",
                         OperationStage::Preparation => "Preparing operation",
-                        OperationStage::History => "Running shared MGB history",
-                        OperationStage::Scenarios => "Running forecast scenarios",
+                        OperationStage::Scenarios => "Running MGB scenarios",
                         OperationStage::Finalization => "Finalizing run",
                     };
                     self.line(format_args!("{message}"));

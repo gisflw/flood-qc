@@ -69,7 +69,7 @@ pub fn process_workspace_inundation(
                     .gpkg_path
                     .ok_or_else(|| StoreError::Format("Set spatial.mini_layers".into()))?,
             );
-            cache_catchments(&geometry, &hand, &workspace.join("cache/spatial"))?
+            cache_catchments(&geometry, &hand, &workspace.join("work/.spatial"))?
         }
     };
     let run = match run {
@@ -97,28 +97,34 @@ pub fn process_inundation(
 ) -> Result<InundationProcessReport, StoreError> {
     cancelled(control)?;
     let run = request.run.canonicalize()?;
-    let workspace = run.ancestors().nth(3).filter(|workspace| {
-        run.parent()
-            .is_some_and(|parent| parent == run_cache_root(workspace))
+    let workspace = run.parent().filter(|workspace| {
+        run == run_cache_root(workspace) && workspace.join(".cache.lock").is_file()
     });
-    let _operation_lock = workspace
-        .map(crate::app::operation::lock_workspace)
-        .transpose()
-        .map_err(|error| StoreError::Integrity(error.to_string()))?;
-    if let Some(workspace) = workspace
-        && active_run(workspace)
-            .map_err(StoreError::Integrity)?
-            .as_deref()
-            != Some(&run)
-    {
-        return Err(StoreError::Integrity(
-            "inundation target is no longer the active run".into(),
-        ));
+    if let Some(workspace) = workspace {
+        let expected =
+            crate::store::active_experiment_id(workspace).map_err(StoreError::Integrity)?;
+        let _operation = crate::app::operation::lock_workspace(workspace)
+            .map_err(|error| StoreError::Integrity(error.to_string()))?;
+        return crate::store::with_available_run(workspace, &run, true, |root| {
+            if Some(crate::store::read_run_identity(root)?) != expected {
+                return Err("inundation target changed before processing".into());
+            }
+            process_inundation_artifacts(&request, root, control).map_err(|error| error.to_string())
+        })
+        .map_err(StoreError::Integrity);
     }
+    process_inundation_artifacts(&request, &run, control)
+}
+
+fn process_inundation_artifacts(
+    request: &InundationProcessRequest,
+    run: &Path,
+    control: &OperationControl,
+) -> Result<InundationProcessReport, StoreError> {
     validate_scenario_id(&request.scenario)?;
-    let manifest_path = run.join("manifest.json");
+    let manifest_path = crate::store::run_manifest_path(run).map_err(StoreError::Integrity)?;
     let run_manifest_sha256 = digest(&manifest_path)?;
-    let manifest = read_retained_manifest(&run).map_err(StoreError::Schema)?;
+    let manifest = read_retained_manifest(run).map_err(StoreError::Schema)?;
     let scenario_matches = manifest
         .scenarios
         .iter()
@@ -134,7 +140,7 @@ pub fn process_inundation(
             request.scenario
         )));
     }
-    let results = run.join("results");
+    let results = run.to_path_buf();
     let scenario_dir = results.join(&request.scenario);
     if scenario_dir.canonicalize()? != scenario_dir {
         return Err(StoreError::InvalidPath(
@@ -226,11 +232,11 @@ pub fn process_inundation(
                     .run_manifest_sha256
                     .clone_from(&old.provenance.run_manifest_sha256);
                 if old != &candidate
-                    || verify_inundation_run(&run, &request.scenario, &old.provenance).is_err()
+                    || verify_inundation_run(run, &request.scenario, &old.provenance).is_err()
                 {
                     return Ok(None);
                 }
-                mask.validate_payload(&report.path, || cancelled(control))?;
+                mask.validate_payload(|| cancelled(control))?;
                 Ok(Some(old.provenance.clone()))
             });
             if let Ok(Some(_)) = same {
@@ -266,7 +272,7 @@ pub fn process_inundation(
             "reopened flood mask metadata differs from the processed inputs".into(),
         ));
     }
-    mask.validate_payload(&staged, || cancelled(control))?;
+    mask.validate_payload(|| cancelled(control))?;
     drop(mask);
     verify_inputs(&rasters)?;
     stage.publish(&staged, &report.path, replace, || cancelled(control))?;

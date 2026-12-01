@@ -4,7 +4,9 @@ This inventory follows the retained Windows Forms entry point, its visible
 menus, the embedded Quick Start guide, and the tools the menus launch. The
 [source map](vbnet_map.md) indexes the processing code behind those screens.
 The inventory describes the September 2026 source snapshot. Screen behavior
-in the deployed Windows build still needs a live walkthrough.
+in the deployed Windows build still needs a live walkthrough. Source filenames
+and line references below refer to the snapshot and roots indexed in the map,
+not to a required local legacy worktree.
 
 ## What the operator sees first
 
@@ -30,7 +32,8 @@ conventional and telemetric SGB stations, hydropower plants, and water-level
 stations. It fits their extent on startup. The result tools pick a `Mini` from
 the **Rios** layer. A generic Identify click queries vector attributes instead.
 
-[Main window handlers](../../legacy_vbnet/Sistema_de_Previsao_RSH_2025_versao0.99/FONTE_SISTEMA_PREV_RSH_2026_09_02/Telemetria/Form1.vb) · [Menu and toolbar designer](../../legacy_vbnet/Sistema_de_Previsao_RSH_2025_versao0.99/FONTE_SISTEMA_PREV_RSH_2026_09_02/Telemetria/Form1.Designer.vb) · [Quick Start image resource](../../legacy_vbnet/Sistema_de_Previsao_RSH_2025_versao0.99/FONTE_SISTEMA_PREV_RSH_2026_09_02/Telemetria/Form24.resx#L121)
+Source: main window handlers in `Form1.vb`, menus/toolbars in
+`Form1.Designer.vb`, and Quick Start image resource in `Form24.resx`, line 121.
 
 ## The seven forecast steps
 
@@ -42,7 +45,7 @@ post-processing. The forms expose separate actions within each step.
 | Step in **Previsão** | Operator actions and handoff |
 | --- | --- |
 | **1. Chuva Observada** (`Form7`) | Review the station table. Update recent rainfall online, from offline hourly text, or from SOMAR files. View a selected station's pluviogram, export station locations as a shapefile, inspect monthly and last-72-hour availability, run **Verificação** for spatial consistency, or open the hourly editor. Choose the observation interval, mini-basin geometry and IDW options, then interpolate observed rain for MGB. Options include a missing-period notice, text export and updating the internal store with interpolated data. |
-| **2. Chuva Prevista** (`Form21`) | The visible submenu entry is **Dados SINTEGRE ONS (txt)**. The screen also exposes zero rain, already-interpolated text, binary and forecast-grid file paths, plus old/new ECMWF, GEFS and ETA40 ONS choices. Select a forecast source, geometry and interval, adjust daily-to-hourly disaggregation where applicable, and produce model-ready forecast rainfall with optional text output. The forecast-rainfall editor is a separate plugin entry. The existing Rust migration excludes ONS meteorological forecasts. The visible step still has equivalents for supported forecast assets and zero rain. |
+| **2. Chuva Prevista** (`Form21`) | The visible submenu entry is **Dados SINTEGRE ONS (txt)**. The screen also exposes zero rain, already-interpolated text, binary and forecast-grid file paths, plus old/new ECMWF, GEFS and ETA40 ONS choices. Select a forecast source, geometry and interval, adjust daily-to-hourly disaggregation where applicable, and produce model-ready forecast rainfall with optional text output. The forecast-rainfall editor is a separate plugin entry. The Rust application's product scope excludes ONS meteorological forecasts; supported forecast assets and zero rain have their own contracts. |
 | **3. Vento** (`FormWind`) | Open the INMET wind downloader, import speed and direction into the Guaíba and Lagoa dos Patos wind table, review the data, select the start and end hours, and export wind inputs for the model. |
 | **4. Vazão Observada** (`Form3`) | Update recent flow and water levels from online or offline sources, or load both from a directory. Select a station to view a hydrograph or level chart, edit hourly values, inspect monthly and 72-hour availability, or export station locations. Choose an export interval and produce `QOBS.MGB`; individual station text exports are optional. |
 | **5. Operação de Reservatórios** (`Form5`) | Download observed plant flows or update them from local files, a configured directory, or ONS CSV. Inspect a plant hydrograph and monthly availability, edit a point or station series, or export station locations. For the forecast horizon, choose observed-only operation, load a standard schedule or single-column hourly schedule, or use the available linear, logarithmic or exponential extrapolation controls. Set the interval and export reservoir flow substitutions. **Rodar modelo sem UHEs** exports inputs with no reservoir substitutions and closes the form. The Quick Start guide calls out the choice between estimated future plant flows and letting the model compute future flows from observed-only inputs. |
@@ -57,7 +60,8 @@ exports. The 72-hour checks are exposed for rainfall, flow and water level.
 The **Verificação** button in observed rainfall opens the bundled spatial
 consistency tool.
 
-[Form responsibilities and source paths](vbnet_map.md#how-to-use-this-map) · [Quick Start image resource](../../legacy_vbnet/Sistema_de_Previsao_RSH_2025_versao0.99/FONTE_SISTEMA_PREV_RSH_2026_09_02/Telemetria/Form24.resx#L121)
+[Form responsibilities and source paths](vbnet_map.md#how-to-use-this-map).
+The Quick Start image resource is in `Form24.resx`, line 121.
 
 ## Results and handoff
 
@@ -81,7 +85,8 @@ export the result or rainfall series. `Form11` is an older chart form with
 similar controls. The flow-with-threshold command has a handler, but its
 standalone menu entry is explicitly hidden in the designer.
 
-[Result selection and export handlers](../../legacy_vbnet/Sistema_de_Previsao_RSH_2025_versao0.99/FONTE_SISTEMA_PREV_RSH_2026_09_02/Telemetria/Form1.vb#L900) · [Reach result form](../../legacy_vbnet/Sistema_de_Previsao_RSH_2025_versao0.99/FONTE_SISTEMA_PREV_RSH_2026_09_02/Telemetria/Form23.Designer.vb)
+Source: result selection/export handlers in `Form1.vb`, line 900 onward, and
+reach result form in `Form23.Designer.vb`.
 
 ## Plugins and automation
 
@@ -108,7 +113,8 @@ forecast-rain form remain as source references. Their presence does not show
 that they appear in the standalone app. The retained inventory also lists
 executable-only rainfall bulletin tools.
 
-[Form and plugin source index](vbnet_map.md) · [Legacy source gaps](../../legacy_vbnet/references/source_gaps.md)
+[Form and plugin source index](vbnet_map.md). The preserved legacy source tree's
+`references/source_gaps.md` records executable-only and absent source paths.
 
 ## What this suggests for the tabbed desktop
 
@@ -128,14 +134,9 @@ find acquisition, calibration, forecast-rain editing and archive comparison.
 That gives the desktop familiar places to find occasional tools without adding
 extra steps to the forecast sequence.
 
-The current Rust desktop provides Map, Charts and Data, a shared operation
-draft, Prepare, Execute, Run All, Jobs and selected-series exports. It can
-select existing observation replacements and forecast corrections in the draft.
-The underlying source-acceptance, validation, preparation and execution rules
-still belong to the shared library. Live acquisition, wind and reservoir
-forcing, new hot starts, editors, cross-run comparisons, bulletins and
-automation each have separate backend work or product decisions in the
-migration plan. The legacy screens identify where their supported actions
-belong in the desktop workflow.
-
-[Current desktop contract](../docs/contracts/desktop.md) · [Migration status](../docs/migration/summary.md)
+These source screens are historical references for operator tasks and scientific
+intent. They do not prescribe the Rust desktop's layout or establish its current
+capabilities. Current interaction belongs to the
+[desktop contract](../docs/contracts/desktop.md); shared-library behavior belongs
+to the related contracts. Unfinished workspace data work is tracked in the
+[implementation specification](../.dev/changes/workspace-data-and-model-contract.md).

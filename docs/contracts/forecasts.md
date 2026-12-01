@@ -11,7 +11,8 @@ mgb-ops forecast normalize --workspace /region --source /region/downloads/ifs.gr
 Use `ecmwf` with `ifs` or `noaa` with `gfs`, product `fc`. The cycle
 uses whole seconds in UTC. Workspace and source arguments resolve from the
 invocation directory. Registration stores the normalized NetCDF under
-`assets/forecasts/`, beside lightweight metadata. Use
+`assets/objects/forecast/<asset-id>.nc`; typed rows in
+`assets/registry.sqlite` retain identity, coverage and source provenance. Use
 [forecast acquisition](acquisition.md#forecast-acquisition) to fetch provider
 cycles directly.
 
@@ -30,43 +31,28 @@ coordinates. Cropping retains cells whose footprints touch the requested bounds.
 Canonical labels use the operation timezone; source cycle remains UTC. Local
 axes crossing timezone-offset changes remain unsupported.
 
-Terrio at the qualified revision owns GRIB/NetCDF I/O, with CCSDS and NetCDF/HDF5
-features and no GDAL dependency. The adapter additionally checks raw GRIB2 grid
-sections because the driver otherwise pads/crops later fields to the first grid.
+Terrio owns GRIB decoding, including CCSDS packing. Store owns canonical
+NetCDF-4 I/O through the shared Rust HDF5 dependency. The adapter additionally
+checks raw GRIB2 grid sections because the driver otherwise pads/crops later
+fields to the first grid.
 Changed grids, malformed messages and unsupported multi-field messages fail.
 
-Logical identity uses provider, model, product, cycle, physical grid and operation
-timezone. Equivalent normalized values reuse one asset across source formats;
-requested crop metadata remains provenance. Revised values require a forced
-refresh.
+A forecast version identifies provider, model, product, UTC cycle, physical
+grid, operation timezone and source identity. Its immutable ID includes a digest;
+the catalog resolves its [descriptive filename](workspace.md#operating-layout).
+Repeated registration of the same version reuses it after verification; revised
+source data creates a new version and leaves prior versions available. Selection
+of a product and cycle uses the newest registered matching version.
 
-Folder discovery reads metadata for provider, model, product, cycle, coverage, and
-the retained file locations. Operators select forecasts by those labels.
-Working grids and basin forcing belong to their preparation or run.
-Ordered edits are [scenario parameters](operations.md#scenarios);
-the operation manifest retains their values and base identities.
+Canonical files are flat, with no per-file directory or metadata document.
+Acquired provider payloads are temporary. Their source identity, checksum, byte
+length and normalization settings remain in the catalog after download removal;
+user-supplied import files remain untouched. Reuse verifies the canonical file.
 
-| Asset metadata | Purpose |
-| --- | --- |
-| Provider, model, product, UTC cycle | Operator selection and source-cycle provenance |
-| Physical grid and operation timezone | Logical asset identity alongside provider labels and cycle |
-| Valid interval coverage | Decide whether a base covers the requested forecast window |
-| Normalized artifact path, byte length and SHA-256 | Verify the canonical NetCDF used by preparation |
-| Source format, identity, retained path and digest | Retain source provenance independently of normalized-grid reuse |
-| Normalization settings and crop metadata | Explain how the native canonical values were produced |
-
-```text
-assets/forecasts/<asset-id>/
-├── metadata.json               Discovery, identity, coverage and integrity
-├── native.nc                   Normalized native intervals and grid
-└── ...                         Retained source payload where present
-```
-
-The tree illustrates the payload roles; a forced refresh can publish different
-retained filenames through the metadata. Readers follow the recorded paths.
-Reuse validates the normalized artifact and works after the original download
-is removed. Derived scenario grids belong to preparations and results, outside
-the acquired asset catalog.
+Derived scenario grids belong to disposable preparation and the active cache.
+Ordered edits are [scenario parameters](operations.md#scenarios); the sole run
+record in `runs/<id>.toml` retains their values and selected immutable identities.
+Portable exports include the selected catalog rows and canonical payloads.
 
 ## Pure preparation
 
@@ -79,10 +65,11 @@ The pure analysis layer has no provider or filesystem access.
 without a provider artifact. It does not insert a catalog asset.
 
 NetCDF stores unpacked f64 mm values, u8 validity masks, explicit coordinate and
-interval-bound arrays, integer mini IDs, schema/provenance metadata and operation
+interval-bound arrays, integer mini IDs, scientific provenance and operation
 timezone. Invalid rainfall payloads serialize as NaN with mask zero; valid zero
 remains distinct. Time is i64 seconds from a recorded local origin, without a UTC
-suffix. Readers validate values, masks, coordinate metadata, dimensions and schema.
+suffix. Readers validate values, masks, coordinate metadata, dimensions, types, units and scientific relationships. No application schema-version
+attribute is emitted or required.
 Scenario NetCDF materializations are disposable; the working-grid footprint stays fixed.
 
 Linux is the qualification platform for saved normalization and forecast

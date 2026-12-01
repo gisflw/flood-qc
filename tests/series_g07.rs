@@ -33,7 +33,7 @@ fn fixture() -> (ResultSeries, Vec<MiniTopology>, HourlyWindow) {
         precipitation_valid: vec![true; 4],
         flow: vec![0.; 4],
         flow_valid: vec![true; 4],
-        raw_level_cm: vec![0; 4],
+        raw_level_m: vec![0.; 4],
         raw_level_valid: vec![true; 4],
         provenance,
     };
@@ -83,14 +83,14 @@ fn canonical_comparisons_are_isolated_and_csv_is_atomic() {
     use std::fs;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("run");
-    fs::create_dir_all(root.join("results/good")).unwrap();
+    fs::create_dir_all(root.join("good")).unwrap();
     let (mut basin, _, window) = fixture();
     let provenance = Provenance {
         source_ids: vec!["input".into()],
         processing: serde_json::json!({"reference_time":"2026-01-01T01:00:00", "engine_sha256":"a".repeat(64), "snapshot_sha256":"b".repeat(64)}),
     };
     basin.provenance = provenance.clone();
-    basin.raw_level_cm[0] = -2;
+    basin.raw_level_m[0] = -0.02;
     let station = StationResults {
         timeline: basin.timeline.clone(),
         time_segment: basin.time_segment.clone(),
@@ -101,10 +101,10 @@ fn canonical_comparisons_are_isolated_and_csv_is_atomic() {
         level_valid: vec![true; 4],
         provenance,
     };
-    write_result_series(&root.join("results/good/basin.nc"), &basin).unwrap();
-    write_station_results(&root.join("results/good/station.nc"), &station).unwrap();
+    write_result_series(&root.join("good/simulation.nc"), &basin).unwrap();
+    write_station_results(&root.join("good/station.nc"), &station).unwrap();
     for id in ["reference", "offset", "mini", "coordinates"] {
-        fs::create_dir_all(root.join("results").join(id)).unwrap();
+        fs::create_dir_all(root.join(id)).unwrap();
         let mut other_basin = basin.clone();
         let mut other_station = station.clone();
         match id {
@@ -120,16 +120,8 @@ fn canonical_comparisons_are_isolated_and_csv_is_atomic() {
             "coordinates" => other_basin.basins.longitudes[0] = 5.,
             _ => unreachable!(),
         }
-        write_result_series(
-            &root.join("results").join(id).join("basin.nc"),
-            &other_basin,
-        )
-        .unwrap();
-        write_station_results(
-            &root.join("results").join(id).join("station.nc"),
-            &other_station,
-        )
-        .unwrap();
+        write_result_series(&root.join(id).join("simulation.nc"), &other_basin).unwrap();
+        write_station_results(&root.join(id).join("station.nc"), &other_station).unwrap();
     }
     let record = |id: &str| ScenarioRecord {
         id: id.into(),
@@ -141,14 +133,12 @@ fn canonical_comparisons_are_isolated_and_csv_is_atomic() {
         error: None,
         stdout: None,
         stderr: None,
-        basin_result: None,
-        station_result: None,
+        simulation_result: None,
     };
-    let manifest = OperationManifest {
-        schema_version: 1,
+    let mut manifest = OperationManifest {
         preparation_sha256: None,
         state: "completed".into(),
-        recipe: serde_json::Value::Null,
+        recipe: toml::from_str(include_str!("fixtures/recipe.toml")).unwrap(),
         inputs: vec![],
         scenarios: ["good", "bad", "reference", "offset", "mini", "coordinates"]
             .iter()
@@ -158,11 +148,31 @@ fn canonical_comparisons_are_isolated_and_csv_is_atomic() {
         finished_at: None,
         error: None,
     };
-    fs::write(
-        root.join("manifest.json"),
-        serde_json::to_vec(&manifest).unwrap(),
-    )
-    .unwrap();
+    manifest.recipe.offsets = vec![
+        mgb_ops::StationOffset {
+            station_id: "A,é".into(),
+            mini_id: 1,
+            offset_m: 0.,
+        },
+        mgb_ops::StationOffset {
+            station_id: "002".into(),
+            mini_id: 2,
+            offset_m: 0.1,
+        },
+    ];
+    for id in ["offset", "mini"] {
+        let mut child = manifest.recipe.clone();
+        if id == "offset" {
+            child.offsets[0].offset_m = 1.;
+        } else {
+            child.offsets[0].mini_id = 2;
+        }
+        manifest
+            .recipe
+            .scenario_inputs
+            .insert(id.into(), Box::new(child));
+    }
+    mgb_ops::store::write_run_manifest(&root, &manifest).unwrap();
     let selection = |scenario: &str| SeriesSelection::Model {
         root: root.clone(),
         scenario_id: scenario.into(),
@@ -177,7 +187,7 @@ fn canonical_comparisons_are_isolated_and_csv_is_atomic() {
     let report = query_series(&request).unwrap();
     assert_eq!(report.series.len(), 1);
     assert_eq!(report.findings.len(), 1);
-    assert_eq!(report.series[0].points[0].value, Some(-1.));
+    assert_eq!(report.series[0].points[0].value, Some(-2.));
     request.selections = ["good", "reference", "offset", "mini", "coordinates", "bad"]
         .iter()
         .map(|id| selection(id))
@@ -222,7 +232,7 @@ fn canonical_comparisons_are_isolated_and_csv_is_atomic() {
     let mut csv = csv::Reader::from_path(&destination).unwrap();
     let rows: Vec<_> = csv.records().map(Result::unwrap).collect();
     assert_eq!(&rows[0][3], "A,é");
-    assert_eq!(&rows[0][10], "-1");
+    assert_eq!(&rows[0][10], "-2");
     assert_eq!(&rows[1][10], "0");
 
     use mgb_ops::app::{export_comparison_csv, query_comparison};
@@ -289,7 +299,7 @@ fn canonical_comparisons_are_isolated_and_csv_is_atomic() {
             .iter()
             .map(|s| s.points[0].value)
             .collect::<Vec<_>>(),
-        [Some(10.), Some(20.), Some(19.)],
+        [Some(10.), Some(-10.), Some(19.)],
     );
     assert_eq!(report.series[1].series_kind, "model_station_level");
     export_comparison_csv(&report, Some("002"), &destination).unwrap();
@@ -312,14 +322,19 @@ fn canonical_comparisons_are_isolated_and_csv_is_atomic() {
     comparison.location = Location::Mini(1);
     comparison.selections.push(selection("bad"));
     let report = query_comparison(&comparison, "002").unwrap();
-    assert_eq!(report.findings[0].selection_index, 3);
+    assert_eq!(
+        report
+            .findings
+            .iter()
+            .map(|f| f.selection_index)
+            .collect::<Vec<_>>(),
+        [1, 3]
+    );
     assert_eq!(report.series[0].points[0].value, Some(2.));
-    assert_eq!(report.series[1].series_kind, "model_raw_level");
-    assert_eq!(report.series[1].points[0].value, Some(-2.));
-    assert_eq!(report.series[2].points[0].value, Some(19.));
+    assert_eq!(report.series[1].points[0].value, Some(19.));
 
-    // A corrupt station result must leave the model rainfall and recorded station observations usable.
-    fs::write(root.join("results/good/station.nc"), "corrupt").unwrap();
+    // An unused station-product file cannot change canonical simulation queries.
+    fs::write(root.join("good/station.nc"), "corrupt").unwrap();
     let report = query_comparison(&comparison, "002").unwrap();
     assert_eq!(
         report
@@ -716,7 +731,7 @@ fn spatial_missing_zero_and_overflow_are_distinct() {
     result.precipitation_valid = vec![true; 2];
     result.flow = vec![0.; 2];
     result.flow_valid = vec![true; 2];
-    result.raw_level_cm = vec![0; 2];
+    result.raw_level_m = vec![0.; 2];
     result.raw_level_valid = vec![true; 2];
     let missing = accumulated_rain(&result, &topology, 2, true, &window).unwrap();
     assert_eq!(missing.mean_mm, None);
