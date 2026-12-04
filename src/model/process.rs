@@ -76,10 +76,8 @@ impl LogReaders {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct EngineEnvironment {
-    #[serde(rename = "MGB_INPUT_DIR")]
-    pub input: PathBuf,
-    #[serde(rename = "MGB_OUTPUT_DIR")]
-    pub output: PathBuf,
+    #[serde(rename = "MGB_NONINTERACTIVE")]
+    pub noninteractive: String,
     #[serde(rename = "OMP_NUM_THREADS")]
     pub omp_threads: String,
 }
@@ -112,6 +110,8 @@ fn run_engine_inner(
         || !plan.input.is_absolute()
         || !plan.output.is_absolute()
         || !plan.logs.is_absolute()
+        || plan.input != plan.cwd.join("input")
+        || plan.output != plan.cwd.join("output")
     {
         return Err("invalid engine plan".into());
     }
@@ -139,8 +139,8 @@ fn run_engine_inner(
     let child = Command::new(&plan.executable)
         .current_dir(&plan.cwd)
         .env_clear()
-        .env("MGB_INPUT_DIR", &plan.input)
-        .env("MGB_OUTPUT_DIR", &plan.output)
+        .env("MGB_NONINTERACTIVE", "1")
+        .stdin(Stdio::null())
         .env("OMP_NUM_THREADS", plan.omp_threads.to_string())
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr))
@@ -200,8 +200,7 @@ fn run_engine_inner(
     let outcome = ProcessOutcome {
         command: vec![plan.executable.clone()],
         environment: EngineEnvironment {
-            input: plan.input.clone(),
-            output: plan.output.clone(),
+            noninteractive: "1".into(),
             omp_threads: plan.omp_threads.to_string(),
         },
         executable: plan.executable.clone(),
@@ -264,15 +263,15 @@ mod tests {
         let executable = root.join("engine");
         fs::write(
             &executable,
-            "#!/bin/sh\necho $$ > \"$MGB_OUTPUT_DIR/pid\"\nexec /bin/sleep 30\n",
+            "#!/bin/sh\necho $$ > \"output/pid\"\nexec /bin/sleep 30\n",
         )
         .unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
         let plan = EnginePlan {
-            definition: super::super::regional().clone(),
+            definition: super::super::river().clone(),
             executable,
             cwd: root.clone(),
-            input: root.clone(),
+            input: root.join("input"),
             output: root.join("output"),
             logs: root.join("logs"),
             omp_threads: 1,

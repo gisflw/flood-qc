@@ -105,7 +105,7 @@ pub enum SoilEdit {
     Class {
         watershed: usize,
         class: usize,
-        values: [f64; 7],
+        values: [f64; 8],
     },
     Coefficients {
         watershed: usize,
@@ -246,7 +246,7 @@ pub fn validate_selected_calibration(
     geometry: Option<&Path>,
     soil: Option<&Path>,
 ) -> Result<(), String> {
-    crate::model::validate_calibration(crate::model::regional(), baseline_input, geometry, soil)
+    crate::model::validate_calibration(crate::model::river(), baseline_input, geometry, soil)
 }
 
 #[cfg(test)]

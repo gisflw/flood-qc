@@ -1,5 +1,5 @@
 pub fn engine_geometry_file(input_folder: &std::path::Path) -> std::path::PathBuf {
-    input_folder.join(&crate::model::regional().geometry)
+    input_folder.join(&crate::model::river().geometry)
 }
 use std::{fs, path::Path};
 

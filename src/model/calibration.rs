@@ -109,3 +109,69 @@ pub(crate) fn install_calibration(
     }
     Ok(())
 }
+
+/// Fixed-field modern parameter files preserve all eight soil values, including Kinf.
+pub(super) fn validate_modern_parameters(
+    input: &Path,
+    files: &super::EngineDefinition,
+    cfg: &super::configuration::Configuration,
+) -> Result<(), String> {
+    let soil = read_bytes(&input.join(&files.soil))?;
+    let classes = soil::baseline_classes(&soil, cfg.model.hru_count)?;
+    let soil = SoilFile::parse(soil, cfg.model.subbasin_count, &classes)?;
+    let geometry =
+        std::fs::read_to_string(input.join(&files.geometry)).map_err(|e| e.to_string())?;
+    for row in geometry.lines().skip(1).filter(|s| !s.trim().is_empty()) {
+        let f: Vec<_> = row.split_whitespace().collect();
+        let sub = f
+            .get(4)
+            .and_then(|s| s.parse::<usize>().ok())
+            .ok_or("invalid geometry subbasin")?;
+        if sub < cfg.model.first_subbasin || sub > cfg.model.last_subbasin {
+            continue;
+        }
+        for (hru, values) in soil.watersheds()[sub - 1].classes.iter().enumerate() {
+            let percent = f
+                .get(17 + hru)
+                .and_then(|s| s.parse::<f64>().ok())
+                .ok_or("missing geometry HRU")?;
+            if values[0] > 0.001 && percent >= 0.0001 && !(0.0 < values[6] && values[6] < 1.0) {
+                return Err("modern soil WC must be in (0,1) for active soil HRUs".into());
+            }
+        }
+    }
+    let bytes = read_bytes(&input.join(&files.vegetation))?;
+    let text =
+        std::str::from_utf8(&bytes).map_err(|_| "vegetation.par must be ASCII fixed-field data")?;
+    let mut rows = text.lines();
+    for _ in 0..cfg.model.climate_region_count {
+        for block in 0..4 {
+            for _ in 0..if block == 0 { 4 } else { 2 } {
+                rows.next().ok_or("missing vegetation header")?;
+            }
+            for _ in 0..cfg.model.hru_count {
+                let row = rows.next().ok_or("missing vegetation HRU")?.as_bytes();
+                if row.len() < 70 {
+                    return Err("vegetation requires A10 plus twelve F5.2 monthly fields".into());
+                }
+                for value in row[10..70].chunks_exact(5) {
+                    let value = std::str::from_utf8(value)
+                        .map_err(|_| "invalid vegetation field")?
+                        .trim()
+                        .parse::<f64>()
+                        .map_err(|_| "invalid vegetation field")?;
+                    if !value.is_finite() || value < 0.0 {
+                        return Err(
+                            "vegetation parameters must be finite and nonnegative absolute values"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if rows.any(|s| !s.trim().is_empty()) {
+        return Err("unexpected vegetation records".into());
+    }
+    Ok(())
+}

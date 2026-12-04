@@ -21,10 +21,8 @@ impl InundationStages {
             .collect();
         let mut above_z0 = Vec::with_capacity(depth_m.len());
         for depth in depth_m.chunks_exact(channel_depth_m.len()) {
-            for ((depth, channel_depth), range) in
-                depth.iter().zip(channel_depth_m).zip(&mut ranges)
-            {
-                let stage = depth - channel_depth;
+            for (depth, range) in depth.iter().zip(&mut ranges) {
+                let stage = *depth;
                 if stage.is_finite() {
                     range.min = range.min.min(stage);
                     range.max = range.max.max(stage);

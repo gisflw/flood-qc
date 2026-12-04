@@ -3,14 +3,15 @@ use crate::store::{HydrologicClass, SoilWatershed};
 use std::{collections::HashSet, io::Write, ops::Range};
 
 const HEADER: &[u8] = b"       use      Wm       b    Kbas    Kint      XL     CAP      Wc";
-const CLASS_FIELDS: [(Range<usize>, usize); 7] = [
+const CLASS_FIELDS: [(Range<usize>, usize); 8] = [
     (10..18, 1),
     (18..26, 2),
     (26..34, 2),
     (34..42, 2),
     (42..50, 2),
     (50..58, 2),
-    (58..66, 2),
+    (58..66, 3),
+    (66..74, 3),
 ];
 const COEFFICIENTS: [(&str, usize, usize); 4] = [
     ("CS", 1, 2),
@@ -138,7 +139,7 @@ impl SoilFile {
             let mut classes = Vec::new();
             for name in names {
                 let (range, row) = read()?;
-                if row.len() < 66 || !row[66..].iter().all(|byte| *byte == b' ') {
+                if row.len() < 74 || !row[74..].iter().all(|byte| *byte == b' ') {
                     return Err(format!("invalid soil class record for Watershed {id}"));
                 }
                 let name = name.as_ref();
@@ -147,7 +148,7 @@ impl SoilFile {
                         "expected hydrologic class {name} in Watershed {id}"
                     ));
                 }
-                let mut fields = [0.0; 7];
+                let mut fields = [0.0; 8];
                 for ((range, _), field) in CLASS_FIELDS.iter().zip(&mut fields) {
                     *field = soil_number(&row[range.clone()], 3)
                         .map_err(|e| format!("Watershed {id}, {name}: {e}"))?;
@@ -196,7 +197,7 @@ impl SoilFile {
 
     pub(crate) fn create(count: usize, names: &[impl AsRef<str>]) -> Result<Self, String> {
         let mut bytes = Vec::new();
-        let bytes_per_watershed = 176 + 68 * names.len();
+        let bytes_per_watershed = 176 + 76 * names.len();
         if count > 64 * 1024 * 1024 / bytes_per_watershed {
             return Err(
                 "new soil calibration would exceed 64 MiB; check the largest geometry Sub value"
@@ -209,7 +210,7 @@ impl SoilFile {
             bytes.extend_from_slice(b"\r\n");
             for name in names {
                 write!(bytes, "{:<10}{:>8}", name.as_ref(), "0.0").unwrap();
-                for _ in 1..7 {
+                for _ in 1..8 {
                     write!(bytes, "{:>8}", "0.00").unwrap();
                 }
                 bytes.extend_from_slice(b"\r\n");

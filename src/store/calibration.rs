@@ -37,7 +37,7 @@ pub struct HydrologicClass {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SoilWatershed {
     pub id: usize,
-    pub classes: Vec<[f64; 7]>,
+    pub classes: Vec<[f64; 8]>,
     pub coefficients: [f64; 4],
 }
 

@@ -441,7 +441,7 @@ fn capture_sources(
         store
             .read_selection_with_stations(
                 &selection,
-                &accepted.historical,
+                &super::additional::observation_axis(accepted),
                 if replacements.is_some() {
                     &[]
                 } else {
@@ -1225,16 +1225,22 @@ pub(super) fn materialize_input_root(
         (ObservationInputs::default(), Vec::new())
     } else {
         store
-            .read_selection_with_stations(&selection, &accepted.historical, &[], &extra_stations)
+            .read_selection_with_stations(
+                &selection,
+                &super::additional::observation_axis(&accepted),
+                &[],
+                &extra_stations,
+            )
             .map_err(|e| source_error(&doc.observed.path, e))?
     };
     let source_replacements = recipe.registered_replacements.clone();
     inputs.replacements = recipe.replacement_values.clone();
     let selected = recipe.selected_series.clone();
     inputs.series.retain(|series| {
-        selected
-            .iter()
-            .any(|chosen| chosen.series_id == series.series_id)
+        series.variable != "rain"
+            || selected
+                .iter()
+                .any(|chosen| chosen.series_id == series.series_id)
     });
     inputs.samples.retain(|sample| {
         inputs

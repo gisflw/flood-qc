@@ -76,11 +76,12 @@ pub use self::map::{
 mod draft;
 pub use self::draft::{read_draft, write_atomic, write_draft, write_new_atomic};
 mod forcing;
-pub(crate) use self::forcing::whole_hour;
+pub(crate) use self::forcing::river_id;
 pub use self::forcing::{
-    ForcingSelections, ObservedFlowMapping, PreparedAdditionalForcing, ReleaseExtrapolation,
-    ReleaseExtrapolationMethod, ReservoirMapping, ReservoirScheduleSample, ReservoirSchedules,
-    WindMapping, WindObservations, WindSample, WindVector, read_reservoir_schedules,
+    ForcingSelections, OutletFallback, PreparedAdditionalForcing, PreparedSite, PreparedWind,
+    ReleaseExtrapolation, ReleaseExtrapolationMethod, ReservoirScheduleSample, ReservoirSchedules,
+    RiverQuantity, RiverRole, RiverSample, RiverSampling, RiverSite, RiverSource, WindMapping,
+    WindMissingPolicy, WindObservations, WindSample, WindVector, read_reservoir_schedules,
     read_wind_observations, write_reservoir_schedules, write_wind_observations,
 };
 mod calibration;

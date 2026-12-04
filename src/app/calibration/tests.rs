@@ -251,7 +251,7 @@ fn soil_validates_dense_blocks_and_supports_copy_and_staging() {
         })
         .is_err()
     );
-    assert_eq!(soil.watersheds()[1].classes, [[0.0; 7], [0.0; 7]]);
+    assert_eq!(soil.watersheds()[1].classes, [[0.0; 8], [0.0; 8]]);
     assert_eq!(soil.watersheds()[1].coefficients, [0.0; 4]);
     assert_eq!(
         soil.edit(SoilEdit::Class {
@@ -322,7 +322,7 @@ fn soil_validates_dense_blocks_and_supports_copy_and_staging() {
     assert!(SoilCalibration::read(&bad, &geom, &hrc).is_err());
     assert!(
         crate::model::install_calibration(
-            crate::model::regional(),
+            crate::model::river(),
             dir.path(),
             Some(&selected_geom),
             Some(&bad)
@@ -339,7 +339,7 @@ fn soil_validates_dense_blocks_and_supports_copy_and_staging() {
     assert!(validate_selected_calibration(dir.path(), Some(&bad_geometry), None).is_err());
 
     crate::model::install_calibration(
-        crate::model::regional(),
+        crate::model::river(),
         dir.path(),
         Some(&selected_geom),
         Some(&selected_soil),
@@ -351,7 +351,7 @@ fn soil_validates_dense_blocks_and_supports_copy_and_staging() {
     }
     assert_eq!(fs::read(&baseline_soil).unwrap(), bytes);
     crate::model::install_calibration(
-        crate::model::regional(),
+        crate::model::river(),
         &dir.path().join("absent"),
         None,
         None,

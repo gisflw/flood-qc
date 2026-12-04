@@ -377,10 +377,16 @@ pub(super) fn validate_document(
         && let Some(value) = &state.save_at
     {
         let at = timestamp("hot_start.save_at", value)?;
-        if at.date() <= hfirst.date() || at > hlast || at.hour() < hfirst.hour() {
+        let final_end = document
+            .forecast_last_end
+            .as_deref()
+            .map(|s| timestamp("forecast_last_end", s))
+            .transpose()?
+            .unwrap_or(hlast);
+        if at < hfirst - chrono::Duration::hours(1) || at > final_end {
             return Err(invalid(
                 "hot_start.save_at",
-                "RS state save requires a later history date and an hour at or after the first simulation hour",
+                "state save must fall on a scenario interval boundary",
             ));
         }
     }
@@ -391,9 +397,9 @@ pub(super) fn validate_document(
             .map_err(|e| invalid("forcing.mappings", e.to_string()))?;
         if forcing
             .mappings
-            .reservoirs
+            .sites
             .iter()
-            .any(|item| item.schedule_id.is_some())
+            .any(|item| matches!(item.source, crate::store::RiverSource::Schedule { .. }))
             != forcing.reservoir_schedules.is_some()
             || forcing.mappings.wind.is_empty() == forcing.wind_observations.is_some()
         {

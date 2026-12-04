@@ -446,7 +446,9 @@ fn validate_recipe(
             return Err("recipe differs from retained request".into());
         }
     }
-    for name in crate::model::definition(&document.engine.definition)?.required_inputs() {
+    for name in crate::model::definition(&document.engine.definition)?
+        .selected_inputs(&root.join("baseline/Input"))?
+    {
         let path = Path::new("baseline/Input").join(name);
         if !root.join(&path).is_file() {
             return Err(format!("missing selected engine input {}", path.display()));
@@ -630,11 +632,8 @@ fn prepare_worker(
     let files = crate::model::definition(&recipe.document.engine.definition)?;
     let worker = root.join(".engine").join(scenario);
     fs::create_dir_all(&worker).map_err(|e| e.to_string())?;
-    let input = worker.join("Input");
+    let input = worker.join("input");
     stage_working_inputs(&snapshot.join("baseline/Input"), &input)?;
-    for alias in &files.geometry_aliases {
-        crate::store::copy_staged_tree(&input.join(&files.geometry), &input.join(alias))?;
-    }
     let forcing = read_basin_forcing(&snapshot.join("forcing").join(format!("{scenario}.nc")))
         .map_err(|e| e.to_string())?;
     let total = recipe
@@ -658,26 +657,20 @@ fn prepare_worker(
             crate::store::read_draft(&additional)?;
         crate::model::write_additional_forcing(files, &input, &selected)?;
     }
-    // This executable unconditionally reads DATA.hot. An instruction beyond
-    // the worker's axis explicitly requests no save during this execution.
-    let requested = hot_save_time(&recipe.document)?;
-    let save_at = requested
-        .or_else(|| {
-            forcing
-                .timeline
-                .bounds
-                .last()?
-                .end
-                .checked_add_signed(chrono::Duration::hours(1))
-        })
-        .ok_or("state-save instruction exceeds the supported calendar")?;
-    crate::model::write_hot_save_request(files, &input, save_at)?;
+    crate::model::configure_run(
+        files,
+        &input,
+        recipe.omp_threads,
+        recipe.document.routing,
+        hot_save_time(&recipe.document)?,
+    )?;
+    fs::create_dir_all(worker.join("hotstart")).map_err(|e| e.to_string())?;
     Ok(EnginePlan {
         definition: files.clone(),
         executable: snapshot.join(crate::store::PREPARED_ENGINE),
         cwd: worker.clone(),
         input,
-        output: worker.join("Output"),
+        output: worker.join("output"),
         logs: worker.join("logs"),
         omp_threads: recipe.omp_threads,
         time_zone: recipe.document.time_zone.clone(),
@@ -1323,7 +1316,7 @@ fn run_scenario(
             let state = plan.cwd.join("state");
             crate::model::package_hot_start(
                 &plan.definition,
-                &plan.output,
+                &plan.cwd.join("hotstart"),
                 &state,
                 at,
                 forcing.basins.mini_ids.len(),
@@ -1353,7 +1346,6 @@ fn run_scenario(
         let mut hashes = String::new();
         for path in [
             plan.input.join(&plan.definition.controls),
-            plan.input.join(&plan.definition.startup_controls),
             plan.input.join(&plan.definition.rainfall),
             plan.input.join(&plan.definition.geometry),
             snapshot.join(crate::store::PREPARED_ENGINE),
@@ -1380,13 +1372,16 @@ fn run_scenario(
                 .into(),
         );
         processing.insert("snapshot_sha256".into(), snapshot_hash.into());
+        processing.insert(
+            "engine_source_commit".into(),
+            plan.definition.source_commit.clone().into(),
+        );
         if snapshot.join("forcing/additional.toml").is_file()
             || recipe.document.calibration.is_some()
         {
             let mut selected = serde_json::Map::new();
             for name in [
-                plan.definition.observed_flow.as_str(),
-                &plan.definition.reservoir_flow,
+                plan.definition.boundaries.as_str(),
                 &plan.definition.wind,
                 &plan.definition.geometry,
                 &plan.definition.soil,
@@ -1525,7 +1520,7 @@ fn read_trial_artifacts(root: &Path) -> Result<TrialCache, OperationError> {
                     "state provenance differs from its completed scenario",
                 ));
             }
-            if record.files.len() != 6 {
+            if record.files.len() < 2 {
                 return Err(store_error(root, "invalid state file membership"));
             }
             crate::store::verify_inputs(&state, &record.files)

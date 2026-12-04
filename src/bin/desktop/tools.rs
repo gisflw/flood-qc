@@ -313,7 +313,7 @@ struct SoilFields {
     class: usize,
     target: usize,
     selection: Option<(usize, usize)>,
-    parameters: [f64; 7],
+    parameters: [f64; 8],
     coefficients: [f64; 4],
 }
 
@@ -324,7 +324,7 @@ impl Default for SoilFields {
             class: 1,
             target: 1,
             selection: None,
-            parameters: [0.0; 7],
+            parameters: [0.0; 8],
             coefficients: [0.0; 4],
         }
     }
@@ -363,7 +363,7 @@ impl SoilFields {
         }
         numeric_fields(
             ui,
-            ["Wm", "b", "Kbas", "Kint", "XL", "CAP", "Wc"],
+            ["Wm", "b", "Kbas", "Kint", "XL", "CAP", "Wc", "Kinf"],
             &mut self.parameters,
         );
         if ui

@@ -32,10 +32,7 @@ impl FloodSource {
             || times.checked_mul(minis) != Some(self.depth_m.len())
             || self.channel_depth_m.len() != minis
             || self.mini_ids.iter().any(|id| *id <= 0 || !seen.insert(id))
-            || self
-                .depth_m
-                .iter()
-                .any(|value| !value.is_finite() || *value < 0.0)
+            || self.depth_m.iter().any(|value| !value.is_finite())
             || self
                 .channel_depth_m
                 .iter()
@@ -64,7 +61,11 @@ fn write_source(path: &Path, source: &FloodSource) -> Result<(), StoreError> {
         attributes(vec![]),
     )?;
     for (name, dims, values) in [
-        ("depth", &["time", "basin"][..], &source.depth_m),
+        (
+            "hand_relative_level",
+            &["time", "basin"][..],
+            &source.depth_m,
+        ),
         ("channel_depth", &["basin"][..], &source.channel_depth_m),
     ] {
         add(
@@ -118,12 +119,17 @@ pub(crate) fn read_flood_source(path: &Path) -> Result<FloodSource, StoreError> 
     let (dataset, timeline, provenance) = open(path, "flood_source", "m")?;
     let historical_count = usize::try_from(scalar_attr::<i64>(&dataset.attr("historical_count")?)?)
         .map_err(|_| StoreError::Schema("invalid flood source historical count".into()))?;
-    check_coordinate(&dataset, "depth", "m")?;
+    check_coordinate(&dataset, "hand_relative_level", "m")?;
     check_coordinate(&dataset, "channel_depth", "m")?;
     let source = FloodSource {
         timeline,
         mini_ids: ints(array(&dataset, "mini_id", DataType::I64, &["basin"])?)?,
-        depth_m: float32(array(&dataset, "depth", DataType::F32, &["time", "basin"])?)?,
+        depth_m: float32(array(
+            &dataset,
+            "hand_relative_level",
+            DataType::F32,
+            &["time", "basin"],
+        )?)?,
         channel_depth_m: float32(array(&dataset, "channel_depth", DataType::F32, &["basin"])?)?,
         historical_count,
         provenance,

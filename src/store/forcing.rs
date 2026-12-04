@@ -1,47 +1,78 @@
 use super::{IntervalAxis, ValueError};
 use chrono::{Duration, NaiveDateTime, TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, HashSet},
-    path::Path,
-};
+use std::{collections::HashSet, path::Path};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ForcingSelections {
-    pub qobs: Vec<ObservedFlowMapping>,
-    pub reservoirs: Vec<ReservoirMapping>,
+    pub sites: Vec<RiverSite>,
     pub wind: Vec<WindMapping>,
-    pub disable_reservoirs: bool,
-    #[serde(default)]
-    pub missing_qobs: bool,
-    #[serde(default)]
-    pub missing_wind: bool,
 }
-
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiverRole {
+    Local,
+    Outlet,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiverQuantity {
+    Flow,
+    Stage,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiverSampling {
+    Instantaneous,
+    Interpolated,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RiverSource {
+    Observed {
+        series_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stage_offset_m: Option<f64>,
+    },
+    Schedule {
+        series_id: String,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OutletFallback {
+    Bankfull { offset_m: f64 },
+    Slope { metres_per_km: f64 },
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ObservedFlowMapping {
+pub struct RiverSite {
+    pub id: String,
     pub mini_id: i64,
-    pub series_id: String,
+    pub role: RiverRole,
+    pub quantity: RiverQuantity,
+    pub sampling: RiverSampling,
+    pub response_seconds: f64,
+    pub kp: f64,
+    pub source: RiverSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<OutletFallback>,
 }
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReservoirMapping {
-    pub mini_id: i64,
-    pub observed_series_id: Option<String>,
-    pub schedule_id: Option<String>,
-    pub extrapolation: Option<ReleaseExtrapolation>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindMissingPolicy {
+    Reject,
 }
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindMapping {
-    pub block: usize,
+    pub catchments: Vec<i64>,
     pub series_id: String,
+    pub river_azimuth_degrees: f64,
+    pub stress_coefficient: f64,
+    pub missing_policy: WindMissingPolicy,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseExtrapolationMethod {
@@ -209,69 +240,99 @@ pub fn read_wind_observations(path: &Path) -> Result<WindObservations, ValueErro
     Ok(wind)
 }
 
-impl ForcingSelections {
+pub(crate) fn river_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+}
+impl RiverSite {
     pub fn validate(&self) -> Result<(), ValueError> {
-        let mut flow_minis = HashSet::new();
-        for mapping in &self.qobs {
-            if mapping.mini_id <= 0
-                || !flow_minis.insert(mapping.mini_id)
-                || mapping.series_id.trim().is_empty()
-            {
-                return Err(ValueError("invalid or duplicate QOBS mapping".into()));
-            }
-        }
-        let mut reservoir_minis = HashSet::new();
-        for mapping in &self.reservoirs {
-            if mapping.mini_id <= 0
-                || !reservoir_minis.insert(mapping.mini_id)
-                || [&mapping.observed_series_id, &mapping.schedule_id]
-                    .into_iter()
-                    .filter_map(Option::as_deref)
-                    .any(|id| id.trim().is_empty())
-                || (mapping.observed_series_id.is_none()
-                    && mapping.schedule_id.is_none()
-                    && mapping.extrapolation.is_none())
-            {
-                return Err(ValueError("invalid or duplicate reservoir mapping".into()));
-            }
-            if let Some(extrapolation) = &mapping.extrapolation {
-                extrapolation.validate()?;
-            }
-        }
-        if self.missing_qobs && !self.qobs.is_empty() || self.missing_wind && !self.wind.is_empty()
+        if !river_id(&self.id)
+            || self.mini_id <= 0
+            || !self.response_seconds.is_finite()
+            || self.response_seconds <= 0.0
+            || !self.kp.is_finite()
+            || self.kp < 0.0
+            || self.quantity == RiverQuantity::Stage && self.kp != 0.0
+            || self.role == RiverRole::Local && self.fallback.is_some()
         {
             return Err(ValueError(
-                "missing forcing mode cannot have selected mappings".into(),
+                "invalid explicit river site target/response".into(),
             ));
         }
-        if self.disable_reservoirs && !self.reservoirs.is_empty() {
-            return Err(ValueError(
-                "disabled reservoirs cannot have mappings".into(),
-            ));
+        match &self.source {
+            RiverSource::Observed {
+                series_id,
+                stage_offset_m,
+            } => {
+                if series_id.is_empty()
+                    || stage_offset_m.is_some_and(|v| !v.is_finite())
+                    || self.quantity == RiverQuantity::Stage && stage_offset_m.is_none()
+                    || self.quantity == RiverQuantity::Flow && stage_offset_m.is_some()
+                {
+                    return Err(ValueError("stage observations require an explicit geometry datum offset; flow observations use m3/s".into()));
+                }
+            }
+            RiverSource::Schedule { series_id } => {
+                if series_id.is_empty() || self.quantity != RiverQuantity::Flow {
+                    return Err(ValueError("schedules require explicit flow sites".into()));
+                }
+            }
         }
-        if self.wind.len() > 1
-            || self
-                .wind
-                .first()
-                .is_some_and(|mapping| mapping.block != 1 || mapping.series_id.trim().is_empty())
-        {
-            return Err(ValueError(
-                "the qualified RS engine supports one wind series at block 1".into(),
-            ));
+        match self.fallback {
+            Some(OutletFallback::Bankfull { offset_m }) if !offset_m.is_finite() => {
+                return Err(ValueError("invalid bankfull offset".into()));
+            }
+            Some(OutletFallback::Slope { metres_per_km })
+                if !metres_per_km.is_finite() || metres_per_km <= 0.0 =>
+            {
+                return Err(ValueError(
+                    "outlet slope must be finite and positive".into(),
+                ));
+            }
+            _ => {}
         }
         Ok(())
     }
-
+}
+impl ForcingSelections {
+    pub fn validate(&self) -> Result<(), ValueError> {
+        let mut ids = HashSet::new();
+        let mut targets = HashSet::new();
+        for site in &self.sites {
+            site.validate()?;
+            if !ids.insert(&site.id) || !targets.insert((site.mini_id, site.role as u8)) {
+                return Err(ValueError(
+                    "duplicate river site ID or catchment target".into(),
+                ));
+            }
+        }
+        let mut wind = HashSet::new();
+        for map in &self.wind {
+            if map.series_id.is_empty()
+                || map.catchments.is_empty()
+                || !map.river_azimuth_degrees.is_finite()
+                || !(0.0..=360.0).contains(&map.river_azimuth_degrees)
+                || !map.stress_coefficient.is_finite()
+                || map.stress_coefficient < 0.0
+                || map
+                    .catchments
+                    .iter()
+                    .any(|id| *id <= 0 || !wind.insert(*id))
+            {
+                return Err(ValueError(
+                    "invalid or repeated wind catchment mapping".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
     pub fn is_empty(&self) -> bool {
-        self.qobs.is_empty()
-            && self.reservoirs.is_empty()
-            && self.wind.is_empty()
-            && !self.disable_reservoirs
-            && !self.missing_qobs
-            && !self.missing_wind
+        self.sites.is_empty() && self.wind.is_empty()
     }
 }
-
 impl ReleaseExtrapolation {
     pub fn validate(&self) -> Result<(), ValueError> {
         if !whole_hour(self.start_at)
@@ -294,167 +355,99 @@ impl ReleaseExtrapolation {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(into = "PreparedForcingRecord", try_from = "PreparedForcingRecord")]
+#[serde(deny_unknown_fields)]
+pub struct RiverSample {
+    pub at: NaiveDateTime,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedSite {
+    pub site: RiverSite,
+    pub samples: Vec<RiverSample>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedWind {
+    pub mapping: WindMapping,
+    pub values: Vec<WindVector>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PreparedAdditionalForcing {
     pub timeline: IntervalAxis,
-    pub qobs: BTreeMap<i64, Vec<Option<f64>>>,
-    pub reservoirs: BTreeMap<i64, Vec<Option<f64>>>,
-    pub wind: Option<Vec<Option<WindVector>>>,
-    pub disable_reservoirs: bool,
-    pub missing_qobs: bool,
+    pub sites: Vec<PreparedSite>,
+    pub wind: Vec<PreparedWind>,
 }
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PreparedForcingRecord {
-    timeline: IntervalAxis,
-    qobs: Vec<FlowColumn>,
-    reservoirs: Vec<FlowColumn>,
-    wind: Option<Vec<WindPoint>>,
-    disable_reservoirs: bool,
-    missing_qobs: bool,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FlowColumn {
-    mini_id: i64,
-    samples: Vec<FlowPoint>,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
-enum FlowPoint {
-    Missing,
-    Value { value: f64 },
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WindPoint {
-    wind: Option<WindVector>,
-}
-impl From<PreparedAdditionalForcing> for PreparedForcingRecord {
-    fn from(v: PreparedAdditionalForcing) -> Self {
-        let columns = |map: BTreeMap<i64, Vec<Option<f64>>>| {
-            map.into_iter()
-                .map(|(mini_id, samples)| FlowColumn {
-                    mini_id,
-                    samples: samples
-                        .into_iter()
-                        .map(|v| v.map_or(FlowPoint::Missing, |value| FlowPoint::Value { value }))
-                        .collect(),
-                })
-                .collect()
-        };
-        Self {
-            timeline: v.timeline,
-            qobs: columns(v.qobs),
-            reservoirs: columns(v.reservoirs),
-            wind: v
-                .wind
-                .map(|v| v.into_iter().map(|wind| WindPoint { wind }).collect()),
-            disable_reservoirs: v.disable_reservoirs,
-            missing_qobs: v.missing_qobs,
-        }
-    }
-}
-impl TryFrom<PreparedForcingRecord> for PreparedAdditionalForcing {
-    type Error = String;
-    fn try_from(v: PreparedForcingRecord) -> Result<Self, String> {
-        let columns = |rows: Vec<FlowColumn>| -> Result<BTreeMap<i64, Vec<Option<f64>>>, String> {
-            let mut result = BTreeMap::new();
-            for row in rows {
-                if result
-                    .insert(
-                        row.mini_id,
-                        row.samples
-                            .into_iter()
-                            .map(|v| match v {
-                                FlowPoint::Missing => None,
-                                FlowPoint::Value { value } => Some(value),
-                            })
-                            .collect(),
-                    )
-                    .is_some()
-                {
-                    return Err("duplicate forcing column".into());
-                }
-            }
-            Ok(result)
-        };
-        let result = Self {
-            timeline: v.timeline,
-            qobs: columns(v.qobs)?,
-            reservoirs: columns(v.reservoirs)?,
-            wind: v.wind.map(|v| v.into_iter().map(|v| v.wind).collect()),
-            disable_reservoirs: v.disable_reservoirs,
-            missing_qobs: v.missing_qobs,
-        };
-        result.validate().map_err(|e| e.to_string())?;
-        Ok(result)
-    }
-}
-
 impl PreparedAdditionalForcing {
     pub fn validate(&self) -> Result<(), ValueError> {
         self.timeline.validate()?;
-        if self.timeline.bounds.iter().any(|interval| {
-            !whole_hour(interval.end) || interval.end - interval.start != Duration::hours(1)
-        }) || self
+        if self
             .timeline
             .bounds
-            .windows(2)
-            .any(|pair| pair[0].end != pair[1].start)
+            .iter()
+            .any(|i| !whole_hour(i.start) || i.end - i.start != Duration::hours(1))
+            || self
+                .timeline
+                .bounds
+                .windows(2)
+                .any(|p| p[0].end != p[1].start)
         {
             return Err(ValueError(
-                "forcing requires contiguous whole-hour intervals".into(),
+                "river forcing requires contiguous hourly intervals".into(),
             ));
         }
-        let len = self.timeline.bounds.len();
-        if self
-            .qobs
-            .iter()
-            .chain(&self.reservoirs)
-            .any(|(&mini, values)| {
-                mini <= 0
-                    || values.len() != len
-                    || values.iter().flatten().any(|&value| !valid_flow(value))
-            })
-            || (self.disable_reservoirs && !self.reservoirs.is_empty())
-            || (self.missing_qobs && !self.qobs.is_empty())
-        {
-            return Err(ValueError("invalid prepared flow forcing".into()));
+        ForcingSelections {
+            sites: self.sites.iter().map(|s| s.site.clone()).collect(),
+            wind: self.wind.iter().map(|w| w.mapping.clone()).collect(),
         }
-        if let Some(wind) = &self.wind {
-            if wind.len() != len {
-                return Err(ValueError("invalid prepared wind length".into()));
+        .validate()?;
+        for prepared in &self.sites {
+            saved_samples(
+                &self.timeline.time_zone,
+                prepared
+                    .samples
+                    .iter()
+                    .map(|s| (prepared.site.id.as_str(), s.at)),
+            )?;
+            if prepared.samples.windows(2).any(|p| p[0].at >= p[1].at)
+                || prepared
+                    .samples
+                    .iter()
+                    .flat_map(|s| s.value)
+                    .any(|v| !v.is_finite())
+            {
+                return Err(ValueError("invalid instantaneous river samples".into()));
             }
-            for value in wind.iter().flatten() {
-                value.validate()?;
+            if prepared.site.sampling == RiverSampling::Interpolated {
+                let samples: Vec<_> = prepared
+                    .samples
+                    .iter()
+                    .filter(|s| s.value.is_some())
+                    .collect();
+                if samples.len() < 2
+                    || samples[0].at > self.timeline.bounds[0].start
+                    || samples.last().unwrap().at < self.timeline.bounds.last().unwrap().end
+                    || samples.len() != prepared.samples.len()
+                {
+                    return Err(ValueError("interpolated river series requires valid closing coverage through the final interval end".into()));
+                }
+            }
+        }
+        for wind in &self.wind {
+            if wind.values.len() != self.timeline.bounds.len() + 1 {
+                return Err(ValueError(
+                    "wind coverage missing; missing_policy=reject".into(),
+                ));
+            }
+            for v in &wind.values {
+                v.validate()?;
             }
         }
         Ok(())
     }
-
-    pub fn prefix(&self, len: usize) -> Result<Self, ValueError> {
-        self.validate()?;
-        if len == 0 || len > self.timeline.bounds.len() {
-            return Err(ValueError("invalid prepared forcing prefix".into()));
-        }
-        let mut prefix = self.clone();
-        prefix.timeline.bounds.truncate(len);
-        for values in prefix
-            .qobs
-            .values_mut()
-            .chain(prefix.reservoirs.values_mut())
-        {
-            values.truncate(len);
-        }
-        if let Some(wind) = &mut prefix.wind {
-            wind.truncate(len);
-        }
-        Ok(prefix)
-    }
 }
-
 #[cfg(test)]
 mod persistence_tests {
     use super::*;

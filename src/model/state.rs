@@ -1,192 +1,121 @@
-use super::ModelError;
-use crate::store::{copy_tree, sync_tree, whole_hour};
-use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
-use std::{
-    fs::{self, File},
-    io::{self, BufRead, BufReader, Read},
-    path::Path,
-};
+use super::{ModelError, configuration::Configuration};
+use crate::store::{copy_tree, sync_tree};
+use chrono::NaiveDateTime;
+use std::{fs, path::Path};
 
-pub(crate) const QUALIFIED_RS_ENGINE_SHA256: &str =
-    "263381e450484e5bc345e269f21c54e84d89afdff97ca2d9752eb951907f88eb";
-
-const STATE_LAYOUTS: [&[usize]; 5] = [&[9, 9, 151], &[22], &[2], &[3], &[6]];
-
-pub(crate) fn write_hot_save_request(
+pub(crate) fn configure_run(
     files: &super::EngineDefinition,
     input: &Path,
-    at: NaiveDateTime,
-) -> Result<(), ModelError> {
-    if !whole_hour(at) || !(1..=9999).contains(&at.year()) {
-        return Err(ModelError::InvalidTiming(
-            "state save needs a whole-hour local timestamp".into(),
-        ));
-    }
-    let path = input.join(&files.state_request);
-    fs::write(
-        &path,
-        format!(
-            "{:6}{:6}{:6}{:6}\n",
-            at.year(),
-            at.month(),
-            at.day(),
-            at.hour()
-        ),
-    )
-    .map_err(|error| ModelError::Io(format!("{}: {error}", path.display())))
-}
-
-fn output_file(directory: &Path, name: &str) -> Result<File, ModelError> {
-    let path = directory.join(name);
-    let failure = |e: io::Error| {
-        if e.kind() == io::ErrorKind::NotFound {
-            ModelError::MissingOutput(format!("missing hot-start output {}", path.display()))
-        } else {
-            ModelError::Io(format!("{}: {e}", path.display()))
+    threads: usize,
+    routing: Option<crate::store::RoutingMode>,
+    save_at: Option<NaiveDateTime>,
+) -> Result<(), String> {
+    let path = input.join(&files.controls);
+    let mut cfg = Configuration::read(&path)?;
+    cfg.routing.thread_count = threads;
+    if let Some(route) = routing {
+        let requested = match route {
+            crate::store::RoutingMode::Inertial => 1,
+            crate::store::RoutingMode::MuskingumCunge => 0,
+        };
+        if requested != cfg.routing.routing_mode {
+            return Err("routing selection differs from reviewed config.nml; supply a model input folder reviewed for that routing method".into());
         }
-    };
-    let metadata = fs::symlink_metadata(&path).map_err(failure)?;
-    if !metadata.is_file() {
-        return Err(ModelError::MalformedOutput(format!(
-            "invalid hot-start file {}",
-            path.display()
-        )));
     }
-    File::open(&path).map_err(failure)
+    if let Some(at) = save_at {
+        let closing = cfg.end()? + chrono::Duration::hours(1);
+        if at < cfg.start()? || at > closing {
+            return Err("state save is outside the scenario boundaries".into());
+        }
+        cfg.model.hotstart_write_mode = 3;
+    }
+    cfg.validate()?;
+    fs::write(path, cfg.serialize()).map_err(|e| e.to_string())
 }
-
-fn malformed(name: &str) -> ModelError {
-    ModelError::MalformedOutput(format!("invalid hot-start output {name}"))
+fn names(directory: &Path, at: NaiveDateTime) -> Result<Vec<String>, ModelError> {
+    let suffix = at.format("%Y%m%d%H").to_string();
+    let mut names = vec![
+        format!("runoff_state_{suffix}.bin"),
+        format!("inertial_state_{suffix}.bin"),
+    ];
+    for prefix in ["connection_state_", "assimilation_state_"] {
+        let name = format!("{prefix}{suffix}.txt");
+        if directory.join(&name).is_file() {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
-
 pub(crate) fn validate_hot_start(
-    files: &super::EngineDefinition,
+    _files: &super::EngineDefinition,
     directory: &Path,
     at: NaiveDateTime,
-    mini_count: usize,
+    minis: usize,
 ) -> Result<(), ModelError> {
-    if mini_count == 0 {
+    if minis == 0 {
         return Err(ModelError::InvalidGeometry(
-            "hot-start state requires mini-basins".into(),
+            "state requires catchments".into(),
         ));
     }
-    let mut content = String::new();
-    output_file(directory, &files.state_metadata)?
-        .take(256)
-        .read_to_string(&mut content)
-        .map_err(|e| ModelError::Io(format!("CI.meta: {e}")))?;
-    let fields = content
-        .split_whitespace()
-        .map(str::parse::<i32>)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| malformed("CI.meta"))?;
-    let [year, month, day, hour] = fields.as_slice() else {
-        return Err(malformed("CI.meta"));
-    };
-    let actual = NaiveDate::from_ymd_opt(*year, *month as u32, *day as u32)
-        .and_then(|date| date.and_hms_opt(*hour as u32, 0, 0));
-    if actual != Some(at) || content.len() >= 256 {
-        return Err(ModelError::MalformedOutput(format!(
-            "CI.meta differs from requested save time {at}"
-        )));
-    }
-    for (name, fields_per_row) in files.state_tables.iter().zip(STATE_LAYOUTS) {
-        let mut rows = BufReader::new(output_file(directory, name)?).lines();
-        for _ in 0..mini_count {
-            for &expected in fields_per_row {
-                let row = rows
-                    .next()
-                    .ok_or_else(|| malformed(name))?
-                    .map_err(|e| ModelError::Io(format!("{name}: {e}")))?;
-                let mut fields = row.split_ascii_whitespace();
-                for _ in 0..expected {
-                    if fields
-                        .next()
-                        .and_then(|field| field.parse::<f64>().ok())
-                        .is_none_or(|value| !value.is_finite())
-                    {
-                        return Err(malformed(name));
-                    }
-                }
-                if fields.next().is_some() {
-                    return Err(malformed(name));
-                }
-            }
+    let names = names(directory, at)?;
+    for (i, name) in names.iter().enumerate() {
+        let path = directory.join(name);
+        let bytes = fs::read(&path)
+            .map_err(|e| ModelError::MissingOutput(format!("{}: {e}", path.display())))?;
+        if bytes.is_empty() {
+            return Err(ModelError::MalformedOutput(format!("empty state {name}")));
         }
-        if rows.next().is_some() {
-            return Err(malformed(name));
+        if i == 0 {
+            if bytes.len() % 4 != 0
+                || !bytes
+                    .chunks_exact(4)
+                    .all(|b| f32::from_le_bytes(b.try_into().unwrap()).is_finite())
+            {
+                return Err(ModelError::MalformedOutput("invalid runoff state".into()));
+            }
+        } else if i == 1 {
+            if minis.checked_mul(9).and_then(|n| n.checked_mul(8)) != Some(bytes.len())
+                || !bytes
+                    .chunks_exact(8)
+                    .all(|b| f64::from_le_bytes(b.try_into().unwrap()).is_finite())
+            {
+                return Err(ModelError::MalformedOutput("invalid inertial state".into()));
+            }
         }
     }
     Ok(())
 }
-
 pub(crate) fn package_hot_start(
     files: &super::EngineDefinition,
     output: &Path,
     destination: &Path,
     at: NaiveDateTime,
-    mini_count: usize,
+    minis: usize,
 ) -> Result<(), ModelError> {
-    fs::create_dir(destination)
-        .map_err(|e| ModelError::Io(format!("{}: {e}", destination.display())))?;
     let result = (|| {
-        for name in std::iter::once(&files.state_metadata).chain(files.state_tables.iter()) {
-            output_file(output, name)?;
-            copy_tree(&output.join(name), &destination.join(name)).map_err(ModelError::Io)?;
+        validate_hot_start(files, output, at, minis)?;
+        let input = output
+            .parent()
+            .ok_or("state output needs runtime parent")?
+            .join("input");
+        let cfg = Configuration::read(&input.join(&files.controls))?;
+        let suffix = at.format("%Y%m%d%H");
+        for (enabled, prefix) in [
+            (cfg.routing.lateral_connections_enabled, "connection_state_"),
+            (cfg.routing.boundaries_enabled, "assimilation_state_"),
+        ] {
+            if enabled == 1 && !output.join(format!("{prefix}{suffix}.txt")).is_file() {
+                return Err(format!("missing required {prefix} companion"));
+            }
         }
-        validate_hot_start(files, destination, at, mini_count)?;
-        sync_tree(destination).map_err(ModelError::Io)
+        fs::create_dir(destination).map_err(|e| e.to_string())?;
+        for name in names(output, at)? {
+            copy_tree(&output.join(&name), &destination.join(name))?;
+        }
+        sync_tree(destination)
     })();
-    if result.is_err() {
-        fs::remove_dir_all(destination)
-            .map_err(|e| ModelError::Io(format!("discarding {}: {e}", destination.display())))?;
+    if result.is_err() && destination.exists() {
+        let _ = fs::remove_dir_all(destination);
     }
-    result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn state_package_requires_matching_complete_finite_outputs() {
-        let dir = tempfile::tempdir().unwrap();
-        let output = dir.path().join("output");
-        let package = dir.path().join("state");
-        fs::create_dir(&output).unwrap();
-        let at: NaiveDateTime = "2026-07-11T01:00:00".parse().unwrap();
-        write_hot_save_request(crate::model::regional(), &output, at).unwrap();
-        let meta = fs::read_to_string(output.join("DATA.hot")).unwrap();
-        assert_eq!(meta, "  2026     7    11     1\n");
-        fs::write(output.join("CI.meta"), meta).unwrap();
-        for (name, rows) in crate::model::regional()
-            .state_tables
-            .iter()
-            .zip(STATE_LAYOUTS)
-        {
-            let content: String = rows
-                .iter()
-                .map(|&columns| format!("{}\n", " 0.1".repeat(columns)))
-                .collect();
-            fs::write(output.join(name), content).unwrap();
-        }
-        package_hot_start(crate::model::regional(), &output, &package, at, 1).unwrap();
-        assert_eq!(fs::read_dir(&package).unwrap().count(), 6);
-        assert!(
-            validate_hot_start(
-                crate::model::regional(),
-                &package,
-                at + chrono::Duration::hours(1),
-                1
-            )
-            .is_err()
-        );
-        fs::write(output.join("CI_HFL.HOT"), "NaN 0.0\n").unwrap();
-        let rejected = dir.path().join("rejected");
-        assert!(package_hot_start(crate::model::regional(), &output, &rejected, at, 1).is_err());
-        let removed = !rejected.exists();
-        assert!(removed);
-        assert!(package_hot_start(crate::model::regional(), &output, &package, at, 1).is_err());
-        assert_eq!(fs::read_dir(&package).unwrap().count(), 6);
-    }
+    result.map_err(ModelError::Io)
 }

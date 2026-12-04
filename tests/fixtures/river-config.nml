@@ -1,0 +1,12 @@
+&model
+simulation_start="2026-07-10 00:00", simulation_end="2026-07-10 07:00"
+model_timestep=3600, catchment_count=1,hru_count=1,subbasin_count=1,climate_region_count=1
+first_subbasin=1,last_subbasin=1
+/
+&forcing
+/
+&routing
+routing_mode=1,thread_count=1,downstream_boundary_slope=0.1,courant_alpha=0.2
+/
+&output
+/

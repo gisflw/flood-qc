@@ -1556,7 +1556,7 @@ pub(super) fn baseline_geometry(project: &super::data::Project) -> PathBuf {
         .ok()
         .and_then(|config| config.engine)
         .and_then(|engine| engine.input_dir)
-        .unwrap_or_else(|| "model/Input".into());
+        .unwrap_or_else(|| "model/input".into());
     mgb_ops::app::engine_geometry_file(&project.workspace.join(input))
 }
 

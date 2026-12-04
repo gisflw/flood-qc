@@ -1,7 +1,8 @@
 use serde::Serialize;
 
 mod definition;
-pub(crate) use self::definition::{EngineDefinition, definition, regional, stage_baseline};
+pub(crate) use self::definition::{EngineDefinition, definition, river, stage_baseline};
+mod configuration;
 mod input;
 mod output;
 mod process;
@@ -101,11 +102,11 @@ pub(crate) fn inspect(executable: &Path, input_dir: &Path) -> Vec<Prerequisite> 
         directory("engine.input_dir", input_dir),
     ];
     if findings[1].code == PrerequisiteCode::Ok {
-        findings.extend(regional().required_inputs().iter().map(|name| {
+        findings.extend(river().required_inputs().iter().map(|name| {
             file(
                 &format!(
                     "engine.input.{}",
-                    if *name == regional().geometry {
+                    if *name == river().geometry {
                         "geometry"
                     } else {
                         name
@@ -163,9 +164,7 @@ impl From<ModelError> for String {
 mod forcing;
 pub(crate) use self::forcing::write_additional_forcing;
 mod state;
-pub(crate) use self::state::{
-    QUALIFIED_RS_ENGINE_SHA256, package_hot_start, validate_hot_start, write_hot_save_request,
-};
+pub(crate) use self::state::{configure_run, package_hot_start, validate_hot_start};
 mod calibration;
 pub(crate) use self::calibration::{
     GeometryFile, SoilFile, install_calibration, parse_classes, validate_calibration,
