@@ -1357,8 +1357,8 @@ impl Forms {
         ui.heading(Form::Forcing.label(pt));
         ui.label(text(
             pt,
-            "Canonical source files and engine mappings",
-            "Arquivos canônicos e associações do modelo",
+            "Canonical sources and explicit local or outlet sites",
+            "Fontes canônicas e locais explícitos ou condições de saída",
         ));
         if self.forcing_text.is_empty() {
             let selected = parameters.forcing.clone().unwrap_or_default();
@@ -1370,6 +1370,9 @@ impl Forms {
                 .desired_rows(10)
                 .code_editor(),
         );
+        ui.label(text(pt,
+            "Sites require quantity, sampling and response settings. Stage observations require a geometry datum offset. Restart is unavailable pending qualification.",
+            "Cada local exige grandeza, amostragem e resposta. Níveis observados exigem referência ao datum da geometria. Reinício indisponível até a qualificação."));
         if ui
             .button(text(
                 pt,

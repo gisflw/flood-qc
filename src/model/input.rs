@@ -177,6 +177,28 @@ pub(super) fn validate_baseline(
             .ok_or("climatology count overflow")?,
         4,
     )?;
+    if cfg.forcing.use_wind_timeseries == 0 {
+        let bytes = fs::read(input.join(&files.climatology)).map_err(|e| e.to_string())?;
+        let width = cfg
+            .model
+            .catchment_count
+            .checked_mul(4)
+            .ok_or("climatology length overflow")?;
+        let wind = bytes
+            .get(
+                width.checked_mul(36).ok_or("climatology length overflow")?
+                    ..width.checked_mul(48).ok_or("climatology length overflow")?,
+            )
+            .ok_or("climatology wind length mismatch")?;
+        if wind
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|b| f32::from_le_bytes(*b) < 0.0)
+        {
+            return Err("monthly wind speed must be nonnegative; missing wind cannot use a negative sentinel".into());
+        }
+    }
     if cfg.routing.routing_mode == 1 {
         let stage = fs::metadata(input.join(&files.flood_stage)).map_err(|e| e.to_string())?;
         if Some(stage.len())
@@ -217,12 +239,16 @@ fn validate_binary(path: &Path, count: usize, width: usize) -> Result<(), String
     }
     let finite = if width == 4 {
         bytes
-            .chunks_exact(4)
-            .all(|b| f32::from_le_bytes(b.try_into().unwrap()).is_finite())
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|b| f32::from_le_bytes(*b).is_finite())
     } else {
         bytes
-            .chunks_exact(8)
-            .all(|b| f64::from_le_bytes(b.try_into().unwrap()).is_finite())
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .all(|b| f64::from_le_bytes(*b).is_finite())
     };
     if !finite {
         return Err(format!("{}: nonfinite model input", path.display()));
@@ -293,6 +319,15 @@ fn write_metadata_inner(
             .and_then(|n| n.checked_mul(4))
             .ok_or("meteorology offset overflow")?;
         let bytes = fs::read(input.join(name)).map_err(|e| InputFailure::Io(e.to_string()))?;
+        if name == "wind_speed.bin"
+            && bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|b| f32::from_le_bytes(*b) < 0.0)
+        {
+            return Err("wind_speed.bin contains missing or negative speed; provide complete modern wind forcing".into());
+        }
         fs::write(
             input.join(name),
             bytes

@@ -1842,14 +1842,23 @@ fn history_pruning_preserves_kept_replay_and_reclaims_only_unreferenced_versions
         assert!(report.error.is_none(), "{:?}", report.error);
         report.execution.unwrap()
     };
-    fs::write(root.join("Input/vegetation.par"), b"first").unwrap();
+    let vegetation = fs::read_to_string(root.join("Input/vegetation.par")).unwrap();
+    fs::write(
+        root.join("Input/vegetation.par"),
+        vegetation.replace("0.12", "0.13"),
+    )
+    .unwrap();
     let first = run();
     mgb_ops::app::keep_workspace_results(&root, &first.run_id, true).unwrap();
     let first_manifest = mgb_ops::store::read_retained_manifest(&first.run_root).unwrap();
     let selected = root.join("runs").join(format!("{}.toml", first.run_id));
     let before =
         mgb_ops::store::read_result_series(&first.run_root.join("zero/simulation.nc")).unwrap();
-    fs::write(root.join("Input/vegetation.par"), b"second unique version").unwrap();
+    fs::write(
+        root.join("Input/vegetation.par"),
+        vegetation.replace("0.12", "0.14"),
+    )
+    .unwrap();
     let second = run();
     let second_inputs = mgb_ops::store::current_input_set(&root).unwrap().unwrap();
     let second_set = mgb_ops::store::read_input_set(
@@ -1872,7 +1881,11 @@ fn history_pruning_preserves_kept_replay_and_reclaims_only_unreferenced_versions
     let new_revision = registry.revision().unwrap();
     assert!(new_revision > first_manifest.recipe.document.observed.revision.unwrap());
     drop(registry);
-    fs::write(root.join("Input/vegetation.par"), b"third").unwrap();
+    fs::write(
+        root.join("Input/vegetation.par"),
+        vegetation.replace("0.12", "0.15"),
+    )
+    .unwrap();
     let latest = run();
     let revision_before_prune =
         ObservationStore::open_read_only(&root.join("assets/registry.sqlite"))
@@ -2263,7 +2276,7 @@ fn river_sites_capture_initial_and_closing_instants_and_replay_without_sources()
     assert!(
         fs::read_to_string(replay.run_root.join("zero/boundaries.txt"))
             .unwrap()
-            .contains("gauge 1 prescription discharge interpolated gauge 3600 0")
+            .contains("gauge 1 prescription discharge interpolated ops_site_1 3600 0")
     );
     let store = ObservationStore::open_read_only(&receiver.join("assets/registry.sqlite")).unwrap();
     let axis = mgb_ops::IntervalAxis {

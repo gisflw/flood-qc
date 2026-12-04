@@ -168,7 +168,7 @@ pub(super) fn validate_modern_parameters(
                 if row.len() < 70 {
                     return Err("vegetation requires A10 plus twelve F5.2 monthly fields".into());
                 }
-                for value in row[10..70].chunks_exact(5) {
+                for value in row[10..70].as_chunks::<5>().0 {
                     let value = std::str::from_utf8(value)
                         .map_err(|_| "invalid vegetation field")?
                         .trim()

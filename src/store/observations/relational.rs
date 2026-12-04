@@ -9,6 +9,38 @@ pub(super) async fn create(conn: &turso::Connection) -> Result<(), ObservationEr
         .map_err(io_error)
 }
 
+pub(super) async fn validate_replacement_constraint(
+    conn: &turso::Connection,
+) -> Result<(), ObservationError> {
+    let mut rows = conn
+        .query(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='observation_replacement'",
+            (),
+        )
+        .await
+        .map_err(io_error)?;
+    let row = rows
+        .next()
+        .await
+        .map_err(io_error)?
+        .ok_or_else(|| error("missing observation replacement table"))?;
+    let sql = string(&row, 0)?
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let allowed = sql
+        .split_once("check(variablein(")
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(values, _)| values.split(',').collect::<BTreeSet<_>>());
+    if allowed != Some(["'rain'", "'flow'", "'level'"].into_iter().collect()) {
+        return Err(error(
+            "incompatible observation registry: replacement constraint must support rain, flow and level; initialize a new workspace without migrating this store",
+        ));
+    }
+    Ok(())
+}
+
 fn text(value: impl ToString) -> Value {
     Value::Text(value.to_string())
 }

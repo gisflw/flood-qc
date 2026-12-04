@@ -583,6 +583,7 @@ impl ObservationStore {
         let m = store.manifest()?;
         store.metadata(&m)?;
         let db = Db::open(&store.path, false)?;
+        pollster::block_on(relational::validate_replacement_constraint(&db.conn))?;
         pollster::block_on(db.conn.query("SELECT object_id,series_id,revision,first_at,last_at,sha256,byte_length FROM observation_dataset LIMIT 0", ())).map_err(io_error)?;
         if writable {
             files::recover_snapshot(&store.path)?;
@@ -2325,6 +2326,99 @@ fn crash_at_revision(revision: i64, phase: &str) {
 #[cfg(test)]
 mod sqlite_tests {
     use super::*;
+    #[test]
+    fn stage_edits_persist_and_incompatible_constraints_fail_without_conversion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("observations");
+        let mut store = ObservationStore::create(&path, "UTC").unwrap();
+        let at: NaiveDateTime = "2026-01-01T00:00:00".parse().unwrap();
+        store
+            .write_batch(&ObservationBatch {
+                stations: vec![Station {
+                    station_id: "s".into(),
+                    provider_code: "fixture".into(),
+                    station_code: "s".into(),
+                    name: "stage".into(),
+                    latitude: None,
+                    longitude: None,
+                }],
+                series: vec![ObservationSeries {
+                    series_id: "level".into(),
+                    station_id: "s".into(),
+                    variable: "level".into(),
+                    state: "raw".into(),
+                    unit: "cm".into(),
+                    interval_seconds: None,
+                    created_at: at,
+                }],
+                samples: vec![ObservationSample {
+                    series_id: "level".into(),
+                    observed_at: at,
+                    value: Some(ObservationValue::LevelCm(0)),
+                }],
+                replacements: vec![ObservationReplacement {
+                    replacement_id: "stage-edit".into(),
+                    station_id: "s".into(),
+                    variable: "level".into(),
+                    kind: ReplacementKind::Point,
+                    start_at: at,
+                    end_at: None,
+                    value: Some(-12.25),
+                    reason: "datum review".into(),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        drop(store);
+        let store = ObservationStore::open_read_only(&path).unwrap();
+        let axis = crate::store::IntervalAxis {
+            time_zone: "UTC".into(),
+            bounds: vec![crate::store::TimeInterval {
+                start: at,
+                end: at + chrono::Duration::hours(1),
+            }],
+        };
+        let (values, _) = store
+            .read_selection(
+                &ObservationSelection {
+                    provider_codes: vec![],
+                    station_ids: vec!["s".into()],
+                },
+                &axis,
+                &["stage-edit".into()],
+            )
+            .unwrap();
+        assert_eq!(values.replacements[0].value, Some(-12.25));
+        drop(store);
+        let old = dir.path().join("incompatible");
+        File::create(&old).unwrap();
+        File::create(dir.path().join("incompatible.lock")).unwrap();
+        let db = Db::open(&old, true).unwrap();
+        pollster::block_on(async {
+            let sql = include_str!("sql/observations.sql").replace(
+                "variable IN ('rain', 'flow', 'level')",
+                "variable IN ('rain', 'flow')",
+            );
+            db.conn.execute_batch(sql).await.unwrap();
+            db.conn
+                .execute("INSERT INTO registry VALUES (?1,'UTC')", ["0".repeat(64)])
+                .await
+                .unwrap();
+            db.conn
+                .execute("INSERT INTO observation_revision VALUES (1)", ())
+                .await
+                .unwrap();
+        });
+        drop(db);
+        let before = fs::read(&old).unwrap();
+        let err = ObservationStore::open_read_only(&old).err().unwrap();
+        assert!(
+            err.to_string()
+                .contains("incompatible observation registry"),
+            "{err}"
+        );
+        assert_eq!(fs::read(old).unwrap(), before);
+    }
     #[test]
     fn snapshot_crash_child() {
         let Ok(path) = std::env::var("MGB_REGISTRY_TEST_EXPORT_SOURCE") else {

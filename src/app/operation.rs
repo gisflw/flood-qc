@@ -1335,9 +1335,6 @@ fn run_scenario(
             )?;
         }
         for name in plan.definition.captured_inputs() {
-            if name == plan.definition.geometry {
-                continue;
-            }
             let path = plan.input.join(name);
             if path.is_file() {
                 crate::store::copy_staged_tree(&path, &result_dir.join(name))?;
@@ -1509,11 +1506,23 @@ fn read_trial_artifacts(root: &Path) -> Result<TrialCache, OperationError> {
             let record: crate::store::HotStartManifest =
                 crate::store::read_draft(&state.join("state.toml"))
                     .map_err(|e| store_error(root, e))?;
+            let files = crate::model::definition(
+                &manifest.recipe.for_scenario(id).document.engine.definition,
+            )
+            .map_err(|e| store_error(root, e))?;
             if record.saved_at != at
                 || record.scenario != *id
                 || record.time_zone != values.timeline.time_zone
                 || values.provenance.processing["engine_sha256"].as_str()
                     != Some(&record.engine_sha256)
+                || crate::store::digest_file(&state.join(&files.geometry))
+                    .map_err(|e| store_error(root, e))?
+                    .0
+                    != record.geometry_sha256
+                || crate::store::digest_file(&state.join(&files.soil))
+                    .map_err(|e| store_error(root, e))?
+                    .0
+                    != record.soil_sha256
             {
                 return Err(store_error(
                     root,
@@ -1526,10 +1535,8 @@ fn read_trial_artifacts(root: &Path) -> Result<TrialCache, OperationError> {
             crate::store::verify_inputs(&state, &record.files)
                 .map_err(|error| store_error(root, error))?;
             crate::model::validate_hot_start(
-                crate::model::definition(
-                    &manifest.recipe.for_scenario(id).document.engine.definition,
-                )
-                .map_err(|e| store_error(root, e))?,
+                files,
+                &state,
                 &state,
                 at,
                 values.basins.mini_ids.len(),

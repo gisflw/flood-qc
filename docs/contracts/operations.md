@@ -185,10 +185,14 @@ State capture uses mode 3 to write every boundary and the final closing instant,
 then selects the requested timestamp. A captured set includes paired
 `runoff_state_DATE.bin` and `inertial_state_DATE.bin`, the connection companion
 when lateral connections are enabled, and the assimilation companion when
-boundaries are enabled. The selected checkpoint and state manifest are retained
+local assimilation targets exist. Outlet-only hydraulics need no assimilation
+companion. The selected checkpoint and state manifest are retained
 as one unit. Mode 2 schedules are not used because the committed engine does not
 honor them. Restart selection is explicitly rejected until Ops continuous/split
 qualification passes; direct engine restart tests establish separate evidence.
+Capture checks runoff dimensions against N/HRU and routing reach bounds and
+requires identical runoff sizes at every mode-3 boundary. It validates exact
+inertial array dimensions and matching finite controller/connection records.
 
 Linux is the qualification platform. Graphics startup and Windows limitations
 must be reported with validation evidence; ordinary execution success alone does

@@ -27,8 +27,10 @@ pub(crate) fn capture_flood_source(
         simulation.raw_level_m.len(),
     )?;
     let hand_relative_level_m: Vec<f32> = bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
         .collect();
     if hand_relative_level_m.iter().any(|v| !v.is_finite()) {
         return Err("nonfinite HAND-relative engine level".into());
@@ -57,8 +59,10 @@ pub(crate) fn capture_flood_source(
     // stage_table(1) is bottom elevation minus bankfull depth. The two engine
     // output paths round at different points; raw level has lost the f64 residue.
     let bottom: Vec<f64> = stage
-        .chunks_exact(4)
-        .map(|b| f64::from(i32::from_le_bytes(b.try_into().unwrap())))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f64::from(i32::from_le_bytes(*b)))
         .collect();
     for (i, (&hand, &level)) in hand_relative_level_m
         .iter()

@@ -181,3 +181,18 @@ pub(crate) fn stage_baseline(
     super::input::validate_baseline(files, target, &target.join(&files.geometry))?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn definition_has_one_modern_protocol_and_no_legacy_dispatch() {
+        assert_eq!(super::river().id, "mgb-core-river");
+        assert!(
+            super::definition("regional-rsh")
+                .unwrap_err()
+                .contains("legacy recipes cannot be converted")
+        );
+        assert_eq!(super::river().geometry, "mini.gtp");
+        assert!(super::river().geometry_aliases.is_empty());
+    }
+}

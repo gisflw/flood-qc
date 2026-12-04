@@ -18,6 +18,7 @@ struct Boundary {
     stage: bool,
     interpolated: bool,
     series: Option<String>,
+    row: String,
 }
 fn lines(path: &Path) -> Result<Vec<String>, String> {
     Ok(fs::read_to_string(path)
@@ -97,6 +98,7 @@ fn boundaries(path: &Path) -> Result<Vec<Boundary>, String> {
                 stage: true,
                 interpolated: false,
                 series: None,
+                row: s.into(),
             });
             continue;
         }
@@ -142,6 +144,7 @@ fn boundaries(path: &Path) -> Result<Vec<Boundary>, String> {
             stage,
             interpolated,
             series: Some(series),
+            row: s.into(),
         });
     }
     Ok(result)
@@ -232,7 +235,7 @@ pub(super) fn validate_boundary_geometry(
             if f.first() == Some(&"connection_id") {
                 continue;
             }
-            if f.len() != 8 || !ids.insert(id(f[0])?) || f[3] != "open" {
+            if f.len() != 8 || !ids.insert(id(f[0])?) || !matches!(f[3], "open" | "overbank") {
                 return Err("invalid or repeated lateral connection".into());
             }
             for index in [1, 2] {
@@ -381,13 +384,47 @@ fn write_inner(
     let path = input.join(&files.controls);
     let mut cfg = Configuration::read(&path)?;
     if !forcing.sites.is_empty() {
+        // Local selections are explicit. Independent reviewed outlet hydraulics
+        // survive unless the operator explicitly selects that outlet catchment.
+        let inherited = if cfg.routing.boundaries_enabled == 1 {
+            boundaries(&input.join(&files.boundaries))?
+                .into_iter()
+                .filter(|b| {
+                    b.outlet
+                        && !forcing.sites.iter().any(|p| {
+                            p.site.role == RiverRole::Outlet && p.site.mini_id == b.catchment as i64
+                        })
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let retained_ids: HashSet<_> = inherited.iter().map(|b| b.id.as_str()).collect();
+        let retained_series: HashSet<_> = inherited
+            .iter()
+            .filter_map(|b| b.series.as_deref())
+            .collect();
+        for (index, p) in forcing.sites.iter().enumerate() {
+            if retained_ids.contains(p.site.id.as_str()) {
+                return Err("selected river site ID collides with an inherited outlet".into());
+            }
+            if retained_series.contains(format!("ops_site_{}", index + 1).as_str()) {
+                return Err(
+                    "generated boundary series ID collides with an inherited outlet series".into(),
+                );
+            }
+        }
         fs::create_dir_all(input.join("boundary_series")).map_err(|e| e.to_string())?;
         let mut table = String::from(
             "# boundary_id catchment role condition mode series_id timescale_seconds kp\n",
         );
         use std::fmt::Write as _;
-        for p in &forcing.sites {
+        for b in &inherited {
+            writeln!(table, "{}", b.row).unwrap();
+        }
+        for (index, p) in forcing.sites.iter().enumerate() {
             let s = &p.site;
+            let reference = format!("ops_site_{}", index + 1);
             let role = if s.role == RiverRole::Local {
                 "prescription"
             } else {
@@ -405,8 +442,8 @@ fn write_inner(
             };
             write!(
                 table,
-                "{} {} {role} {quantity} {sampling} {}",
-                s.id, s.mini_id, s.id
+                "{} {} {role} {quantity} {sampling} {reference}",
+                s.id, s.mini_id
             )
             .unwrap();
             if s.role == RiverRole::Local {
@@ -437,7 +474,9 @@ fn write_inner(
                 .unwrap();
             }
             fs::write(
-                input.join("boundary_series").join(format!("{}.txt", s.id)),
+                input
+                    .join("boundary_series")
+                    .join(format!("{reference}.txt")),
                 text,
             )
             .map_err(|e| e.to_string())?;
@@ -456,8 +495,10 @@ fn write_inner(
                 return Err("wind speed shape mismatch".into());
             }
             bytes
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
                 .collect::<Vec<_>>()
         } else {
             let climate = fs::read(input.join(&files.climatology)).map_err(|e| e.to_string())?;
@@ -475,8 +516,10 @@ fn write_inner(
                     climate
                         .get(offset..end)
                         .ok_or("wind climatology length mismatch")?
-                        .chunks_exact(4)
-                        .map(|b| f32::from_le_bytes(b.try_into().unwrap())),
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|b| f32::from_le_bytes(*b)),
                 );
             }
             values
@@ -548,4 +591,152 @@ fn write_inner(
     let (_, topology) = crate::store::read_mini_topology(&input.join(&files.geometry))?;
     validate_boundary_geometry(files, input, &cfg, &topology, &input.join(&files.geometry))?;
     validate_series_coverage(files, input, &cfg)
+}
+
+pub(super) fn checkpoint_sites(
+    files: &super::EngineDefinition,
+    input: &Path,
+    cfg: &Configuration,
+) -> Result<Vec<(String, usize, bool)>, String> {
+    if cfg.routing.boundaries_enabled == 0 {
+        return Ok(Vec::new());
+    }
+    boundaries(&input.join(&files.boundaries))?
+        .into_iter()
+        .filter(|b| !b.outlet)
+        .map(|b| {
+            let gain = b
+                .row
+                .split_whitespace()
+                .nth(7)
+                .ok_or("missing checkpoint gain")?;
+            Ok((b.id, b.catchment, number(gain)? > 0.0))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{
+        ForcingSelections, IntervalAxis, PreparedSite, RiverSample, RiverSite, RiverSource,
+        TimeInterval,
+    };
+    fn forcing() -> PreparedAdditionalForcing {
+        let start: NaiveDateTime = "2026-07-10T00:00:00".parse().unwrap();
+        PreparedAdditionalForcing {
+            timeline: IntervalAxis {
+                time_zone: "UTC".into(),
+                bounds: vec![TimeInterval {
+                    start,
+                    end: start + chrono::Duration::hours(1),
+                }],
+            },
+            sites: vec![PreparedSite {
+                site: RiverSite {
+                    id: "gauge".into(),
+                    mini_id: 1,
+                    role: RiverRole::Local,
+                    quantity: RiverQuantity::Flow,
+                    sampling: RiverSampling::Instantaneous,
+                    response_seconds: 3600.0,
+                    kp: 0.0,
+                    source: RiverSource::Observed {
+                        series_id: "source:q".into(),
+                        stage_offset_m: None,
+                    },
+                    fallback: None,
+                },
+                samples: vec![
+                    RiverSample {
+                        at: start,
+                        value: Some(0.0),
+                    },
+                    RiverSample {
+                        at: start + chrono::Duration::hours(1),
+                        value: None,
+                    },
+                ],
+            }],
+            wind: vec![],
+        }
+    }
+    fn input() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        crate::model::test_inputs::install(dir.path());
+        let path = dir.path().join("config.nml");
+        let mut cfg = Configuration::read(&path).unwrap();
+        cfg.routing.boundaries_enabled = 1;
+        cfg.model.simulation_end = cfg.model.simulation_start.clone();
+        fs::write(path, cfg.serialize()).unwrap();
+        fs::write(
+            dir.path().join("boundaries.txt"),
+            "ocean 1 downstream bankfull 0.25\n",
+        )
+        .unwrap();
+        dir
+    }
+    #[test]
+    fn local_site_keeps_fixed_outlet_and_explicit_outlet_selection_overrides_it() {
+        let dir = input();
+        let files = super::super::river();
+        let mut data = forcing();
+        write_additional_forcing(files, dir.path(), &data).unwrap();
+        let table = fs::read_to_string(dir.path().join("boundaries.txt")).unwrap();
+        assert!(table.contains("ocean 1 downstream bankfull 0.25"));
+        assert!(table.contains("gauge 1 prescription discharge instantaneous ops_site_1 3600 0"));
+        let samples =
+            fs::read_to_string(dir.path().join("boundary_series/ops_site_1.txt")).unwrap();
+        assert!(samples.contains("2026 7 10 0 0\n"));
+        assert!(samples.contains("2026 7 10 1 NA\n"));
+        let mut outlet = data.sites[0].clone();
+        outlet.site.id = "release".into();
+        outlet.site.role = RiverRole::Outlet;
+        outlet.site.source = RiverSource::Schedule {
+            series_id: "operator_release".into(),
+        };
+        outlet.samples[0].value = Some(-5.0);
+        data.sites.push(outlet);
+        write_additional_forcing(files, dir.path(), &data).unwrap();
+        let table = fs::read_to_string(dir.path().join("boundaries.txt")).unwrap();
+        assert!(!table.contains("ocean"));
+        assert!(table.contains("release 1 downstream discharge instantaneous ops_site_2"));
+        let cfg_path = dir.path().join("config.nml");
+        let mut cfg = Configuration::read(&cfg_path).unwrap();
+        cfg.routing.routing_mode = 0;
+        fs::write(cfg_path, cfg.serialize()).unwrap();
+        assert!(write_additional_forcing(files, dir.path(), &data).is_err());
+    }
+    #[test]
+    fn inherited_outlet_ids_and_series_are_never_overwritten_by_generated_sites() {
+        let dir = input();
+        let files = super::super::river();
+        let mut data = forcing();
+        data.sites[0].site.id = "ocean".into();
+        let original = fs::read(dir.path().join("boundaries.txt")).unwrap();
+        assert!(write_additional_forcing(files, dir.path(), &data).is_err());
+        assert_eq!(
+            fs::read(dir.path().join("boundaries.txt")).unwrap(),
+            original
+        );
+        data.sites[0].site.id = "gauge".into();
+        fs::create_dir_all(dir.path().join("boundary_series")).unwrap();
+        fs::write(
+            dir.path().join("boundaries.txt"),
+            "ocean 1 downstream stage instantaneous ops_site_1\n",
+        )
+        .unwrap();
+        let reference = dir.path().join("boundary_series/ops_site_1.txt");
+        fs::write(&reference, "2026 7 10 0 17\n").unwrap();
+        assert!(write_additional_forcing(files, dir.path(), &data).is_err());
+        assert_eq!(fs::read_to_string(reference).unwrap(), "2026 7 10 0 17\n");
+        assert!(
+            ForcingSelections {
+                sites: vec![data.sites[0].site.clone(), data.sites[0].site.clone()],
+                wind: vec![]
+            }
+            .validate()
+            .is_err()
+        );
+    }
 }
