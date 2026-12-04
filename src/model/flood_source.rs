@@ -26,11 +26,11 @@ pub(crate) fn capture_flood_source(
         &plan.output.join(&plan.definition.depth),
         simulation.raw_level_m.len(),
     )?;
-    let depth_m: Vec<f32> = bytes
+    let hand_relative_level_m: Vec<f32> = bytes
         .chunks_exact(4)
         .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
         .collect();
-    if depth_m.iter().any(|v| !v.is_finite()) {
+    if hand_relative_level_m.iter().any(|v| !v.is_finite()) {
         return Err("nonfinite HAND-relative engine level".into());
     }
     let geometry = fs::read_to_string(plan.input.join(&plan.definition.geometry))
@@ -60,7 +60,11 @@ pub(crate) fn capture_flood_source(
         .chunks_exact(4)
         .map(|b| f64::from(i32::from_le_bytes(b.try_into().unwrap())))
         .collect();
-    for (i, (&hand, &level)) in depth_m.iter().zip(&simulation.raw_level_m).enumerate() {
+    for (i, (&hand, &level)) in hand_relative_level_m
+        .iter()
+        .zip(&simulation.raw_level_m)
+        .enumerate()
+    {
         let expected = level - bottom[i % count];
         let tolerance = 4.0
             * f64::from(f32::EPSILON)
@@ -78,7 +82,7 @@ pub(crate) fn capture_flood_source(
     Ok(FloodSource {
         timeline: simulation.timeline.clone(),
         mini_ids: simulation.basins.mini_ids.clone(),
-        depth_m,
+        hand_relative_level_m,
         channel_depth_m,
         historical_count,
         provenance,

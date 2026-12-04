@@ -77,6 +77,16 @@ fn replacements(
         let selected = with_path(path, SoilFile::parse(selected, count, &names))?;
         replacements.push((soil_path, selected.bytes().to_vec()));
     }
+    if input.join(&files.controls).is_file() {
+        let cfg = super::configuration::Configuration::read(&input.join(&files.controls))?;
+        validate_modern_parameters(
+            input,
+            files,
+            &cfg,
+            geometry.unwrap_or(&input.join(&files.geometry)),
+            soil,
+        )?;
+    }
     Ok(replacements)
 }
 
@@ -107,6 +117,9 @@ pub(crate) fn install_calibration(
     for (path, bytes) in replacements(files, stage_input, geometry, soil)? {
         with_path(&path, crate::store::write_atomic(&path, &bytes))?;
     }
+    if stage_input.join(&files.controls).is_file() {
+        super::input::validate_baseline(files, stage_input, &stage_input.join(&files.geometry))?;
+    }
     Ok(())
 }
 
@@ -115,12 +128,13 @@ pub(super) fn validate_modern_parameters(
     input: &Path,
     files: &super::EngineDefinition,
     cfg: &super::configuration::Configuration,
+    geometry_path: &Path,
+    soil_path: Option<&Path>,
 ) -> Result<(), String> {
-    let soil = read_bytes(&input.join(&files.soil))?;
+    let soil = read_bytes(soil_path.unwrap_or(&input.join(&files.soil)))?;
     let classes = soil::baseline_classes(&soil, cfg.model.hru_count)?;
     let soil = SoilFile::parse(soil, cfg.model.subbasin_count, &classes)?;
-    let geometry =
-        std::fs::read_to_string(input.join(&files.geometry)).map_err(|e| e.to_string())?;
+    let geometry = std::fs::read_to_string(geometry_path).map_err(|e| e.to_string())?;
     for row in geometry.lines().skip(1).filter(|s| !s.trim().is_empty()) {
         let f: Vec<_> = row.split_whitespace().collect();
         let sub = f

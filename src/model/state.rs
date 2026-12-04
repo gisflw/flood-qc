@@ -92,6 +92,7 @@ pub(crate) fn package_hot_start(
     at: NaiveDateTime,
     minis: usize,
 ) -> Result<(), ModelError> {
+    let mut created = false;
     let result = (|| {
         validate_hot_start(files, output, at, minis)?;
         let input = output
@@ -109,13 +110,63 @@ pub(crate) fn package_hot_start(
             }
         }
         fs::create_dir(destination).map_err(|e| e.to_string())?;
+        created = true;
         for name in names(output, at)? {
             copy_tree(&output.join(&name), &destination.join(name))?;
         }
         sync_tree(destination)
     })();
-    if result.is_err() && destination.exists() {
+    if result.is_err() && created {
         let _ = fs::remove_dir_all(destination);
     }
     result.map_err(ModelError::Io)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn failed_state_capture_preserves_an_existing_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("retained");
+        fs::create_dir(&destination).unwrap();
+        fs::write(destination.join("irreplaceable"), b"original").unwrap();
+        let at = "2026-01-01T00:00:00".parse().unwrap();
+        assert!(
+            package_hot_start(
+                super::super::river(),
+                &temp.path().join("missing"),
+                &destination,
+                at,
+                1
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fs::read(destination.join("irreplaceable")).unwrap(),
+            b"original"
+        );
+        let input = temp.path().join("input");
+        let output = temp.path().join("hotstart");
+        crate::model::test_inputs::install(&input);
+        fs::create_dir(&output).unwrap();
+        fs::write(
+            output.join("runoff_state_2026010100.bin"),
+            0_f32.to_le_bytes(),
+        )
+        .unwrap();
+        fs::write(
+            output.join("inertial_state_2026010100.bin"),
+            [0_f64; 9]
+                .into_iter()
+                .flat_map(f64::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert!(package_hot_start(super::super::river(), &output, &destination, at, 1).is_err());
+        assert_eq!(
+            fs::read(destination.join("irreplaceable")).unwrap(),
+            b"original"
+        );
+    }
 }

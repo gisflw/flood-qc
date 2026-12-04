@@ -5,16 +5,12 @@ use std::process::Command;
 use tempfile::TempDir;
 
 const INPUTS: &[&str] = &[
-    "PARHIG.hig",
-    "albiaf.hig",
-    "paruso.hig",
-    "Cell.hig",
-    "COTA_AREA.FLP",
-    "face.con",
-    "Azimute_Mini.txt",
-    "medias.cli",
-    "FCORPLU.txt",
-    "curvas_chave_parametros.txt",
+    "config.nml",
+    "mini.gtp",
+    "vegetation.par",
+    "soil.par",
+    "climate.reg",
+    "monthly_climatology.bin",
 ];
 fn put(path: &Path, bytes: &[u8]) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -37,7 +33,7 @@ fn fixture() -> TempDir {
     #[cfg(windows)]
     put(&w.join("model/engine.exe"), b"engine");
     for name in INPUTS {
-        put(&w.join("model/Input").join(name), b"data");
+        put(&w.join("model/input").join(name), b"data");
     }
     temp
 }
@@ -96,7 +92,7 @@ fn example_and_configuration_contract() {
     let mut r = request(w);
     r.gpkg_path = Some("geometry.gpkg".into());
     r.engine_executable = Some("model/engine".into());
-    r.engine_input_dir = Some("model/Input".into());
+    r.engine_input_dir = Some("model/input".into());
     assert!(inspect(r).ok);
     fs::remove_file(w.join("config.toml")).unwrap();
     let mut r = request(w);
@@ -108,14 +104,14 @@ fn aggregates_failures_and_suppresses_children() {
     let t = fixture();
     let w = t.path();
     fs::remove_file(w.join("geometry.gpkg")).unwrap();
-    put(&w.join("model/Input/albiaf.hig"), b"");
-    fs::remove_file(w.join("model/Input/Cell.hig")).unwrap();
-    fs::create_dir(w.join("model/Input/Cell.hig")).unwrap();
+    put(&w.join("model/input/vegetation.par"), b"");
+    fs::remove_file(w.join("model/input/mini.gtp")).unwrap();
+    fs::create_dir(w.join("model/input/mini.gtp")).unwrap();
     let r = inspect(request(w));
     assert!(!r.ok);
     assert_eq!(code(&r, "geometry"), mgb_ops::FindingCode::Missing);
     assert_eq!(
-        code(&r, "engine.input.albiaf.hig"),
+        code(&r, "engine.input.vegetation.par"),
         mgb_ops::FindingCode::Empty
     );
     assert_eq!(
@@ -137,7 +133,7 @@ fn aggregates_failures_and_suppresses_children() {
     assert!(
         !r.findings
             .iter()
-            .any(|f| f.check == "engine.input.albiaf.hig")
+            .any(|f| f.check == "engine.input.vegetation.par")
     );
 }
 #[cfg(unix)]
@@ -163,11 +159,11 @@ fn permissions_and_symlinks() {
         code(&inspect(request(w)), "geometry"),
         mgb_ops::FindingCode::Missing
     );
-    let input = w.join("model/Input/albiaf.hig");
+    let input = w.join("model/input/vegetation.par");
     fs::set_permissions(&input, fs::Permissions::from_mode(0o000)).unwrap();
     if fs::File::open(&input).is_err() {
         assert_eq!(
-            code(&inspect(request(w)), "engine.input.albiaf.hig"),
+            code(&inspect(request(w)), "engine.input.vegetation.par"),
             mgb_ops::FindingCode::Unreadable
         );
     }
@@ -293,7 +289,7 @@ fn config_precedence_and_invalid_values() {
     );
     let mut req = request(w);
     req.engine_executable = Some("model/engine".into());
-    req.engine_input_dir = Some("model/Input".into());
+    req.engine_input_dir = Some("model/input".into());
     assert!(inspect(req).ok);
     for source in ["", "[spatial]\n", "[model]\n"] {
         put(&cfg, source.as_bytes());
@@ -315,7 +311,7 @@ fn config_precedence_and_invalid_values() {
         let mut req = request(w);
         req.gpkg_path = Some("geometry.gpkg".into());
         req.engine_executable = Some("model/engine".into());
-        req.engine_input_dir = Some("model/Input".into());
+        req.engine_input_dir = Some("model/input".into());
         let report = inspect(req);
         assert_eq!(
             code(&report, "config"),

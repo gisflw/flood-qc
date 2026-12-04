@@ -252,7 +252,7 @@ pub fn validate_replacement(r: &ObservationReplacement) -> Result<(), Observatio
     }
     nonempty(&r.replacement_id, "replacement ID")?;
     nonempty(&r.station_id, "replacement station")?;
-    if !matches!(r.variable.as_str(), "rain" | "flow")
+    if !matches!(r.variable.as_str(), "rain" | "flow" | "level")
         || (r.kind == ReplacementKind::Point && r.end_at.is_some())
         || r.end_at.is_some_and(|end| end <= r.start_at)
     {

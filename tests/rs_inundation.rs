@@ -131,7 +131,17 @@ fn flood_source(
     let timeline = &expected.timeline;
     let times = timeline.historical_count + timeline.forecast_count;
     assert_eq!(depths.len(), times * ids.len());
-    let provenance = serde_json::json!({"source_ids":["saved-rs-handtudo"], "processing":{"flood_source":{"scenario":scenario,"depth_datum":"model_channel_bed"}}}).to_string();
+    let provenance = serde_json::json!({"source_ids":["saved-rs-handtudo"], "processing":{"flood_source":{"scenario":scenario,"datum":"HAND_relative_signed","reference_transform":"frozen bed depth minus selected channel depth"}}}).to_string();
+    // Adapt this historical reference producer explicitly. The application has
+    // one signed HAND-relative schema and no reader for the retired bed-depth layout.
+    let hand: Vec<f32> = depths
+        .chunks_exact(ids.len())
+        .flat_map(|row| {
+            row.iter()
+                .zip(channel)
+                .map(|(depth, channel)| depth - channel)
+        })
+        .collect();
     let origin = timeline.first_end - Duration::hours(1);
     let units = format!("seconds since {}", origin.format("%Y-%m-%d %H:%M:%S"));
     hdf::flood_source(
@@ -141,7 +151,7 @@ fn flood_source(
         timeline.historical_count,
         &provenance,
         ids,
-        (depths, channel),
+        (&hand, channel),
     );
 }
 

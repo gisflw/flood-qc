@@ -110,6 +110,9 @@ pub(super) fn validate_baseline(
     geometry: &Path,
 ) -> Result<(), String> {
     let cfg = super::configuration::Configuration::read(&input.join(&files.controls))?;
+    if cfg.model.hotstart_read_mode != 0 {
+        return Err("restart is disabled pending Ops continuous/split qualification; provide reviewed config.nml with hotstart_read_mode=0".into());
+    }
     let (basins, topology) = crate::store::read_mini_topology(geometry)?;
     if basins.mini_ids.len() != cfg.model.catchment_count
         || basins
@@ -195,13 +198,13 @@ pub(super) fn validate_baseline(
         )?;
     }
     // Soil and vegetation are fixed-field modern files with absolute parameters.
-    super::calibration::validate_modern_parameters(input, files, &cfg)?;
+    super::calibration::validate_modern_parameters(input, files, &cfg, geometry, None)?;
     for name in files.selected_inputs(input)? {
         if !input.join(&name).is_file() {
             return Err(format!("missing modern engine input {}", name.display()));
         }
     }
-    super::forcing::validate_boundary_geometry(files, input, &cfg, &topology)?;
+    super::forcing::validate_boundary_geometry(files, input, &cfg, &topology, geometry)?;
     Ok(())
 }
 fn validate_binary(path: &Path, count: usize, width: usize) -> Result<(), String> {
@@ -285,13 +288,26 @@ fn write_metadata_inner(
             4,
         )?;
         let offset = usize::try_from((first_start - original_start).num_hours())
-            .map_err(|_| "meteorology offset overflow")?
-            * cfg.model.catchment_count
-            * 4;
+            .ok()
+            .and_then(|n| n.checked_mul(cfg.model.catchment_count))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or("meteorology offset overflow")?;
         let bytes = fs::read(input.join(name)).map_err(|e| InputFailure::Io(e.to_string()))?;
         fs::write(
             input.join(name),
-            &bytes[offset..offset + total * cfg.model.catchment_count * 4],
+            bytes
+                .get(
+                    offset
+                        ..offset
+                            .checked_add(
+                                total
+                                    .checked_mul(cfg.model.catchment_count)
+                                    .and_then(|n| n.checked_mul(4))
+                                    .ok_or("meteorology length overflow")?,
+                            )
+                            .ok_or("meteorology offset overflow")?,
+                )
+                .ok_or("meteorology coverage mismatch")?,
         )
         .map_err(|e| InputFailure::Io(e.to_string()))?;
     }
@@ -306,4 +322,109 @@ fn write_metadata_inner(
     cfg.output.write_flooded_level = u32::from(cfg.routing.routing_mode == 1);
     fs::write(path, cfg.serialize()).map_err(|e| InputFailure::Io(e.to_string()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+    use crate::store::{IntervalAxis, Provenance, TimeInterval};
+    #[test]
+    fn rainfall_is_time_major_little_endian_and_keeps_zero() {
+        let at: NaiveDateTime = "2026-07-31T23:00:00".parse().unwrap();
+        let mut f = BasinForcing {
+            timeline: IntervalAxis {
+                time_zone: "UTC".into(),
+                bounds: (0..3)
+                    .map(|h| TimeInterval {
+                        start: at + chrono::Duration::hours(h),
+                        end: at + chrono::Duration::hours(h + 1),
+                    })
+                    .collect(),
+            },
+            basins: BasinGeometry {
+                mini_ids: vec![1, 2],
+                longitudes: vec![0.0, 1.0],
+                latitudes: vec![0.0, 1.0],
+                source: Provenance {
+                    source_ids: vec![],
+                    processing: serde_json::Value::Null,
+                },
+            },
+            values: vec![1.0, 0.0, 0.0, 9.25, 2.0, 4.0],
+            valid: vec![true; 6],
+            provenance: Provenance {
+                source_ids: vec![],
+                processing: serde_json::Value::Null,
+            },
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("precipitation.bin");
+        write_rainfall(&path, &f).unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            [1.0_f32, 0.0, 0.0, 9.25, 2.0, 4.0]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+        f.valid[0] = false;
+        assert!(write_rainfall(&path, &f).is_err());
+        f.valid[0] = true;
+        f.values[0] = f64::MAX;
+        assert!(write_rainfall(&path, &f).is_err());
+        assert!(matches!(
+            read_basin_geometry(&dir.path().join("absent")),
+            Err(super::super::ModelError::Io(_))
+        ));
+    }
+    #[test]
+    fn interval_start_labels_cross_the_month_boundary_without_an_extra_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path();
+        crate::model::test_inputs::install(input);
+        let files = super::super::river();
+        let basins = read_basin_geometry(&input.join(&files.geometry)).unwrap();
+        let first = "2026-08-01T00:00:00".parse().unwrap();
+        write_metadata(files, input, first, 3, &basins).unwrap();
+        let cfg =
+            super::super::configuration::Configuration::read(&input.join(&files.controls)).unwrap();
+        assert_eq!(cfg.model.simulation_start, "2026-07-31 23:00");
+        assert_eq!(cfg.model.simulation_end, "2026-08-01 01:00");
+        assert!(!input.join("Previsao.meta").exists());
+        assert_eq!(cfg.output.write_discharge, 1);
+        assert_eq!(cfg.output.write_water_surface_elevation, 1);
+    }
+    #[test]
+    fn nested_boundary_inputs_are_frozen_and_revalidated_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("model");
+        crate::model::test_inputs::install(&source);
+        let files = super::super::river();
+        let path = source.join(&files.controls);
+        let mut cfg = super::super::configuration::Configuration::read(&path).unwrap();
+        cfg.routing.boundaries_enabled = 1;
+        fs::write(path, cfg.serialize()).unwrap();
+        fs::create_dir(source.join("boundary_series")).unwrap();
+        fs::write(source.join("boundaries.txt"),"# boundary_id catchment role condition mode series_id timescale_seconds kp\ngauge 1 prescription stage interpolated gauge 3600 0\n").unwrap();
+        fs::write(
+            source.join("boundary_series/gauge.txt"),
+            "2026 7 10 0 0\n2026 7 10 1 NA\n2026 7 10 8 2\n",
+        )
+        .unwrap();
+        let target = dir.path().join("frozen");
+        super::super::stage_baseline(files, &source, &source.join(&files.geometry), &target)
+            .unwrap();
+        fs::remove_dir_all(&source).unwrap();
+        validate_baseline(files, &target, &target.join(&files.geometry)).unwrap();
+        let frozen =
+            super::super::configuration::Configuration::read(&target.join(&files.controls))
+                .unwrap();
+        super::super::forcing::validate_series_coverage(files, &target, &frozen).unwrap();
+        fs::write(
+            target.join("boundary_series/gauge.txt"),
+            "2026 7 10 0 0\n2026 7 10 7 2\n",
+        )
+        .unwrap();
+        assert!(super::super::forcing::validate_series_coverage(files, &target, &frozen).is_err());
+    }
 }

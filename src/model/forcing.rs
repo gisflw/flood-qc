@@ -52,7 +52,20 @@ fn boundaries(path: &Path) -> Result<Vec<Boundary>, String> {
         if s.starts_with('#') {
             let cols: Vec<_> = s.trim_start_matches('#').split_whitespace().collect();
             if cols.first() == Some(&"boundary_id") {
-                pi = cols.last() == Some(&"kp");
+                pi = cols
+                    == [
+                        "boundary_id",
+                        "catchment",
+                        "role",
+                        "condition",
+                        "mode",
+                        "series_id",
+                        "timescale_seconds",
+                        "kp",
+                    ];
+                if cols.last() == Some(&"kp") && !pi {
+                    return Err("invalid labelled boundary response header".into());
+                }
             }
             continue;
         }
@@ -168,13 +181,41 @@ pub(super) fn validate_boundary_geometry(
     input: &Path,
     cfg: &Configuration,
     topology: &[MiniTopology],
+    geometry_path: &Path,
 ) -> Result<(), String> {
+    let geometry = fs::read_to_string(geometry_path).map_err(|e| e.to_string())?;
+    let controls: Vec<_> = geometry
+        .lines()
+        .skip(1)
+        .filter(|s| !s.trim().is_empty())
+        .map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let sub = fields
+                .get(4)
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or("invalid geometry subbasin")?;
+            let route = fields
+                .get(13)
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|n| *n <= 1)
+                .ok_or("invalid catchment routing method")?;
+            Ok((
+                sub >= cfg.model.first_subbasin && sub <= cfg.model.last_subbasin,
+                cfg.routing.routing_mode == 1 && route == 1,
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     if cfg.routing.boundaries_enabled == 1 {
         for b in boundaries(&input.join(&files.boundaries))? {
             let node = topology
                 .get(b.catchment - 1)
                 .ok_or("boundary catchment outside selected geometry")?;
-            if cfg.routing.routing_mode == 0 && (b.outlet || b.stage)
+            let (active, inertial) = controls
+                .get(b.catchment - 1)
+                .copied()
+                .ok_or("boundary geometry mismatch")?;
+            if !active
+                || !inertial && (b.outlet || b.stage)
                 || b.outlet && node.downstream.is_some()
             {
                 return Err(format!(
@@ -184,17 +225,45 @@ pub(super) fn validate_boundary_geometry(
             }
         }
     }
+    if cfg.routing.lateral_connections_enabled == 1 {
+        let mut ids = HashSet::new();
+        for row in lines(&input.join(&files.connectivity))? {
+            let f: Vec<_> = row.split_whitespace().collect();
+            if f.first() == Some(&"connection_id") {
+                continue;
+            }
+            if f.len() != 8 || !ids.insert(id(f[0])?) || f[3] != "open" {
+                return Err("invalid or repeated lateral connection".into());
+            }
+            for index in [1, 2] {
+                let n = f[index]
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .filter(|n| *n < controls.len())
+                    .ok_or("connection catchment outside geometry")?;
+                if controls[n] != (true, true) {
+                    return Err("connections require active inertial catchments".into());
+                }
+            }
+            if f[1] == f[2] || f[4..7].iter().any(|v| !matches!(number(v),Ok(n) if n>0.0)) {
+                return Err("invalid lateral connection geometry".into());
+            }
+            number(f[7])?;
+        }
+    }
     if cfg.routing.wind_stress_enabled == 1 {
         wind_references(&input.join(&files.wind))?;
         for row in lines(&input.join(&files.wind))? {
-            let n = row
-                .split_whitespace()
-                .next()
-                .unwrap()
+            let f: Vec<_> = row.split_whitespace().collect();
+            let n = f[0]
                 .parse::<usize>()
                 .map_err(|_| "invalid wind catchment")?;
             if n > topology.len() {
                 return Err("wind catchment outside geometry".into());
+            }
+            if number(f[2])? > 0.0 && controls[n - 1] != (true, true) {
+                return Err("wind stress requires active inertial catchments".into());
             }
         }
     }
@@ -237,6 +306,13 @@ pub(super) fn validate_series_coverage(
 ) -> Result<(), String> {
     let start = cfg.start()?;
     let end = cfg.end()? + chrono::Duration::hours(1);
+    let geometry = fs::read_to_string(input.join(&files.geometry)).map_err(|e| e.to_string())?;
+    let routes: Vec<_> = geometry
+        .lines()
+        .skip(1)
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.split_whitespace().nth(13) == Some("1"))
+        .collect();
     if cfg.routing.boundaries_enabled == 1 {
         for b in boundaries(&input.join(&files.boundaries))? {
             let Some(reference) = b.series else { continue };
@@ -246,18 +322,16 @@ pub(super) fn validate_series_coverage(
                     .join(format!("{reference}.txt")),
                 false,
             )?;
-            if cfg.routing.routing_mode == 0
+            if (cfg.routing.routing_mode == 0
+                || !routes.get(b.catchment - 1).copied().unwrap_or(false))
                 && !b.stage
                 && values.iter().flat_map(|(_, v)| v).any(|v| *v < 0.0)
             {
                 return Err("Muskingum flow observations cannot be negative".into());
             }
             if b.interpolated {
-                if values.len() < 2
-                    || values[0].0 > start
-                    || values.last().unwrap().0 < end
-                    || values.iter().any(|(_, v)| v.is_none())
-                {
+                let valid: Vec<_> = values.iter().filter(|(_, v)| v.is_some()).collect();
+                if valid.len() < 2 || valid[0].0 > start || valid.last().unwrap().0 < end {
                     return Err(format!(
                         "site {} requires interpolated closing coverage through {end}",
                         b.id
@@ -472,6 +546,6 @@ fn write_inner(
     }
     fs::write(path, cfg.serialize()).map_err(|e| e.to_string())?;
     let (_, topology) = crate::store::read_mini_topology(&input.join(&files.geometry))?;
-    validate_boundary_geometry(files, input, &cfg, &topology)?;
+    validate_boundary_geometry(files, input, &cfg, &topology, &input.join(&files.geometry))?;
     validate_series_coverage(files, input, &cfg)
 }

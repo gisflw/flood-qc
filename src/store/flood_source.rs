@@ -12,7 +12,7 @@ pub(crate) const FLOOD_SOURCE_DIAGNOSTIC: &str = "flood_source_unavailable.txt";
 pub(crate) struct FloodSource {
     pub(crate) timeline: IntervalAxis,
     pub(crate) mini_ids: Vec<i64>,
-    pub(crate) depth_m: Vec<f32>,
+    pub(crate) hand_relative_level_m: Vec<f32>,
     pub(crate) channel_depth_m: Vec<f32>,
     pub(crate) historical_count: usize,
     pub(crate) provenance: Provenance,
@@ -29,10 +29,13 @@ impl FloodSource {
         if self.historical_count == 0
             || self.historical_count > times
             || minis == 0
-            || times.checked_mul(minis) != Some(self.depth_m.len())
+            || times.checked_mul(minis) != Some(self.hand_relative_level_m.len())
             || self.channel_depth_m.len() != minis
             || self.mini_ids.iter().any(|id| *id <= 0 || !seen.insert(id))
-            || self.depth_m.iter().any(|value| !value.is_finite())
+            || self
+                .hand_relative_level_m
+                .iter()
+                .any(|value| !value.is_finite())
             || self
                 .channel_depth_m
                 .iter()
@@ -64,7 +67,7 @@ fn write_source(path: &Path, source: &FloodSource) -> Result<(), StoreError> {
         (
             "hand_relative_level",
             &["time", "basin"][..],
-            &source.depth_m,
+            &source.hand_relative_level_m,
         ),
         ("channel_depth", &["basin"][..], &source.channel_depth_m),
     ] {
@@ -124,7 +127,7 @@ pub(crate) fn read_flood_source(path: &Path) -> Result<FloodSource, StoreError> 
     let source = FloodSource {
         timeline,
         mini_ids: ints(array(&dataset, "mini_id", DataType::I64, &["basin"])?)?,
-        depth_m: float32(array(
+        hand_relative_level_m: float32(array(
             &dataset,
             "hand_relative_level",
             DataType::F32,

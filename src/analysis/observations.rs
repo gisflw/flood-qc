@@ -372,7 +372,7 @@ pub fn effective_review_observations(
         if !replacements.insert(&r.replacement_id) {
             return Err(error(format!("duplicate replacement {}", r.replacement_id)));
         }
-        if !matches!(r.variable.as_str(), "rain" | "flow")
+        if !matches!(r.variable.as_str(), "rain" | "flow" | "level")
             || (r.kind == ReplacementKind::Point && r.end_at.is_some())
             || r.end_at.is_some_and(|end| end <= r.start_at)
             || r.value.is_some_and(|v| !v.is_finite())

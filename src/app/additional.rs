@@ -1,8 +1,8 @@
 use super::request::ValidatedRequest;
 use crate::store::{CalibrationDocument, ForcingDocument, PreparationDocument};
 use crate::store::{
-    IntervalAxis, ObservationInputs, ObservationReplacement, ObservationStore,
-    PreparedAdditionalForcing, ReservoirSchedules, WindObservations, digest_file,
+    IntervalAxis, ObservationInputs, ObservationStore, PreparedAdditionalForcing,
+    ReservoirSchedules, WindObservations, digest_file,
 };
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -130,7 +130,6 @@ pub(super) fn capture(
     staging: &Path,
     request: &ValidatedRequest,
     observations: &ObservationInputs,
-    registered: &[ObservationReplacement],
 ) -> Result<Option<AdditionalInputs>, String> {
     let Some(doc) = request
         .document
@@ -163,7 +162,6 @@ pub(super) fn capture(
         .bounds
         .extend(request.forecast.bounds.iter().cloned());
     let hourly = observations.clone();
-    let _ = registered;
     let prepared = crate::analysis::prepare_additional_forcing(
         &timeline,
         &doc.mappings,

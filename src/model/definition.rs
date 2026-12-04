@@ -178,5 +178,6 @@ pub(crate) fn stage_baseline(
         crate::store::copy_staged_tree(&source.join(name), &destination)?;
     }
     crate::store::copy_staged_tree(geometry, &target.join(&files.geometry))?;
+    super::input::validate_baseline(files, target, &target.join(&files.geometry))?;
     Ok(())
 }

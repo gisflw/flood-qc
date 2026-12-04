@@ -180,7 +180,7 @@ impl ReservoirSchedules {
             .samples
             .iter()
             .flat_map(|row| row.flow_m3s)
-            .any(|value| !valid_flow(value))
+            .any(|value| !(value as f32).is_finite())
         {
             return Err(ValueError("invalid scheduled reservoir release".into()));
         }
@@ -429,7 +429,6 @@ impl PreparedAdditionalForcing {
                 if samples.len() < 2
                     || samples[0].at > self.timeline.bounds[0].start
                     || samples.last().unwrap().at < self.timeline.bounds.last().unwrap().end
-                    || samples.len() != prepared.samples.len()
                 {
                     return Err(ValueError("interpolated river series requires valid closing coverage through the final interval end".into()));
                 }

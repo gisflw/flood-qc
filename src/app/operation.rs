@@ -598,7 +598,7 @@ fn validate_recipe(
         (crate::store::ObservationInputs::default(), Vec::new())
     } else {
         observations
-            .read_selection_with_stations(&selection, &historical, &[], &extra_stations)
+            .read_selection_with_stations(&selection, &first.timeline, &[], &extra_stations)
             .map_err(|e| e.to_string())?
     };
 
@@ -1373,7 +1373,7 @@ fn run_scenario(
         );
         processing.insert("snapshot_sha256".into(), snapshot_hash.into());
         processing.insert(
-            "engine_source_commit".into(),
+            "engine_protocol_source_commit".into(),
             plan.definition.source_commit.clone().into(),
         );
         if snapshot.join("forcing/additional.toml").is_file()

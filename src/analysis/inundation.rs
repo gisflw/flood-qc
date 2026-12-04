@@ -10,17 +10,16 @@ struct StageRange {
 }
 
 impl InundationStages {
-    pub(crate) fn new(depth_m: &[f32], channel_depth_m: &[f32]) -> Self {
-        let mut ranges: Vec<_> = channel_depth_m
-            .iter()
+    pub(crate) fn new(hand_relative_level_m: &[f32], mini_count: usize) -> Self {
+        let mut ranges: Vec<_> = (0..mini_count)
             .map(|_| StageRange {
                 min: f32::INFINITY,
                 max: f32::NEG_INFINITY,
                 has_missing: false,
             })
             .collect();
-        let mut above_z0 = Vec::with_capacity(depth_m.len());
-        for depth in depth_m.chunks_exact(channel_depth_m.len()) {
+        let mut above_z0 = Vec::with_capacity(hand_relative_level_m.len());
+        for depth in hand_relative_level_m.chunks_exact(mini_count) {
             for (depth, range) in depth.iter().zip(&mut ranges) {
                 let stage = *depth;
                 if stage.is_finite() {
@@ -132,6 +131,22 @@ mod tests {
     use super::{InundationStages, update_tile, wet_fraction};
 
     #[test]
+    fn signed_hand_levels_keep_negative_and_zero_thresholds() {
+        let stages = InundationStages::new(&[-1.0, 0.0], 2);
+        let cells = [
+            Some((-2.0, 0)),
+            Some((-1.0, 0)),
+            Some((-0.5, 0)),
+            Some((-0.5, 1)),
+            Some((0.0, 1)),
+        ];
+        let mut mask = Vec::new();
+        let mut changing = Vec::new();
+        assert!(stages.initialize_tile(&cells, &mut mask, &mut changing));
+        assert_eq!(mask, [1, 0, 0, 1, 0]);
+    }
+
+    #[test]
     fn compares_strictly_above_z0_and_summarizes_actual_edge_pixels() {
         let cells = [
             Some((1., 0)),
@@ -141,7 +156,7 @@ mod tests {
             Some((1., 1)),
             None,
         ];
-        let stages = InundationStages::new(&[3., 3.], &[2., 1.]);
+        let stages = InundationStages::new(&[1., 2.], 2);
         let mut mask = Vec::new();
         let mut changing = Vec::new();
         assert!(stages.initialize_tile(&cells, &mut mask, &mut changing));
@@ -166,20 +181,20 @@ mod tests {
         ];
         let stages = InundationStages::new(
             &[
-                3.,
+                1.,
                 f32::NAN,
                 f32::NAN,
-                4.,
-                3.,
+                2.,
+                2.,
                 f32::INFINITY,
-                4.,
-                3.,
+                2.,
+                2.,
                 f32::NAN,
-                3.,
+                1.,
                 f32::NAN,
                 f32::INFINITY,
             ],
-            &[2., 1., 1.],
+            3,
         );
         let mut mask = Vec::new();
         let mut changing = Vec::new();

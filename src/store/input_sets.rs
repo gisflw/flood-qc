@@ -1174,7 +1174,9 @@ fn snapshot_observations(
         .parse::<chrono::NaiveDateTime>()
         .map_err(|e| e.to_string())?;
     let end = doc
-        .historical_last_end
+        .forecast_last_end
+        .as_ref()
+        .unwrap_or(&doc.historical_last_end)
         .parse::<chrono::NaiveDateTime>()
         .map_err(|e| e.to_string())?;
     let mut bounds = Vec::new();

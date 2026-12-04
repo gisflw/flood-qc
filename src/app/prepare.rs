@@ -369,7 +369,6 @@ struct CapturedSources {
     children: Vec<(String, ValidatedRequest, CapturedSources)>,
     geometry: BasinGeometry,
     inputs: ObservationInputs,
-    source_replacements: Vec<ObservationReplacement>,
     forecasts: Vec<(crate::store::ForecastAsset, crate::store::GridSeries)>,
     recipe: ExecutionRecipe,
     imerg: Option<crate::store::GridSeries>,
@@ -759,7 +758,6 @@ fn capture_sources(
         children,
         geometry,
         inputs,
-        source_replacements,
         forecasts: selected_forecasts.collect(),
         recipe,
         imerg,
@@ -876,7 +874,6 @@ fn capture_independent(
         children,
         geometry,
         inputs: ObservationInputs::default(),
-        source_replacements: Vec::new(),
         forecasts: Vec::new(),
         recipe,
         imerg: None,
@@ -917,14 +914,12 @@ fn materialize_sources(
         children,
         geometry,
         inputs,
-        source_replacements,
         forecasts,
         recipe,
         imerg,
     } = captured;
-    if let Some(additional) =
-        super::additional::capture(stage, accepted, &inputs, &source_replacements)
-            .map_err(|e| source_error(request_path, e))?
+    if let Some(additional) = super::additional::capture(stage, accepted, &inputs)
+        .map_err(|e| source_error(request_path, e))?
     {
         write_json(&stage.join("forcing/additional.toml"), &additional.prepared)?;
     }
@@ -1233,7 +1228,6 @@ pub(super) fn materialize_input_root(
             )
             .map_err(|e| source_error(&doc.observed.path, e))?
     };
-    let source_replacements = recipe.registered_replacements.clone();
     inputs.replacements = recipe.replacement_values.clone();
     let selected = recipe.selected_series.clone();
     inputs.series.retain(|series| {
@@ -1266,7 +1260,6 @@ pub(super) fn materialize_input_root(
         children: Vec::new(),
         geometry,
         inputs,
-        source_replacements,
         forecasts,
         recipe,
         imerg: load_captured_imerg(

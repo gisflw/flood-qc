@@ -60,7 +60,7 @@ file, even when flags supply every setting. Its default location is
 | --- | --- | --- |
 | `spatial.mini_layers` | Required nonempty string | `--gpkg-path` |
 | `model.executable` | Linux `model/engine`, Windows `model/engine.exe` | `--engine-executable` |
-| `model.input_dir` | `model/Input` | `--engine-input-dir` |
+| `model.input_dir` | `model/input` | `--engine-input-dir` |
 
 Precedence is defaults, file, then explicit flags. Omitted tables are permitted
 when defaults/flags supply all required values. Reject unknown keys at every
@@ -155,20 +155,36 @@ inputs must be readable, nonempty regular files. Check existence, kind,
 readability, nonempty contents, then Linux executable bits, reporting each
 resource's first failure. Read only a bounded amount of prerequisite file bytes.
 
-Required filenames relative to `engine.input_dir`, in report order:
+Required basic filenames relative to `model.input_dir`, in report order:
 
 | Group | Files |
 | --- | --- |
-| Simulation controls and geometry | `PARHIG.hig`, `Cell.hig` |
-| Calibration and hydraulic support | `albiaf.hig`, `paruso.hig`, `COTA_AREA.FLP`, `face.con`, `Azimute_Mini.txt` |
-| Supporting parameters | `medias.cli`, `FCORPLU.txt`, `curvas_chave_parametros.txt` |
+| Controls and geometry | `config.nml`, `mini.gtp` |
+| Parameters | `vegetation.par`, `soil.par`, `climate.reg`, `monthly_climatology.bin` |
 
-The tool-owned regional engine definition supplies this list and derives its
-`MINI.gtp` alias from selected geometry. Previsao.meta is generated transiently. The engine trace in
-the [RS reference](../../references/regression/rs-hourly/README.md) and legacy
-rainfall preparation establish the list. Do not require every discovered input,
-`HAND_Flood.asc`, backups, forcing binaries, observed flows/levels, wind, saved
-state, or run-specific dates/horizons.
+The tool-owned [mgb-core-river definition](../../assets/engines/mgb-core-river.toml)
+supplies this list. Inspection checks these basic files without parsing their
+scientific contents or conditional settings. Preparation additionally validates
+counts, topology, HRU percentages, modern parameter shapes, climatology and
+conditional input references. A reviewed modern model input folder is required;
+renaming regional files does not convert their formats or parameter meanings.
+
+The engine uses `config.nml` groups `model`, `forcing`, `routing` and `output`.
+The selected model supplies physical settings, entity counts, routing and enabled
+capabilities. Ops supplies the complete simulation window, required outputs,
+thread count and requested state writes. Inertial routing needs `flood_stage.bin`
+(one little-endian int32 bottom elevation per catchment) and `flood_area.bin`
+(100 little-endian f64 areas per catchment). Climatology contains 60 catchment
+vectors of f32 values: twelve months each of temperature, humidity, radiation,
+wind speed and pressure. These bytes are qualified on little-endian Linux only.
+
+Enabled meteorological series, `floodplain_connections.txt`, `boundaries.txt`,
+`wind_parameters.txt` and every referenced `boundary_series/<id>.txt` and
+`wind_direction/<id>.txt` are captured with their controls. Disabled extensions
+need no supporting files. Local sites explicitly select a prescription role,
+quantity, sampling, response timescale and labelled proportional gain; outlet
+records select a downstream hydraulic condition. See [forcing and state](saved-data.md#forcing-state-and-calibration).
+The retired regional definition and incompatible recipes fail with no conversion.
 
 Report metadata presence of the optional registry, workspace cache, and runs directory. Absence or inaccessible metadata is informational. Inspection
 does not load those stores or determine which generation is active.

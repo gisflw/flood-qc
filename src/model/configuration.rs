@@ -1,5 +1,5 @@
 //! The committed mgb-core namelist protocol. Ops owns dates, outputs and threads.
-use chrono::NaiveDateTime;
+use chrono::{Datelike, NaiveDateTime, Timelike};
 use std::{collections::BTreeMap, path::Path};
 #[derive(Clone, Debug)]
 pub(crate) struct Configuration {
@@ -334,9 +334,12 @@ impl Configuration {
         let f = &self.forcing;
         if m.catchment_count == 0
             || m.hru_count == 0
-            || m.hru_count > 99
+            || m.hru_count > 12
             || m.subbasin_count == 0
             || m.climate_region_count == 0
+            || m.subbasin_count > 505
+            || m.catchment_count > i32::MAX as usize
+            || r.thread_count > i32::MAX as usize
             || m.first_subbasin == 0
             || m.first_subbasin > m.last_subbasin
             || m.last_subbasin > m.subbasin_count
@@ -386,8 +389,56 @@ impl Configuration {
         {
             return Err("invalid or unsupported modern model settings".into());
         }
+        if [
+            m.initial_soil_water_fraction,
+            m.unrestricted_et_soil_water_fraction,
+            m.canopy_storage_per_lai,
+            m.subsurface_drainage_timescale,
+            r.downstream_boundary_slope,
+            r.reference_discharge_coefficient,
+            r.reference_discharge_exponent,
+        ]
+        .iter()
+        .any(|v| !(*v as f32).is_finite())
+            || [
+                self.output.write_discharge,
+                self.output.write_water_surface_elevation,
+                self.output.write_flooded_level,
+                self.output.write_runoff,
+                self.output.write_soil_water,
+                self.output.write_soil_saturation,
+                self.output.write_total_water_storage,
+                self.output.write_surface_water,
+                self.output.write_evapotranspiration,
+                self.output.write_interception_evaporation,
+                self.output.write_soil_vegetation_evapotranspiration,
+                self.output.write_open_water_evaporation,
+                self.output.write_water_hru_evaporation,
+                self.output.write_potential_open_water_evaporation,
+                self.output.write_groundwater_storage,
+                self.output.write_subsurface_storage,
+                self.output.write_surface_storage,
+                self.output.write_interception_storage,
+                self.output.write_groundwater_flux,
+                self.output.write_subsurface_flux,
+                self.output.write_surface_flux,
+                self.output.write_flooded_area,
+            ]
+            .iter()
+            .any(|v| *v > 1)
+        {
+            return Err(
+                "model parameter exceeds engine precision or output flag is invalid".into(),
+            );
+        }
         self.start()?;
         self.end()?;
+        if [self.start()?, self.end()?]
+            .iter()
+            .any(|t| t.minute() != 0 || !(1..=9999).contains(&t.year()))
+        {
+            return Err("Ops requires whole-hour engine labels in years 1 through 9999".into());
+        }
         if self.end()? < self.start()? {
             return Err("engine end precedes start".into());
         }
