@@ -7,17 +7,16 @@ use std::{
 
 use chrono::{DateTime, Datelike, Days, Months, NaiveDate, TimeDelta, Timelike, Utc};
 use chrono_tz::Tz;
-use reqwest::header::HeaderValue;
 use serde::Serialize;
 
 use super::OperationControl;
 use crate::adapters::{
-    BndmetProduct, ProviderError, SourceClient, hourly_bndmet_rain, hourly_bndmet_wind,
-    imerg_catalog, imerg_hour_depth, parse_bndmet, parse_ons, read_imerg_granule,
+    BndmetProduct, NormalizedImerg, ProviderError, SourceClient, hourly_bndmet_rain,
+    hourly_bndmet_wind, native_bndmet, native_ons, normalize_native_imerg,
 };
 use crate::store::{
-    DatasetSource, GridSeries, IntervalAxis, ObservationStore, ObservationValue, Provenance,
-    TimeInterval, WindObservations, digest_file, write_grid_series, write_new_atomic,
+    DatasetSource, IntervalAxis, ObservationStore, ObservationValue, TimeInterval,
+    WindObservations, write_grid_series,
 };
 
 #[derive(Clone, Debug)]
@@ -85,27 +84,24 @@ fn check_dates(first: NaiveDate, last: NaiveDate) -> Result<(), String> {
     }
 }
 
-fn secret(name: &str, prefix: &str) -> Result<HeaderValue, String> {
-    let value = std::env::var(name).map_err(|_| format!("Set {name} to enable acquisition"))?;
-    let value = value.trim();
-    if value.is_empty() {
-        return Err(format!("Set {name} to enable acquisition"));
-    }
-    let mut header = HeaderValue::from_str(&format!("{prefix}{value}"))
-        .map_err(|_| format!("{name} is not a usable HTTP credential"))?;
-    header.set_sensitive(true);
-    Ok(header)
+fn secret(name: &str) -> Result<String, String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("Set {name} to enable acquisition"))
 }
 
 struct Attempt<'a> {
     output: PathBuf,
     workspace: &'a Path,
-    _temporary: tempfile::TempDir,
     sources: Vec<DatasetSource>,
+    source_artifacts: Vec<chua::acquisition::SourceArtifact>,
     zone: Tz,
     control: &'a OperationControl,
     client: SourceClient,
     report: SourceAcquisitionReport,
+    _temporary: tempfile::TempDir,
 }
 
 impl<'a> Attempt<'a> {
@@ -129,12 +125,12 @@ impl<'a> Attempt<'a> {
             .prefix(".source-")
             .tempdir_in(request.workspace.join("downloads"))
             .map_err(|e| e.to_string())?;
-        fs::create_dir(temporary.path().join("raw")).map_err(|e| e.to_string())?;
         Ok(Self {
             output: temporary.path().into(),
             workspace: &request.workspace,
             _temporary: temporary,
             sources: Vec::new(),
+            source_artifacts: Vec::new(),
             zone: request.time_zone,
             control,
             client,
@@ -142,10 +138,7 @@ impl<'a> Attempt<'a> {
         })
     }
 
-    fn fetch(
-        &self,
-        mut request: impl FnMut() -> Result<Vec<u8>, ProviderError>,
-    ) -> Result<Vec<u8>, String> {
+    fn fetch<T>(&self, mut request: impl FnMut() -> Result<T, ProviderError>) -> Result<T, String> {
         let mut retry = 0;
         loop {
             self.control.check().map_err(|e| e.to_string())?;
@@ -162,26 +155,18 @@ impl<'a> Attempt<'a> {
         }
     }
 
-    fn original(
-        &mut self,
-        name: &str,
-        bytes: &[u8],
-        provider: &str,
-        start: Option<String>,
-        end: Option<String>,
-    ) -> Result<PathBuf, String> {
-        let path = self.output.join("raw").join(name);
-        write_new_atomic(&path, bytes)?;
-        let (sha256, byte_length) = digest_file(&path)?;
+    fn receipt(&mut self, source: &chua::acquisition::NativeSource, provider: &str) {
+        self.source_artifacts
+            .extend(source.source_artifacts.iter().cloned());
+        let receipt = &source.receipt;
         self.sources.push(DatasetSource {
             provider: provider.into(),
-            source_id: name.into(),
-            sha256,
-            byte_length,
-            request_start: start,
-            request_end: end,
+            source_id: receipt.identity.clone(),
+            sha256: receipt.sha256.clone(),
+            byte_length: receipt.byte_length,
+            request_start: Some(receipt.request_range.start.to_string()),
+            request_end: Some(receipt.request_range.end.to_string()),
         });
-        Ok(path)
     }
     fn register_observations(
         &mut self,
@@ -203,7 +188,7 @@ impl<'a> Attempt<'a> {
 
     fn bndmet(
         &mut self,
-        key: &HeaderValue,
+        key: &str,
         first: NaiveDate,
         last: NaiveDate,
         stations: BTreeSet<String>,
@@ -227,17 +212,35 @@ impl<'a> Attempt<'a> {
                 for (index, product) in products.iter().copied().enumerate() {
                     let source_before = self.sources.len();
                     let code = product.code();
-                    let data = self.fetch(|| self.client.bndmet(key, &station, code, start, end));
+                    let mut request = chua::acquisition::Request::new(
+                        chua::acquisition::Source::Bndmet,
+                        chua::acquisition::DateRange::new(start, end).map_err(|e| e.to_string())?,
+                    );
+                    request.stations = vec![station.clone()];
+                    request.variables = vec![product.variable().into()];
+                    request.source_timezone = Some(
+                        chrono_tz::America::Sao_Paulo
+                            .name()
+                            .parse()
+                            .map_err(|e| format!("{e}"))?,
+                    );
+                    let cancelled = || self.control.is_cancelled();
+                    let options = chua::acquisition::NativeOptions {
+                        timeout: Duration::from_secs(60),
+                        inmet_api_key: Some(key),
+                        source_timezone_is_default: true,
+                        cancelled: Some(&cancelled),
+                        ..Default::default()
+                    };
+                    let data = self.fetch(|| self.client.fetch(&request, &options, &self.output));
                     let result = match data {
-                        Ok(bytes) => {
-                            self.original(
-                                &format!("{station}-{code}-{start}--{end}.json"),
-                                &bytes,
-                                "inmet",
-                                Some(start.to_string()),
-                                Some(end.to_string()),
-                            )?;
-                            parse_bndmet(&bytes, &station, product, start, end)
+                        Ok(sources) => {
+                            let mut batches = vec![];
+                            for source in &sources {
+                                self.receipt(source, "inmet");
+                                batches.extend(source.batches.clone());
+                            }
+                            native_bndmet(&batches, &station, product)
                         }
                         Err(error) => Err(error),
                     };
@@ -343,27 +346,48 @@ impl<'a> Attempt<'a> {
         loop {
             self.control.check().map_err(|e| e.to_string())?;
             let source_before = self.sources.len();
-            let result = match self.fetch(|| self.client.ons(month)) {
-                Ok(bytes) => {
-                    self.original(
-                        &format!("DADOS_HIDROLOGICOS_HO_{}.csv", month.format("%Y_%m")),
-                        &bytes,
-                        "ons",
-                        Some(month.to_string()),
-                        Some(
-                            (month
-                                .checked_add_months(Months::new(1))
-                                .ok_or("ONS month overflow")?
-                                - TimeDelta::days(1))
-                            .to_string(),
-                        ),
-                    )?;
-                    parse_ons(&bytes, &reservoirs, first, last, self.zone)
+            let range_end = (month
+                .checked_add_months(Months::new(1))
+                .ok_or("ONS month overflow")?
+                - TimeDelta::days(1))
+            .min(last);
+            let mut request = chua::acquisition::Request::new(
+                chua::acquisition::Source::Ons,
+                chua::acquisition::DateRange::new(month.max(first), range_end)
+                    .map_err(|e| e.to_string())?,
+            );
+            request.stations = reservoirs.iter().cloned().collect();
+            let cancelled = || self.control.is_cancelled();
+            let options = chua::acquisition::NativeOptions {
+                timeout: Duration::from_secs(60),
+                cancelled: Some(&cancelled),
+                ons_record_policy:
+                    chua::acquisition::providers::ons::hourly::OnsRecordPolicy::Review,
+                ..Default::default()
+            };
+            let result = match self.fetch(|| self.client.fetch(&request, &options, &self.output)) {
+                Ok(sources) => {
+                    let mut batches = vec![];
+                    let mut invalid_measurements = vec![];
+                    for source in &sources {
+                        self.receipt(source, "ons");
+                        batches.extend(source.batches.clone());
+                        invalid_measurements.extend(source.invalid_measurements.iter().cloned());
+                    }
+                    native_ons(
+                        &batches,
+                        &invalid_measurements,
+                        &reservoirs,
+                        first,
+                        last,
+                        self.zone,
+                    )
                 }
                 Err(error) => Err(error),
             };
             match result {
                 Ok(data) => {
+                    conflicted.extend(data.conflicting_hours);
                     if data.non_hourly > 0 {
                         self.report.issues.push(format!(
                             "ONS {}: skipped {} unexpected non-hourly labels",
@@ -448,7 +472,7 @@ impl<'a> Attempt<'a> {
 
     fn imerg(
         &mut self,
-        key: &HeaderValue,
+        key: &str,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
         bbox: [f64; 4],
@@ -476,87 +500,40 @@ impl<'a> Attempt<'a> {
 
     fn imerg_day(
         &mut self,
-        key: &HeaderValue,
+        key: &str,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
         bbox: [f64; 4],
         timeline: IntervalAxis,
     ) -> Result<(), String> {
-        let temporal = format!(
-            "{},{}",
-            start.to_rfc3339(),
-            (end - TimeDelta::milliseconds(1)).to_rfc3339()
+        let mut request = chua::acquisition::Request::new(
+            chua::acquisition::Source::Imerg,
+            chua::acquisition::DateRange::new(start.date_naive(), start.date_naive())
+                .map_err(|e| e.to_string())?,
         );
-        let catalog = self.fetch(|| self.client.imerg_catalog(&temporal))?;
-        self.original(
-            &format!("cmr-{}.json", start.format("%Y%m%d")),
-            &catalog,
-            "nasa",
-            Some(start.to_rfc3339()),
-            Some(end.to_rfc3339()),
-        )?;
-        let granules = imerg_catalog(&catalog, start, end)?;
-        let source_start = self.sources.len();
-        let mut grid = None;
-        let mut values = Vec::new();
-        let mut valid = Vec::new();
-        let mut sources = Vec::new();
-        let mut at = start;
-        while at < end {
-            let mut fields = Vec::with_capacity(2);
-            for half in [at, at + TimeDelta::minutes(30)] {
-                let granule = &granules[&half];
-                let bytes = self
-                    .fetch(|| self.client.imerg_granule(&granule.url, key))
-                    .map_err(|e| format!("IMERG {}: {e}", granule.id))?;
-                let path = self.original(
-                    &granule.id,
-                    &bytes,
-                    "nasa",
-                    Some(half.to_rfc3339()),
-                    Some((half + TimeDelta::minutes(30)).to_rfc3339()),
-                )?;
-                drop(bytes);
-                sources.push((granule.id.clone(), digest_file(&path)?.0));
-                fields.push(
-                    read_imerg_granule(&path, bbox)
-                        .map_err(|e| format!("IMERG {}: {e}", granule.id))?,
-                );
-            }
-            if grid.as_ref().is_some_and(|g| g != &fields[0].grid) {
-                return Err("IMERG grid changed across hours".into());
-            }
-            for value in imerg_hour_depth(&fields[0], &fields[1])? {
-                valid.push(value.is_some());
-                values.push(value.unwrap_or(f64::NAN));
-            }
-            grid.get_or_insert_with(|| fields[0].grid.clone());
-            at += TimeDelta::hours(1);
-        }
-        let series = GridSeries {
-            timeline,
-            grid: grid.ok_or("no IMERG fields")?,
-            values,
-            valid,
-            provenance: Provenance {
-                source_ids: sources.iter().map(|(id, _)| id.clone()).collect(),
-                processing: serde_json::json!({
-                    "product": "GPM_3IMERGHHE.07",
-                    "operation_timezone": self.zone.name(),
-                    "half_hour_rate_units": "mm/hr",
-                    "hour_depth": "sum of both half-hour rates multiplied by 0.5 hours",
-                    "missing": "missing if either half hour is missing at the cell",
-                    "granule_sha256": sources,
-                }),
-            },
+        request.bbox = Some(bbox);
+        let cancelled = || self.control.is_cancelled();
+        let options = chua::acquisition::NativeOptions {
+            timeout: Duration::from_secs(60),
+            earthdata_token: Some(key),
+            cancelled: Some(&cancelled),
+            ..Default::default()
         };
+        let sources = self.fetch(|| self.client.fetch(&request, &options, &self.output))?;
+        let normalized = normalize_native_imerg(sources, start, end, bbox, self.zone)?;
+        if normalized.series.timeline != timeline {
+            return Err("IMERG normalized timeline differs".into());
+        }
+        self.publish_imerg_day(normalized)
+    }
+    fn publish_imerg_day(&mut self, normalized: NormalizedImerg) -> Result<(), String> {
         self.control.check().map_err(|e| e.to_string())?;
         let staged = tempfile::Builder::new()
             .prefix(".imerg-")
             .tempdir_in(&self.output)
             .map_err(|e| e.to_string())?;
         let source = staged.path().join("imerg.nc");
-        write_grid_series(&source, &series).map_err(|e| e.to_string())?;
+        write_grid_series(&source, &normalized.series).map_err(|e| e.to_string())?;
         fs::File::open(&source)
             .and_then(|file| file.sync_all())
             .map_err(|e| e.to_string())?;
@@ -564,7 +541,7 @@ impl<'a> Attempt<'a> {
         let id = crate::store::register_imerg_day_with_sources(
             self.workspace,
             &source,
-            self.sources[source_start..].to_vec(),
+            normalized.sources,
         )?;
         self.report
             .registered
@@ -645,7 +622,7 @@ pub fn acquire_source(
             } => {
                 check_dates(*first_date, *last_date)?;
                 let stations = codes(stations)?;
-                let key = secret("INMET_API_KEY", "")?;
+                let key = secret("INMET_API_KEY")?;
                 attempt.bndmet(&key, *first_date, *last_date, stations, *wind)
             }
             AcquisitionSource::OnsHourly {
@@ -659,7 +636,7 @@ pub fn acquire_source(
             }
             AcquisitionSource::ImergEarly { start, end, bbox } => {
                 imerg_timeline(*start, *end, *bbox, chrono_tz::UTC)?;
-                let key = secret("EARTHDATA_TOKEN", "Bearer ")?;
+                let key = secret("EARTHDATA_TOKEN")?;
                 attempt.imerg(&key, *start, *end, *bbox)
             }
         }
@@ -672,12 +649,65 @@ pub fn acquire_source(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn provider_values_are_registered_and_downloads_disappear_even_after_cancellation() {
-        let dir = tempfile::tempdir().unwrap();
-        let day = "2026-11-22".parse::<NaiveDate>().unwrap();
-        let request = SourceAcquisitionRequest {
-            workspace: dir.path().into(),
+    use crate::store::{ObservationSample, ObservationSelection};
+    fn test_directory() -> tempfile::TempDir {
+        fs::create_dir_all("runs").unwrap();
+        tempfile::tempdir_in("runs").unwrap()
+    }
+    fn native_import(
+        attempt: &mut Attempt<'_>,
+        source: chua::acquisition::Source,
+        name: &str,
+        bytes: &[u8],
+        variables: &[&str],
+        station: &str,
+    ) -> chua::acquisition::NativeSource {
+        let file = attempt.workspace.join(name);
+        fs::write(&file, bytes).unwrap();
+        let day: NaiveDate = "2026-11-22".parse().unwrap();
+        let end = if source == chua::acquisition::Source::Ons {
+            day.succ_opt().unwrap()
+        } else {
+            day
+        };
+        let mut request = chua::acquisition::Request::new(
+            source,
+            chua::acquisition::DateRange::new(day, end).unwrap(),
+        );
+        request.stations = vec![station.into()];
+        request.variables = variables.iter().map(|s| (*s).into()).collect();
+        let options = chua::acquisition::NativeOptions {
+            ons_record_policy: chua::acquisition::providers::ons::hourly::OnsRecordPolicy::Review,
+            ..Default::default()
+        };
+        let mut sources = vec![];
+        chua::acquisition::import_native_with_options(
+            &request,
+            &file,
+            name,
+            &attempt.output,
+            &options,
+            |source| {
+                sources.push(source);
+                Ok(())
+            },
+        )
+        .unwrap();
+        let source = sources.pop().unwrap();
+        attempt.receipt(
+            &source,
+            if source.receipt.source == chua::acquisition::Source::Ons {
+                "ons"
+            } else {
+                "inmet"
+            },
+        );
+        source
+    }
+    fn request(workspace: &Path) -> SourceAcquisitionRequest {
+        let day = "2026-11-22".parse().unwrap();
+        SourceAcquisitionRequest {
+            workspace: workspace.into(),
             time_zone: chrono_tz::UTC,
             source: AcquisitionSource::Bndmet {
                 first_date: day,
@@ -685,103 +715,228 @@ mod tests {
                 stations: vec!["A801".into()],
                 wind: false,
             },
-        };
+        }
+    }
+    #[test]
+    fn native_rain_revision_clears_stale_flags_and_retains_frozen_history() {
+        let dir = test_directory();
+        let request = request(dir.path());
         let control = OperationControl::default();
         let mut attempt = Attempt::new(&request, &control).unwrap();
-        let raw = br#"[["2026-11-22T09:00:00Z",0],["2026-11-22T10:00:00Z",2]]"#;
-        attempt
-            .original(
-                "A801-I175.json",
-                raw,
-                "inmet",
-                Some(day.to_string()),
-                Some(day.to_string()),
-            )
-            .unwrap();
+        let raw = br#"[["2026-11-22T09:00:00Z",0],["2026-11-22T10:00:00Z",2],["2026-11-22T11:00:00Z",null]]"#;
+        let source = native_import(
+            &mut attempt,
+            chua::acquisition::Source::Bndmet,
+            "rain.json",
+            raw,
+            &["rain"],
+            "A801",
+        );
         let sources = attempt.sources.clone();
-        let rain = parse_bndmet(raw, "A801", BndmetProduct::Rain, day, day).unwrap();
+        let rain = native_bndmet(&source.batches, "A801", BndmetProduct::Rain).unwrap();
         attempt.save_rain("A801", rain, &sources).unwrap();
-        let at = day.and_hms_opt(9, 0, 0).unwrap();
-        attempt
-            .register_observations(
-                "ons",
-                "R:inflow",
-                "flow",
-                &[(at, Some(ObservationValue::FlowM3s(-3.5)))],
-                &[DatasetSource {
-                    provider: "ons".into(),
-                    ..sources[0].clone()
-                }],
+        let at = "2026-11-22T10:00:00".parse().unwrap();
+        let window = IntervalAxis {
+            time_zone: "UTC".into(),
+            bounds: vec![TimeInterval {
+                start: at - TimeDelta::hours(2),
+                end: at + TimeDelta::hours(1),
+            }],
+        };
+        let root = super::super::observation_assets(dir.path());
+        let mut store = ObservationStore::open_writable(&root).unwrap();
+        let selection = ObservationSelection {
+            provider_codes: vec!["inmet".into()],
+            station_ids: vec!["inmet:A801".into()],
+        };
+        let (input, _) = store.read_selection(&selection, &window, &[]).unwrap();
+        assert!(
+            input
+                .samples
+                .iter()
+                .any(|s| s.value == Some(ObservationValue::RainMm(0.)))
+        );
+        assert!(input.samples.iter().any(|s| s.value.is_none()));
+        let id = input.samples[0].series_id.clone();
+        let revision = store.revision().unwrap();
+        let (_, flagged) = store
+            .replace_precipitation_flags_for_revision(
+                revision,
+                std::slice::from_ref(&id),
+                &window,
+                &[(id.clone(), at, "threshold".into())],
+                &input.samples,
             )
             .unwrap();
+        drop(store);
+        let unchanged = native_import(
+            &mut attempt,
+            chua::acquisition::Source::Bndmet,
+            "rain.json",
+            raw,
+            &["rain"],
+            "A801",
+        );
         attempt
-            .register_observations(
-                "ons",
-                "R:outflow",
-                "flow",
-                &[(at, Some(ObservationValue::FlowM3s(0.)))],
-                &[DatasetSource {
-                    provider: "ons".into(),
-                    ..sources[0].clone()
-                }],
+            .save_rain(
+                "A801",
+                native_bndmet(&unchanged.batches, "A801", BndmetProduct::Rain).unwrap(),
+                &[attempt.sources.last().unwrap().clone()],
             )
             .unwrap();
-        let speed = BTreeMap::from([
-            (at.and_utc(), Some(0.)),
-            ((at + TimeDelta::hours(1)).and_utc(), Some(2.)),
-        ]);
-        let direction = BTreeMap::from([(at.and_utc(), Some(360.))]);
+        assert_eq!(
+            ObservationStore::open_read_only(&root)
+                .unwrap()
+                .read_precipitation_flags(std::slice::from_ref(&id), &window)
+                .unwrap()
+                .len(),
+            1
+        );
+        let revised = native_import(
+            &mut attempt,
+            chua::acquisition::Source::Bndmet,
+            "rain-revised.json",
+            br#"[["2026-11-22T10:00:00Z",1]]"#,
+            &["rain"],
+            "A801",
+        );
+        let sources = vec![attempt.sources.last().unwrap().clone()];
         attempt
-            .save_wind("A801", &speed, &direction, sources.clone())
+            .save_rain(
+                "A801",
+                native_bndmet(&revised.batches, "A801", BndmetProduct::Rain).unwrap(),
+                &sources,
+            )
             .unwrap();
-        let wind = crate::store::read_station_wind(&attempt.report.registered[0]).unwrap();
-        assert_eq!(wind.samples[0].wind.unwrap().speed_mps, 0.);
-        assert_eq!(wind.samples[1].wind, None);
-        let registered = attempt.report.registered[0].clone();
-        let revision = attempt.report.revisions[0];
+        let latest = ObservationStore::open_read_only(&root).unwrap();
+        assert!(
+            latest
+                .read_precipitation_flags(std::slice::from_ref(&id), &window)
+                .unwrap()
+                .is_empty()
+        );
+        let (latest_input, _) = latest.read_selection(&selection, &window, &[]).unwrap();
+        assert!(latest_input.samples.contains(&ObservationSample {
+            series_id: id.clone(),
+            observed_at: at,
+            value: Some(ObservationValue::RainMm(1.))
+        }));
+        let historical = ObservationStore::open_revision(&root, flagged).unwrap();
+        assert_eq!(
+            historical
+                .read_precipitation_flags(std::slice::from_ref(&id), &window)
+                .unwrap()
+                .len(),
+            1
+        );
+        let (old, _) = historical.read_selection(&selection, &window, &[]).unwrap();
+        assert!(old.samples.contains(&ObservationSample {
+            series_id: id.clone(),
+            observed_at: at,
+            value: Some(ObservationValue::RainMm(2.))
+        }));
+        assert_eq!(latest.acquisition_provenance().unwrap().len(), 2);
+        let mut next_review = ObservationStore::open_writable(&root).unwrap();
+        next_review
+            .replace_precipitation_flags_for_revision(
+                next_review.revision().unwrap(),
+                std::slice::from_ref(&id),
+                &window,
+                &[(id.clone(), at, "recomputed-current-value".into())],
+                &latest_input.samples,
+            )
+            .unwrap();
+        assert_eq!(
+            next_review
+                .read_precipitation_flags(std::slice::from_ref(&id), &window)
+                .unwrap(),
+            [(id, at, "recomputed-current-value".into())]
+        );
+        drop(next_review);
         control.cancel();
         assert!(
             attempt
-                .save_wind("A801", &speed, &direction, sources)
+                .save_rain("A801", Default::default(), &sources)
                 .is_err()
         );
-        drop(attempt);
-        assert!(registered.is_file());
+        drop((source, unchanged, revised, attempt));
         assert!(
             fs::read_dir(dir.path().join("downloads"))
                 .unwrap()
                 .next()
                 .is_none()
         );
-        let store = ObservationStore::open_revision(
-            &super::super::observation_assets(dir.path()),
-            revision,
-        )
-        .unwrap();
-        assert!(
-            store
-                .series_choices()
-                .unwrap()
-                .iter()
-                .any(|(_, s, v)| s == "inmet:A801" && v == "rain")
-        );
-        let latest =
-            ObservationStore::open_read_only(&super::super::observation_assets(dir.path()))
-                .unwrap();
-        assert_eq!(latest.acquisition_provenance().unwrap().len(), 3);
+        assert_eq!(fs::read(dir.path().join("rain.json")).unwrap(), raw);
+        fs::remove_file(dir.path().join("rain.json")).unwrap();
         assert_eq!(
-            latest
-                .series_choices()
+            historical
+                .read_selection(&selection, &window, &[])
                 .unwrap()
-                .iter()
-                .filter(|(_, s, _)| s.starts_with("ons:R:"))
-                .count(),
-            2
+                .0,
+            old
         );
     }
     #[test]
+    fn native_ons_keeps_valid_neighbors_signed_inflow_and_missing_while_omitting_conflicts() {
+        let dir = test_directory();
+        let request = request(dir.path());
+        let control = OperationControl::default();
+        let mut attempt = Attempt::new(&request, &control).unwrap();
+        let raw = b"id_reservatorio;din_instante;val_vazaoafluente;val_vazaodefluente\nR;2026-11-22 01:00:00;-3.5;0\nR;2026-11-22 02:00:00;bad;NaN\nR;2026-11-22 03:00:00;2;1\nR;2026-11-22 03:00:00;3;1\nR;2026-11-22 04:00:00;4;-1\nR;2026-11-22 23:59:00;5;0\nR;2026-11-23 00:00:00;6;0\n";
+        let source = native_import(
+            &mut attempt,
+            chua::acquisition::Source::Ons,
+            "ons.csv",
+            raw,
+            &[],
+            "R",
+        );
+        let day = "2026-11-22".parse().unwrap();
+        let reservoirs = BTreeSet::from(["R".into()]);
+        let month = native_ons(
+            &source.batches,
+            &source.invalid_measurements,
+            &reservoirs,
+            day,
+            day.succ_opt().unwrap(),
+            chrono_tz::UTC,
+        )
+        .unwrap();
+        assert_eq!(month.invalid_flows["R"], 3);
+        assert_eq!(month.conflicting_hours.len(), 2);
+        let hours = &month.reservoirs["R"];
+        assert_eq!(hours.len(), 3);
+        assert_eq!((hours[0].inflow, hours[0].outflow), (Some(-3.5), Some(0.)));
+        assert_eq!((hours[1].inflow, hours[1].outflow), (None, None));
+        assert_eq!((hours[2].inflow, hours[2].outflow), (Some(4.), None));
+        for (variable, inflow) in [("inflow", true), ("outflow", false)] {
+            let rows = hours
+                .iter()
+                .map(|h| {
+                    (
+                        h.local_hour,
+                        if inflow { h.inflow } else { h.outflow }.map(ObservationValue::FlowM3s),
+                    )
+                })
+                .collect::<Vec<_>>();
+            attempt
+                .register_observations(
+                    "ons",
+                    &format!("R:{variable}"),
+                    "flow",
+                    &rows,
+                    &attempt.sources.clone(),
+                )
+                .unwrap();
+        }
+        let root = super::super::observation_assets(dir.path());
+        let store = ObservationStore::open_read_only(&root).unwrap();
+        assert_eq!(store.acquisition_provenance().unwrap().len(), 2);
+        assert_eq!(store.series_choices().unwrap().len(), 2);
+    }
+    #[test]
     fn acquisition_rejects_a_timezone_different_from_existing_station_labels() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = test_directory();
         super::super::workspace::initialize_assets(dir.path(), chrono_tz::UTC).unwrap();
         let day = "2026-11-22".parse().unwrap();
         let request = SourceAcquisitionRequest {
@@ -797,6 +952,56 @@ mod tests {
             acquire_source(&request, &Default::default())
                 .unwrap_err()
                 .contains("timezone differs")
+        );
+    }
+
+    #[test]
+    fn native_wind_pairs_exact_instants_and_retains_independent_component_receipts() {
+        let directory = test_directory();
+        let request = request(directory.path());
+        let control = OperationControl::default();
+        let mut attempt = Attempt::new(&request, &control).unwrap();
+        let speed = native_import(
+            &mut attempt,
+            chua::acquisition::Source::Bndmet,
+            "speed.json",
+            br#"[["2026-11-22T09:00:00Z",0],["2026-11-22T10:00:00Z",2]]"#,
+            &["wind_speed"],
+            "A801",
+        );
+        let direction = native_import(&mut attempt, chua::acquisition::Source::Bndmet, "direction.json", br#"[["2026-11-22T06:00:00-03:00",360],["2026-11-22T09:00:00Z",360],["2026-11-22T11:00:00Z",90]]"#, &["wind_direction"], "A801");
+        let speed = native_bndmet(&speed.batches, "A801", BndmetProduct::Speed).unwrap();
+        let direction =
+            native_bndmet(&direction.batches, "A801", BndmetProduct::Direction).unwrap();
+        let sources = attempt.sources.clone();
+        attempt
+            .save_wind("A801", &speed, &direction, sources.clone())
+            .unwrap();
+        let path = attempt.report.registered[0].clone();
+        let stored = crate::store::read_station_wind(&path).unwrap();
+        assert_eq!(stored.samples.len(), 3);
+        assert_eq!(stored.samples[0].wind.unwrap().speed_mps, 0.);
+        assert_eq!(stored.samples[0].wind.unwrap().direction_degrees, 360.);
+        assert!(
+            stored.samples[1..]
+                .iter()
+                .all(|sample| sample.wind.is_none())
+        );
+        assert_eq!(sources.len(), 2);
+        assert_ne!(sources[0].sha256, sources[1].sha256);
+        control.cancel();
+        assert!(
+            attempt
+                .save_wind("A801", &speed, &direction, sources)
+                .is_err()
+        );
+        drop(attempt);
+        assert_eq!(crate::store::read_station_wind(&path).unwrap(), stored);
+        assert!(
+            fs::read_dir(directory.path().join("downloads"))
+                .unwrap()
+                .next()
+                .is_none()
         );
     }
 }

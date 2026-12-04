@@ -1,9 +1,17 @@
 use chrono::TimeZone;
 use mgb_ops::{
-    adapters::{NormalizationRequest, normalize_saved_forecast},
+    adapters::{NormalizationRequest, normalize_saved_forecast as normalize_source_forecast},
     store::ForecastProvider,
 };
 use std::path::Path;
+fn normalize_saved_forecast(
+    path: &Path,
+    request: &NormalizationRequest,
+) -> Result<mgb_ops::adapters::NormalizedForecast, mgb_ops::adapters::NormalizationError> {
+    std::fs::create_dir_all("runs").unwrap();
+    let scratch = tempfile::tempdir_in("runs").unwrap();
+    normalize_source_forecast(path, request, scratch.path())
+}
 fn request(provider: ForecastProvider) -> NormalizationRequest {
     NormalizationRequest {
         provider,
@@ -57,6 +65,60 @@ fn saved_simple_and_ccsds_grib_normalize_two_native_intervals() {
             );
         }
     }
+}
+
+#[test]
+fn saved_half_degree_single_cell_publishes_receipts_and_replays_after_raw_deletion() {
+    use mgb_ops::store::ForecastCatalog;
+    std::fs::create_dir_all("runs").unwrap();
+    let directory = tempfile::tempdir_in("runs").unwrap();
+    let original = directory.path().join("half-degree.grib2");
+    std::fs::copy("tests/fixtures/forecast/noaa-half-degree.grib2", &original).unwrap();
+    let scratch = directory.path().join("scratch");
+    let mut req = request(ForecastProvider::Noaa);
+    req.crop_bbox = [0.3, 0.3, 0.4, 0.4];
+    let normalized = normalize_source_forecast(&original, &req, &scratch).unwrap();
+    assert_eq!(normalized.native.grid.resolution_degrees, 0.5);
+    assert_eq!(normalized.native.grid.latitudes, [0.5]);
+    assert_eq!(normalized.native.grid.longitudes, [0.5]);
+    assert_eq!(
+        normalized.native.grid.effective_bbox,
+        [0.25, 0.25, 0.75, 0.75]
+    );
+    assert!(normalized.native.valid.iter().all(|valid| *valid));
+    let mut catalog = ForecastCatalog::open(
+        directory.path(),
+        Path::new("assets/registry.sqlite"),
+        Path::new("assets/objects/forecast"),
+    )
+    .unwrap();
+    let first = catalog
+        .register_native_sources(&normalized.source, &normalized.native, false)
+        .unwrap();
+    assert_eq!(
+        catalog.source_files(&first.asset_id).unwrap(),
+        normalized.source.files
+    );
+    assert_eq!(
+        normalized.source.files[0].source.byte_length,
+        std::fs::metadata(&original).unwrap().len()
+    );
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 1);
+    drop(normalized);
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    std::fs::remove_file(&original).unwrap();
+    let (_, replay) = catalog.load_native(&first.asset_id).unwrap();
+    assert_eq!(replay.grid.resolution_degrees, 0.5);
+    assert_eq!(replay.grid.effective_bbox, [0.25, 0.25, 0.75, 0.75]);
+    std::fs::copy("tests/fixtures/forecast/noaa-half-degree.grib2", &original).unwrap();
+    let retry = normalize_source_forecast(&original, &req, &scratch).unwrap();
+    assert_eq!(
+        catalog
+            .register_native_sources(&retry.source, &retry.native, false)
+            .unwrap()
+            .asset_id,
+        first.asset_id
+    );
 }
 #[test]
 fn duplicates_rolling_fields_and_changed_grids_are_handled_explicitly() {

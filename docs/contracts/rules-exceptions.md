@@ -111,6 +111,7 @@ with the reference. They do not grant an application-library exception.
 | Rust standard library and OS bindings such as `rustix`, `libc`, `windows` and `windows-sys` | Files, processes, sockets, clocks, signals and other platform services through safe APIs | Platform integration is permitted. This does not authorize C-backed application algorithms. |
 | X11/XCB, XKB and Wayland bindings, including `x11-dl`, `xkbcommon-dl`, `wayland-sys` and the Wayland logging shim | Native window and keyboard integration through safe APIs, including libX11, libxcb, libxkbcommon and libwayland-client | Required platform integration for the selected desktop backends. |
 | `wgpu` platform bindings and graphics loaders, including Vulkan/EGL and Windows graphics APIs | Rendering through safe Rust APIs | Graphics-driver integration is permitted; software-rendering evidence and hardware evidence remain distinct. |
+| Direct `chua` dependency → bundled SQLite; Blosc, LZ4, Snappy C++, zlib (including build-only `libz-sys`), Zstd; `ring` and AWS-LC | The audited native closure required by Chua's storage, source codecs and acquisition transport through safe Rust APIs | Explicitly approved for the Chua integration. This does not approve unrelated application transport, SMTP or map crypto routes. Re-audit the locked default and desktop graphs when Chua's pin or features change. |
 
 Exact crate versions and enabled features are owned by
 [Cargo.toml](../../Cargo.toml) and [Cargo.lock](../../Cargo.lock). Ordinary
@@ -138,12 +139,13 @@ qualify another. Keep final delivery status in the active specification.
 
 ### Existing deviations without approval
 
-These paths are present in the resolved application graph. Listing them records
-noncompliance; it does not extend the NetCDF or platform exceptions.
+These paths outside Chua remain present in the resolved application graph.
+Listing them records noncompliance; shared compiled crates from Cargo feature
+unification do not extend Chua's scoped exception to unrelated uses.
 
 | Existing path | Native implementation | Status |
 | --- | --- | --- |
-| `reqwest` → Rustls → `aws-lc-rs` → `aws-lc-sys` | AWS-LC C and assembly | Unapproved application-crypto dependency; replacement or an explicit scoped exception remains open. |
+| Map transport through `walkers`/`reqwest` → Rustls → `aws-lc-rs` → `aws-lc-sys` | AWS-LC C and assembly | Unapproved application-crypto dependency; replacement or an explicit scoped exception remains open. Direct Ops acquisition HTTP was removed in favor of Chua. |
 | `lettre` and TLS verification → `ring` | C and assembly crypto primitives | Unapproved application-crypto dependency; replacement or an explicit scoped exception remains open. |
 
 Removing native NetCDF also removes its former deployment-specific DAP,

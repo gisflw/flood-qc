@@ -249,16 +249,35 @@ fn check_source(source: &ForecastSource, native: &GridSeries) -> Result<(), Stor
     {
         return Err(invalid("invalid source identity"));
     }
-    let settings_bytes =
-        serde_json::to_vec(&source.normalization_json).map_err(|e| invalid(e.to_string()))?;
-    let mut identity = Sha256::new();
-    identity.update(source.sha256.as_bytes());
-    identity.update(settings_bytes);
-    if source.source_id != format!("{:x}", identity.finalize())
-        || native.provenance.processing.get("normalization") != Some(&source.normalization_json)
-    {
+    if source.files.is_empty() {
+        return Err(invalid("forecast requires source receipts"));
+    }
+    for file in &source.files {
+        let provider = match source.provider {
+            super::ForecastProvider::Ecmwf => "ecmwf",
+            super::ForecastProvider::Noaa => "noaa",
+        };
+        if file.source.provider != provider
+            || file.source.sha256.len() != 64
+            || !file
+                .source
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || file.source.byte_length == 0
+            || file.source.source_id.trim().is_empty()
+            || file.intervals.iter().any(|i| i.start > i.end)
+            || file.lead_hours.is_some_and(|lead| lead < 0)
+            || file
+                .request_bbox
+                .is_some_and(|b| !b.iter().all(|v| v.is_finite()) || b[0] >= b[2] || b[1] >= b[3])
+        {
+            return Err(invalid("invalid forecast source receipt"));
+        }
+    }
+    if native.provenance.processing.get("normalization") != Some(&source.normalization_json) {
         return Err(StoreError::Integrity(
-            "source identity/settings mismatch".into(),
+            "source normalization settings differ".into(),
         ));
     }
     if native
@@ -384,8 +403,7 @@ struct AssetRecord {
     native_sha256: String,
     native_byte_length: u64,
     source_format: String,
-    source_sha256: String,
-    source_byte_length: u64,
+    source_files: Vec<super::ForecastSourceFile>,
     normalization: ForecastNormalization,
     operation_timezone: String,
     valid_from: String,
@@ -697,7 +715,25 @@ impl ForecastCatalog {
             super::ObservationStore::create(&database, &series.timeline.time_zone)
                 .map_err(|error| invalid(error.to_string()))?;
         }
-        if relational::ids(&database)?.contains(&record.asset_id) {
+        let ids = relational::ids(&database)?;
+        if record.source_format == "grib2" {
+            for id in &ids {
+                let prior = self.record(id)?;
+                if prior.source_format == record.source_format
+                    && prior.logical_identity == record.logical_identity
+                    && prior.source_files == record.source_files
+                    && serde_json::to_value(&prior.normalization)
+                        .map_err(|e| invalid(e.to_string()))?
+                        == serde_json::to_value(&record.normalization)
+                            .map_err(|e| invalid(e.to_string()))?
+                {
+                    record.asset_id = prior.asset_id;
+                    record.source_id = prior.source_id;
+                    break;
+                }
+            }
+        }
+        if ids.contains(&record.asset_id) {
             let (asset, previous) = self.load_native_unlocked(&record.asset_id)?;
             if previous.timeline != series.timeline
                 || !same_physical_grid(&previous.grid, &series.grid)
@@ -728,7 +764,10 @@ impl ForecastCatalog {
         if canonical
             && record.source_format == "netcdf"
             && (record.native_sha256.clone(), record.native_byte_length)
-                != (record.source_sha256.clone(), record.source_byte_length)
+                != (
+                    record.source_files[0].source.sha256.clone(),
+                    record.source_files[0].source.byte_length,
+                )
         {
             return Err(StoreError::Integrity(
                 "source changed during canonical registration".into(),
@@ -854,8 +893,24 @@ impl ForecastCatalog {
             native_sha256: String::new(),
             native_byte_length: 0,
             source_format: "netcdf".into(),
-            source_sha256: sha,
-            source_byte_length: len,
+            source_files: vec![super::ForecastSourceFile {
+                source: super::DatasetSource {
+                    provider: metadata.provider.clone(),
+                    source_id: source
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("canonical-netcdf")
+                        .into(),
+                    sha256: sha,
+                    byte_length: len,
+                    request_start: None,
+                    request_end: None,
+                },
+                lead_hours: None,
+                intervals: vec![],
+                kind: super::ForecastFileKind::Data,
+                request_bbox: None,
+            }],
             normalization: serde_json::from_value(settings).map_err(|e| invalid(e.to_string()))?,
             operation_timezone: series.timeline.time_zone.clone(),
             valid_from: start,
@@ -887,11 +942,28 @@ impl ForecastCatalog {
         force: bool,
     ) -> Result<ForecastAsset, StoreError> {
         check_source(source, native)?;
-        if digest(source_path)? != (source.sha256.clone(), source.byte_length) {
+        if source.files.len() != 1
+            || digest(source_path)?
+                != (
+                    source.files[0].source.sha256.clone(),
+                    source.files[0].source.byte_length,
+                )
+        {
             return Err(StoreError::Integrity(
                 "source changed during normalization".into(),
             ));
         }
+        self.register_native_sources(source, native, force)
+    }
+    /// Register already parsed native sources with their individual byte receipts.
+    /// The immutable canonical dataset and all receipt rows publish together.
+    pub fn register_native_sources(
+        &mut self,
+        source: &ForecastSource,
+        native: &GridSeries,
+        force: bool,
+    ) -> Result<ForecastAsset, StoreError> {
+        check_source(source, native)?;
         let (start, end) = bounds(native);
         let provider = match source.provider {
             super::ForecastProvider::Ecmwf => "ecmwf",
@@ -917,18 +989,25 @@ impl ForecastCatalog {
             native_sha256: String::new(),
             native_byte_length: 0,
             source_format: "grib2".into(),
-            source_sha256: source.sha256.clone(),
-            source_byte_length: source.byte_length,
+            source_files: source.files.clone(),
             normalization: serde_json::from_value(source.normalization_json.clone())
                 .map_err(|e| invalid(e.to_string()))?,
             operation_timezone: native.timeline.time_zone.clone(),
             valid_from: start,
             valid_to: end,
         };
-        self.commit(record, source_path, native, false, force)
+        self.commit(record, Path::new(""), native, false, force)
     }
     /// Return the declared native content identity without reading the grid.
     /// Loading the native grid independently verifies these values against its bytes.
+    /// Individual provider/import file receipts retained after raw-file disposal.
+    pub fn source_files(
+        &self,
+        asset_id: &str,
+    ) -> Result<Vec<super::ForecastSourceFile>, StoreError> {
+        let _guard = self.access_lock(false)?;
+        Ok(self.record(asset_id)?.source_files)
+    }
     pub fn native_identity(&self, asset_id: &str) -> Result<(String, u64), StoreError> {
         let _guard = self.access_lock(false)?;
         let record = self.record(asset_id)?;
@@ -971,13 +1050,14 @@ impl ForecastCatalog {
             )
             .map_err(|e| StoreError::Integrity(e.to_string()))?;
             let encoded = serde_json::to_string(&metadata).map_err(|e| invalid(e.to_string()))?;
-            if canonical_source_id(&r.source_sha256, &encoded) != r.source_id
+            if canonical_source_id(&r.source_files[0].source.sha256, &encoded) != r.source_id
                 || metadata.provider != r.provider
                 || metadata.model != r.model
                 || metadata.product != r.product
                 || metadata.cycle() != r.cycle_utc
-                || r.source_sha256 != r.native_sha256
-                || r.source_byte_length != r.native_byte_length
+                || r.source_files.len() != 1
+                || r.source_files[0].source.sha256 != r.native_sha256
+                || r.source_files[0].source.byte_length != r.native_byte_length
             {
                 return Err(StoreError::Integrity("forecast metadata mismatch".into()));
             }
@@ -996,8 +1076,7 @@ impl ForecastCatalog {
                 cycle_utc: DateTime::parse_from_rfc3339(&r.cycle_utc)
                     .map_err(|e| invalid(e.to_string()))?
                     .to_utc(),
-                sha256: r.source_sha256.clone(),
-                byte_length: r.source_byte_length,
+                files: r.source_files.clone(),
                 normalization_json: serde_json::to_value(&r.normalization)
                     .map_err(|e| invalid(e.to_string()))?,
             };
@@ -1046,6 +1125,17 @@ impl ForecastCatalog {
             true,
             |connection| {
                 pollster::block_on(async {
+                    connection
+                        .execute(
+                            "DELETE FROM forecast_source_interval WHERE asset_id=?1",
+                            [id],
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    connection
+                        .execute("DELETE FROM forecast_source_file WHERE asset_id=?1", [id])
+                        .await
+                        .map_err(|e| e.to_string())?;
                     connection
                         .execute("DELETE FROM forecast_coordinate WHERE asset_id=?1", [id])
                         .await

@@ -1101,8 +1101,20 @@ fn preparation_applies_selected_observation_and_forecast_edits() {
         model: "gfs".into(),
         product: "fc".into(),
         cycle_utc: Utc.with_ymd_and_hms(2026, 1, 1, 2, 0, 0).unwrap(),
-        sha256: hash,
-        byte_length: source_bytes.len() as u64,
+        files: vec![mgb_ops::store::ForecastSourceFile {
+            source: mgb_ops::store::DatasetSource {
+                provider: "noaa".into(),
+                source_id: "fixture.grib2".into(),
+                sha256: hash,
+                byte_length: source_bytes.len() as u64,
+                request_start: None,
+                request_end: None,
+            },
+            kind: mgb_ops::store::ForecastFileKind::Data,
+            request_bbox: None,
+            lead_hours: None,
+            intervals: vec![],
+        }],
         normalization_json: settings.clone(),
     };
     let native = GridSeries {

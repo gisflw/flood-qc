@@ -1,7 +1,9 @@
 # Acquisition and input updates
 
 Acquire ANA observations, ECMWF IFS precipitation, and NOAA GFS precipitation in a
-selected workspace. The catalogs feed the existing observation and forecast
+selected workspace. Chua is the direct Rust acquisition dependency for these
+providers and the supported BNDMET rain/wind, ONS hourly and IMERG Early routes.
+The catalogs feed the existing observation and forecast
 selection workflows.
 
 ```sh
@@ -118,8 +120,9 @@ readings are excluded using the current completed-hour cutoff.
 Requests use the [ANA ServiceANA operation](https://telemetriaws1.ana.gov.br/serviceana.asmx?op=DadosHidrometeorologicos).
 XML downloads are temporary. Registration preserves the response checksum,
 byte length, provider, station, requested variables and dates, reference time and
-source format, without retaining a path to a discarded response. Normalized CSV
-is an in-memory adapter format; station sample files register automatically.
+source format, without retaining a path to a discarded response. Chua native
+batches pass directly to canonical registration; station sample files register
+automatically.
 Successful registration reports its `canonical_revision` rather than download
 paths; failed or skipped station outcomes may have no revision.
 CSV imports preserve the user's original file and create no permanent copy.
@@ -156,17 +159,28 @@ conflicting raw samples.
 | Station fails | Previously committed data; the failure is reported and other stations can continue |
 | Acquisition is cancelled | Committed station data; temporary downloads are removed |
 
-Acquisition stores raw canonical measurements. Automatic precipitation flags,
+Acquisition stores raw canonical measurements. Revising a rainfall value clears
+its stale automatic flags in the new revision; frozen historical revisions retain
+their values and flags. Automatic precipitation flags,
 ordered manual replacements and interpolation belong to later
 [review and preparation](observations.md#selection-reviews-and-preparation).
 Run All completes acquisition before [registering its selected inputs](inputs.md).
 
-| Owner | Responsibility in this flow |
-| --- | --- |
-| `app` | Select stations and dates, coordinate requests, imports and coverage updates |
-| `adapters` | Provider requests, XML/CSV parsing, timezone conversion and hourly aggregation |
-| `store` | Validate and publish raw series, inventory and coverage |
-| `analysis` | Downstream QC, effective observations and forcing preparation |
+Chua owns HTTP orchestration, provider parsing, native semantic interpretation,
+and reusable temporal normalization. Ops validates the typed native metadata and
+applies its canonical schemas, publication, QC and operator corrections. It does
+not create a mutable Chua collection as a replay authority. Additional Chua
+providers require qualification against an Ops schema before exposure.
+
+Each successful independent source supplies its actual byte checksum and length,
+request bounds and native interval/cycle metadata. Forecast leads and ECMWF index
+responses retain separate typed child receipts. No concatenated source checksum
+is invented. Private source guards survive through canonical commit or abort;
+imports hash and decode the same bounded private snapshot while preserving the
+user's original. Cancellation is checked around decoding and before publication.
+Unavailable, invalid, authentication, cancelled, local and sink failures remain
+distinct; only unavailable forecast cycles trigger fallback. A later failure
+preserves published independent siblings and their precise report outcomes.
 
 ## Forecast acquisition
 

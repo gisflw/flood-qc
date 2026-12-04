@@ -1137,11 +1137,19 @@ impl ObservationStore {
                     .find(|v| v.series_id == s.series_id)
                     .ok_or_else(|| error("unknown sample series"))?;
                 validate_sample(s, &series.variable)?;
+                let rain = series.variable == "rain";
                 local_time(zone, s.observed_at, &s.series_id)?;
                 let part = store.pending_samples(m, changed, &s.series_id, ranges[&s.series_id])?;
                 match part.binary_search_by_key(&s.observed_at, |v| v.observed_at) {
                     Ok(i) if idempotent && part[i] == *s => {}
-                    Ok(index) if revise => part[index] = s.clone(),
+                    Ok(index) if revise => {
+                        part[index] = s.clone();
+                        if rain {
+                            meta.flags.retain(|flag| {
+                                flag.series_id != s.series_id || flag.observed_at != s.observed_at
+                            });
+                        }
+                    }
                     Ok(_) => return Err(error("conflicting sample")),
                     Err(i) => part.insert(i, s.clone()),
                 }

@@ -312,10 +312,31 @@ pub struct ForecastSource {
     pub model: String,
     pub product: String,
     pub cycle_utc: chrono::DateTime<chrono::Utc>,
-    pub sha256: String,
-    pub byte_length: u64,
+    pub files: Vec<ForecastSourceFile>,
     pub normalization_json: serde_json::Value,
 }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForecastSourceFile {
+    pub source: super::DatasetSource,
+    pub kind: ForecastFileKind,
+    pub request_bbox: Option<[f64; 4]>,
+    pub lead_hours: Option<i64>,
+    pub intervals: Vec<ForecastSourceInterval>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForecastFileKind {
+    Data,
+    Metadata,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForecastSourceInterval {
+    pub start: chrono::DateTime<chrono::Utc>,
+    pub end: chrono::DateTime<chrono::Utc>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForecastCorrection {
