@@ -76,10 +76,8 @@ impl LogReaders {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct EngineEnvironment {
-    #[serde(rename = "MGB_INPUT_DIR")]
-    pub input: PathBuf,
-    #[serde(rename = "MGB_OUTPUT_DIR")]
-    pub output: PathBuf,
+    #[serde(rename = "MGB_NONINTERACTIVE")]
+    pub noninteractive: String,
     #[serde(rename = "OMP_NUM_THREADS")]
     pub omp_threads: String,
 }
@@ -112,6 +110,8 @@ fn run_engine_inner(
         || !plan.input.is_absolute()
         || !plan.output.is_absolute()
         || !plan.logs.is_absolute()
+        || plan.input != plan.cwd.join("input")
+        || plan.output != plan.cwd.join("output")
     {
         return Err("invalid engine plan".into());
     }
@@ -139,8 +139,8 @@ fn run_engine_inner(
     let child = Command::new(&plan.executable)
         .current_dir(&plan.cwd)
         .env_clear()
-        .env("MGB_INPUT_DIR", &plan.input)
-        .env("MGB_OUTPUT_DIR", &plan.output)
+        .env("MGB_NONINTERACTIVE", "1")
+        .stdin(Stdio::null())
         .env("OMP_NUM_THREADS", plan.omp_threads.to_string())
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr))
@@ -200,8 +200,7 @@ fn run_engine_inner(
     let outcome = ProcessOutcome {
         command: vec![plan.executable.clone()],
         environment: EngineEnvironment {
-            input: plan.input.clone(),
-            output: plan.output.clone(),
+            noninteractive: "1".into(),
             omp_threads: plan.omp_threads.to_string(),
         },
         executable: plan.executable.clone(),
@@ -262,41 +261,45 @@ mod tests {
             .unwrap();
         let root = dir.path().canonicalize().unwrap();
         let executable = root.join("engine");
-        fs::write(
-            &executable,
-            "#!/bin/sh\necho $$ > \"$MGB_OUTPUT_DIR/pid\"\nexec /bin/sleep 30\n",
-        )
-        .unwrap();
+        fs::write(&executable, "#!/bin/sh\necho \"$$\"\nexec /bin/sleep 30\n").unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
         let plan = EnginePlan {
-            definition: super::super::regional().clone(),
+            definition: super::super::river().clone(),
             executable,
             cwd: root.clone(),
-            input: root.clone(),
+            input: root.join("input"),
             output: root.join("output"),
             logs: root.join("logs"),
             omp_threads: 1,
             time_zone: "UTC".into(),
         };
         let cancelled = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            let worker = scope.spawn(|| run_engine(&plan, &cancelled, None).unwrap());
-            let pid_path = plan.output.join("pid");
-            for _ in 0..200 {
-                if pid_path.exists() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            let pid = fs::read_to_string(pid_path).unwrap();
-            cancelled.store(true, Ordering::Release);
-            let outcome = worker.join().unwrap();
-            assert!(outcome.error.unwrap().to_string().contains("cancelled"));
-            #[cfg(target_os = "linux")]
+        let mut ready = Vec::new();
+        let mut pid = None;
+        let mut observer = |stream: EngineStream, bytes: &[u8]| {
+            if let EngineStream::Stdout = stream
+                && pid.is_none()
             {
-                let reaped = !Path::new("/proc").join(pid.trim()).exists();
-                assert!(reaped);
+                ready.extend_from_slice(bytes);
+                if let Some(end) = ready.iter().position(|byte| *byte == b'\n') {
+                    pid = std::str::from_utf8(&ready[..end])
+                        .ok()
+                        .and_then(|line| line.parse::<u32>().ok())
+                        .filter(|pid| *pid > 0);
+                    if pid.is_some() {
+                        cancelled.store(true, Ordering::Release);
+                    }
+                }
             }
-        });
+        };
+        let outcome = run_engine(&plan, &cancelled, Some(&mut observer)).unwrap();
+        let pid = pid.expect("engine stdout supplied a complete newline-terminated positive PID");
+        assert!(pid > 0);
+        assert!(outcome.error.unwrap().to_string().contains("cancelled"));
+        #[cfg(target_os = "linux")]
+        {
+            let reaped = !Path::new("/proc").join(pid.to_string()).exists();
+            assert!(reaped);
+        }
     }
 }

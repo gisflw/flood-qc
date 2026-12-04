@@ -70,7 +70,7 @@ fn synthetic_geometry() -> Vec<u8> {
 #[test]
 fn geometry_edits_are_atomic_and_save_preserves_fixed_fields() {
     let dir = test_dir();
-    let src = dir.path().join("MINI.gtp");
+    let src = dir.path().join("mini.gtp");
     let output = dir.path().join("edited.gtp");
     let table = dir.path().join("channels.csv");
     let original = synthetic_geometry();
@@ -210,11 +210,11 @@ fn geometry_edits_are_atomic_and_save_preserves_fixed_fields() {
 #[test]
 fn soil_validates_dense_blocks_and_supports_copy_and_staging() {
     let dir = test_dir();
-    let src = dir.path().join("Cell.hig");
+    let src = dir.path().join("mini.gtp");
     let hrc = dir.path().join("HRC.hrc");
     let original = synthetic_geometry();
     fs::write(&src, &original).unwrap();
-    fs::write(dir.path().join("MINI.gtp"), &original).unwrap();
+    fs::write(dir.path().join("mini.gtp"), &original).unwrap();
     fs::write(dir.path().join("MINI.mgb"), &original).unwrap();
     fs::write(&hrc, b"Land // \xE1rea verde\r\nWater // Agua\r\n").unwrap();
     let mut geom = CalibrationGeometry::read(&src).unwrap();
@@ -224,16 +224,16 @@ fn soil_validates_dense_blocks_and_supports_copy_and_staging() {
         soil.watersheds().iter().map(|w| w.id).collect::<Vec<_>>(),
         [1, 2, 3]
     );
-    let baseline_soil = dir.path().join("paruso.hig");
+    let baseline_soil = dir.path().join("soil.par");
     soil.save(&baseline_soil).unwrap();
     let original_soil = fs::read(&baseline_soil).unwrap();
-    let values = [50.0, 0.2, 1.0, 12.0, 0.67, 0.0, 0.30];
+    let values = [50.0, 0.2, 1.0, 12.0, 0.67, 0.0, 0.30, 0.0];
     let coefficients = [24.0, 45.0, 5000.0, 0.003];
     assert!(
         soil.edit(SoilEdit::Class {
             watershed: 2,
             class: 1,
-            values: [f64::INFINITY; 7]
+            values: [f64::INFINITY; 8]
         })
         .is_err()
     );
@@ -251,7 +251,7 @@ fn soil_validates_dense_blocks_and_supports_copy_and_staging() {
         })
         .is_err()
     );
-    assert_eq!(soil.watersheds()[1].classes, [[0.0; 7], [0.0; 7]]);
+    assert_eq!(soil.watersheds()[1].classes, [[0.0; 8], [0.0; 8]]);
     assert_eq!(soil.watersheds()[1].coefficients, [0.0; 4]);
     assert_eq!(
         soil.edit(SoilEdit::Class {
@@ -322,7 +322,7 @@ fn soil_validates_dense_blocks_and_supports_copy_and_staging() {
     assert!(SoilCalibration::read(&bad, &geom, &hrc).is_err());
     assert!(
         crate::model::install_calibration(
-            crate::model::regional(),
+            crate::model::river(),
             dir.path(),
             Some(&selected_geom),
             Some(&bad)
@@ -339,19 +339,19 @@ fn soil_validates_dense_blocks_and_supports_copy_and_staging() {
     assert!(validate_selected_calibration(dir.path(), Some(&bad_geometry), None).is_err());
 
     crate::model::install_calibration(
-        crate::model::regional(),
+        crate::model::river(),
         dir.path(),
         Some(&selected_geom),
         Some(&selected_soil),
     )
     .unwrap();
     let geometry = fs::read(&selected_geom).unwrap();
-    for alias in ["Cell.hig", "MINI.gtp"] {
+    for alias in ["mini.gtp", "mini.gtp"] {
         assert_eq!(fs::read(dir.path().join(alias)).unwrap(), geometry);
     }
     assert_eq!(fs::read(&baseline_soil).unwrap(), bytes);
     crate::model::install_calibration(
-        crate::model::regional(),
+        crate::model::river(),
         &dir.path().join("absent"),
         None,
         None,
@@ -364,8 +364,8 @@ fn soil_validates_dense_blocks_and_supports_copy_and_staging() {
 fn rs_calibration_bytes_are_preserved() {
     let input = PathBuf::from(std::env::var_os("MGB_CALIBRATION_RS_INPUT").unwrap());
     let dir = test_dir();
-    let cell = input.join("Cell.hig");
-    let paruso = input.join("paruso.hig");
+    let cell = input.join("mini.gtp");
+    let paruso = input.join("soil.par");
     let hrc = input.join("HRC_description.hrc");
     let cell_bytes = fs::read(&cell).unwrap();
     let paruso_bytes = fs::read(&paruso).unwrap();
@@ -397,7 +397,7 @@ fn rs_calibration_bytes_are_preserved() {
     soil.edit(SoilEdit::Class {
         watershed: 1,
         class: 1,
-        values: [51.0, 0.05, 0.50, 11.00, 0.67, 0.0, 0.20],
+        values: [51.0, 0.05, 0.50, 11.00, 0.67, 0.0, 0.20, 0.0],
     })
     .unwrap();
     let edited_geo = dir.path().join("edited.gtp");
@@ -412,7 +412,7 @@ fn rs_calibration_bytes_are_preserved() {
     expected_soil[first_wm..first_wm + 9].copy_from_slice(b"     51.0");
     assert_eq!(fs::read(&edited_soil).unwrap(), expected_soil);
     validate_selected_calibration(&input, Some(&edited_geo), Some(&edited_soil)).unwrap();
-    for alias in ["Cell.hig", "MINI.gtp"] {
+    for alias in ["mini.gtp", "mini.gtp"] {
         assert_eq!(fs::read(input.join(alias)).unwrap(), cell_bytes);
     }
     assert_eq!(fs::read(&paruso).unwrap(), paruso_bytes);

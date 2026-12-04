@@ -142,23 +142,36 @@ operational failure exits 1, argument errors 2 and success 0.
 
 ## Engine and canonical results
 
-Tool-owned [engine definitions](../../assets/engines/regional-rsh.toml) map scientific
-roles to filenames. The typed preparation API records the engine definition ID;
-workspace setup supplies the input folder. Capture selects declared roles, omits
-backups and derives required geometry aliases from one authoritative geometry.
-Inspection checks the qualified regional role set without requiring generated
-forcing or startup controls. When the selected controls expect flow, reservoir
-or wind tables, supply reviewed baseline tables or explicit
-[forcing mappings and missing modes](saved-data.md#forcing-state-and-calibration).
-A minimal static baseline needs `missing_qobs`, `missing_wind` and
-`disable_reservoirs` when those inputs are intentionally unavailable.
+The tool-owned [mgb-core-river definition](../../assets/engines/mgb-core-river.toml)
+selects the dedicated modern protocol. Workspace setup supplies an executable and
+a reviewed model input folder; recipes record the definition ID. Capture freezes
+the configured scientific roles and every nested series reference. Geometry is
+one ordered `mini.gtp` source. Regional recipes and filename maps are unsupported.
 
-Rainfall is little-endian f32, time outermost and basin innermost. Controls cover
-the complete ordinary simulation. The qualified regional binary always parses
-its startup file: the adapter generates a zero-horizon instruction starting one
-step after the last simulation label. The user need not supply Previsao.meta.
-Setting mode zero alone does not bypass that file. See the
-[engine qualification](../../references/regression/rs-hourly/rust-qualification.md#complete-scenario-engine-contract).
+The committed runner selects routing globally from `routing_mode`; the retained
+`Hdr` geometry column does not select individual routing methods. Ops executes
+inertial models (`routing_mode=1`). Muskingum-Cunge controls parse as engine
+configuration, but execution is rejected because that engine path does not
+compute hydraulic elevations required by the canonical simulation product.
+No level values or alternate routing are substituted. See the [source qualification](../../references/regression/river-engine.md#routing-capability-limit).
+
+Each scenario runs once in an isolated directory with lowercase `input/`,
+`output/` and `hotstart/`. The process receives `MGB_NONINTERACTIVE=1` and an
+explicit OpenMP thread count. The engine ignores input/output directory environment
+variables. Cancellation kills and reaps the owned process, and publication retains
+the previous active experiment until every required scenario product validates.
+The scenario retains `model.log` and available boundary/outlet volume ledgers
+beside process logs, including diagnostics from a failed engine attempt.
+
+Rainfall is little-endian f32, time outermost and catchment innermost. Canonical
+rainfall covers intervals ending at `e`; engine labels are their starts `e-step`.
+Both engine endpoints are inclusive and each label advances one interval. Ops
+writes the first and final interval starts to the namelist, then decodes each
+output row at its canonical interval end. Instantaneous boundary observations keep
+their genuine timestamps. Interpolation needs at least two valid samples spanning
+the physical run through its final closing instant; explicit missing records
+between valid endpoints are retained and bridged by the engine. Missing
+instantaneous observations preserve the engine's last estimated correction.
 
 Ordinary flow and level streams must have the exact full-axis length and finite
 f32 values. `simulation.nc` preserves those values as f64 flow and unadjusted
@@ -172,10 +185,32 @@ levels in centimetres. Multiple stations can select one MINI with different,
 full-precision offsets. Missing mappings remain unavailable; requested comparison
 mappings must agree. No station-adjusted result file or implicit AR(1) is stored.
 
-The regional state-save adapter verifies its six-file set and saves it directly
-in the scenario. A selected generated state is a scientific input. Restart and
-alternate routing remain subject to actual qualified engine capability; the
-preserved regional executable does not consume a requested restart bundle.
+`discharge.bin` is the outgoing flow at the final hydraulic substep, rather than
+an outer-interval mean. `level.bin` is raw water-surface elevation in metres.
+`flooded_level.bin` is signed HAND-relative stage; it may be negative.
+[Inundation](inundation.md) compares it directly with HAND elevations.
+
+State capture must follow a complete scenario interval. Initial-state capture is
+rejected before execution because mode 3 overwrites that checkpoint. Final
+closing capture uses mode 1. Intermediate capture uses mode 3 and resolves the
+committed engine's filename lag: an intermediate physical boundary `t` is written
+under the native label `t - 1 hour`, while the final closing filename is correct.
+Ops validates the selected native payloads and retains them under their actual
+physical timestamp. Retained-bundle validation never applies this mapping again.
+The [exact comparison](../../references/regression/river-engine.md#checkpoint-label-qualification)
+against an independent closing checkpoint establishes this serialization rule.
+A captured set includes paired
+`runoff_state_DATE.bin` and `inertial_state_DATE.bin`, the connection companion
+when lateral connections are enabled, and the assimilation companion when
+local assimilation targets exist. Outlet-only hydraulics need no assimilation
+companion. The selected checkpoint and state manifest are retained
+as one unit. Mode 2 schedules are not used because the committed engine does not
+honor them. Restart selection is explicitly rejected until Ops continuous/split
+qualification passes; direct engine restart tests establish separate evidence.
+Capture checks runoff dimensions against N/HRU and routing reach bounds and
+requires identical runoff sizes at every available physical mode-3 boundary,
+excluding the overwritten initial state. It validates exact
+inertial array dimensions and matching finite controller/connection records.
 
 Linux is the qualification platform. Graphics startup and Windows limitations
 must be reported with validation evidence; ordinary execution success alone does

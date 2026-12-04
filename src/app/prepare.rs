@@ -369,7 +369,6 @@ struct CapturedSources {
     children: Vec<(String, ValidatedRequest, CapturedSources)>,
     geometry: BasinGeometry,
     inputs: ObservationInputs,
-    source_replacements: Vec<ObservationReplacement>,
     forecasts: Vec<(crate::store::ForecastAsset, crate::store::GridSeries)>,
     recipe: ExecutionRecipe,
     imerg: Option<crate::store::GridSeries>,
@@ -441,7 +440,7 @@ fn capture_sources(
         store
             .read_selection_with_stations(
                 &selection,
-                &accepted.historical,
+                &super::additional::observation_axis(accepted),
                 if replacements.is_some() {
                     &[]
                 } else {
@@ -653,10 +652,15 @@ fn capture_sources(
             .map_err(|e| source_error(&doc.forecasts.catalog, e))?;
         selected.into_iter()
     };
+    let selected_soil = doc
+        .calibration
+        .as_ref()
+        .and_then(|selection| selection.soil.as_deref());
     crate::model::stage_baseline(
         crate::model::definition(&doc.engine.definition).map_err(|e| source_error(stage, e))?,
         &doc.engine.input_dir,
         &doc.geometry.mini_gtp,
+        selected_soil,
         &stage.join("baseline/Input"),
     )
     .map_err(|e| source_error(&doc.engine.input_dir, e))?;
@@ -759,7 +763,6 @@ fn capture_sources(
         children,
         geometry,
         inputs,
-        source_replacements,
         forecasts: selected_forecasts.collect(),
         recipe,
         imerg,
@@ -876,7 +879,6 @@ fn capture_independent(
         children,
         geometry,
         inputs: ObservationInputs::default(),
-        source_replacements: Vec::new(),
         forecasts: Vec::new(),
         recipe,
         imerg: None,
@@ -917,14 +919,12 @@ fn materialize_sources(
         children,
         geometry,
         inputs,
-        source_replacements,
         forecasts,
         recipe,
         imerg,
     } = captured;
-    if let Some(additional) =
-        super::additional::capture(stage, accepted, &inputs, &source_replacements)
-            .map_err(|e| source_error(request_path, e))?
+    if let Some(additional) = super::additional::capture(stage, accepted, &inputs)
+        .map_err(|e| source_error(request_path, e))?
     {
         write_json(&stage.join("forcing/additional.toml"), &additional.prepared)?;
     }
@@ -1225,16 +1225,21 @@ pub(super) fn materialize_input_root(
         (ObservationInputs::default(), Vec::new())
     } else {
         store
-            .read_selection_with_stations(&selection, &accepted.historical, &[], &extra_stations)
+            .read_selection_with_stations(
+                &selection,
+                &super::additional::observation_axis(&accepted),
+                &[],
+                &extra_stations,
+            )
             .map_err(|e| source_error(&doc.observed.path, e))?
     };
-    let source_replacements = recipe.registered_replacements.clone();
     inputs.replacements = recipe.replacement_values.clone();
     let selected = recipe.selected_series.clone();
     inputs.series.retain(|series| {
-        selected
-            .iter()
-            .any(|chosen| chosen.series_id == series.series_id)
+        series.variable != "rain"
+            || selected
+                .iter()
+                .any(|chosen| chosen.series_id == series.series_id)
     });
     inputs.samples.retain(|sample| {
         inputs
@@ -1260,7 +1265,6 @@ pub(super) fn materialize_input_root(
         children: Vec::new(),
         geometry,
         inputs,
-        source_replacements,
         forecasts,
         recipe,
         imerg: load_captured_imerg(

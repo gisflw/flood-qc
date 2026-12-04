@@ -151,8 +151,10 @@ fn process_inundation_artifacts(
     let path = scenario_dir.join(FLOOD_MASK_FILE);
     let source_path = scenario_dir.join(FLOOD_SOURCE_FILE);
     if !source_path.is_file() {
-        let reason = fs::read_to_string(scenario_dir.join(FLOOD_SOURCE_DIAGNOSTIC))
-            .unwrap_or_else(|_| "this run did not retain the required HANDTUDO source".to_owned());
+        let reason =
+            fs::read_to_string(scenario_dir.join(FLOOD_SOURCE_DIAGNOSTIC)).unwrap_or_else(|_| {
+                "this run did not retain the required HAND-relative stage source".to_owned()
+            });
         return Err(StoreError::InvalidValue(format!(
             "inundation unavailable for scenario {}. {}",
             request.scenario,
@@ -168,7 +170,7 @@ fn process_inundation_artifacts(
     let source = read_flood_source(&source_path)?;
     let flood_source = &source.provenance.processing["flood_source"];
     if flood_source["scenario"].as_str() != Some(&request.scenario)
-        || flood_source["depth_datum"].as_str() != Some("model_channel_bed")
+        || flood_source["datum"].as_str() != Some("HAND_relative_signed")
     {
         return Err(StoreError::Integrity(
             "flood source provenance does not match the selected scenario".into(),
@@ -288,7 +290,7 @@ fn write_rasters(
     writer: &mut InundationWriter,
     control: &OperationControl,
 ) -> Result<(), StoreError> {
-    let stages = InundationStages::new(&source.depth_m, &source.channel_depth_m);
+    let stages = InundationStages::new(&source.hand_relative_level_m, source.mini_ids.len());
     let minis: HashMap<_, _> = source
         .mini_ids
         .iter()

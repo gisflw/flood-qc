@@ -90,7 +90,12 @@ pub fn flood_source(
     );
     variable(&file, "mini_id", ids, &[(2, &basin)]);
     text(
-        &variable(&file, "depth", depth, &[(0, &time), (2, &basin)]),
+        &variable(
+            &file,
+            "hand_relative_level",
+            depth,
+            &[(0, &time), (2, &basin)],
+        ),
         "units",
         "m",
     );

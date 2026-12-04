@@ -268,7 +268,7 @@ mini_layers = "source/geometry.gpkg"
 # Windows default is {WINDOWS_ENGINE}
 # executable = "{}"
 # Defaults
-# input_dir = "model/Input"
+# input_dir = "model/input"
 # omp_threads = 4
 
 [acquisition]
@@ -298,15 +298,24 @@ mini_layers = "source/geometry.gpkg"
 # wind_observations = "assets/wind/observations.toml"
 # reservoir_schedules = "assets/reservoirs/schedules.toml"
 # [[forcing.mappings.wind]]
-# block = 1
+# catchments = [1]
+# river_azimuth_degrees = 90.0
+# stress_coefficient = 0.00002
+# missing_policy = "reject"
 # series_id = "inmet:station"
-# [[forcing.mappings.qobs]]
+# [[forcing.mappings.sites]]
+# id = "gauge_1"
 # mini_id = 1
-# series_id = "ana:station.flow.raw"
+# role = "local"
+# quantity = "flow"
+# sampling = "instantaneous"
+# response_seconds = 3600.0
+# kp = 0.0
+# source = {{ kind = "observed", series_id = "ana:station.flow.raw" }}
 
 # [calibration]
 # use_edited_geometry = false
-# soil = "model/calibration/paruso.hig"
+# soil = "model/calibration/soil.par"
 
 # Optional default scenario; omit scenarios for automatic zero and latest forecasts.
 # [[scenarios]]
@@ -540,7 +549,7 @@ pub fn inspect(request: InspectionRequest) -> InspectionReport {
     let input_dir = optional_path(
         request.engine_input_dir,
         engine.input_dir,
-        Some("model/Input"),
+        Some("model/input"),
     );
     if let Some(key) = [
         ("spatial.mini_layers", &gpkg),
@@ -733,7 +742,7 @@ pub(super) fn operational_document(
     let spatial = config.spatial.clone().unwrap_or_default();
     let acquisition = config.acquisition.clone().unwrap_or_default();
     let database = observation_assets(workspace);
-    let input_dir = PathBuf::from(engine.input_dir.unwrap_or_else(|| "model/Input".into()));
+    let input_dir = PathBuf::from(engine.input_dir.unwrap_or_else(|| "model/input".into()));
     let local = reference.naive_local();
     let first =
         super::request::historical_start(local, chrono::Duration::days(run.lookback_days.into()))
@@ -793,7 +802,7 @@ pub(super) fn operational_document(
             replacement_ids: replacements,
         },
         geometry: GeometryDocument {
-            mini_gtp: input_dir.join(&crate::model::regional().geometry),
+            mini_gtp: input_dir.join(&crate::model::river().geometry),
         },
         grid: GridDocument {
             bbox: spatial.bounds.ok_or("Set spatial.bounds")?,
@@ -808,7 +817,7 @@ pub(super) fn operational_document(
             station_ids: levels,
         },
         engine: EngineDocument {
-            definition: "regional-rsh".into(),
+            definition: "mgb-core-river".into(),
             executable: engine
                 .executable
                 .map_or_else(|| default_engine().into(), PathBuf::from),

@@ -9,6 +9,13 @@ the application's own implementation. Legacy sources and frozen cases provide
 references and scientific evidence, not a requirement to reproduce their design.
 The external MGB executable remains the numerical engine.
 
+This specification retains the workspace foundation and its outstanding
+station-file follow-up. The
+[Chua and MGB Core increment](chua-and-river-engine-integration.md) owns the
+current acquisition and engine replacement status and acceptance. The regional
+engine and provider qualifications below describe their recorded implementation;
+they do not qualify those replacements.
+
 ## Delivery status
 
 All seven deliverables are implemented in the working tree. The completed paths
@@ -76,7 +83,7 @@ preserved incremental cache.
 
 ## Review acceptance gaps
 
-Two correctness gaps remain from the current branch review:
+One correctness gap remains from the workspace foundation review:
 
 - Initial run-ID reservation creates `runs/<id>.toml` before writing and
   syncing its contents. Interruption or a write failure can leave an incomplete
@@ -85,12 +92,10 @@ Two correctness gaps remain from the current branch review:
   its contents become durable. The existing reservation test covers only a
   fully written record. A disposable empty-record probe reproduced pruning's
   parse failure.
-- Canonical observation registration replaces revised rainfall samples without
-  invalidating their previous automatic QC flags. A corrected BNDMET rain value
-  can therefore remain excluded in observation review until preparation refreshes
-  QC. Clear flags for changed samples while preserving historical revisions and
-  qualify corrected-value review before preparation. This finding follows the
-  registration and review code paths; a dedicated reproduction remains pending.
+
+The revised-rainfall automatic-QC finding is resolved by the
+[Chua integration](chua-and-river-engine-integration.md). Its acceptance evidence
+is recorded there; the run-ID reservation finding remains open.
 
 ## Canonical intake and publication
 

@@ -41,11 +41,17 @@ NetCDF-4 I/O through the shared Rust HDF5 dependency.
 Changed grids, malformed messages and unsupported multi-field messages fail.
 
 A forecast version identifies provider, model, product, UTC cycle, physical
-grid, operation timezone and source identity. Its immutable ID is opaque;
-the catalog resolves its [descriptive filename](workspace.md#operating-layout).
-Repeated registration of the same version reuses it after verification; revised
-source data creates a new version and leaves prior versions available. Selection
+grid, operation timezone and source identity. Forecast and source revision IDs are
+assigned independently of metadata. The catalog resolves each version's
+[descriptive filename](workspace.md#operating-layout).
+Repeated registration with the same typed interpretation and per-file receipts
+reuses the verified canonical version. SHA256 values identify actual files.
+Revised source data creates a new version and leaves prior versions available. Selection
 of a product and cycle uses the newest registered matching version.
+
+Independent file imports assign local revisions. Portable input selections carry
+their existing revision IDs and bytes, including when matching data is already
+registered under another ID in the receiving workspace.
 
 Canonical files are flat, with no per-file directory or metadata document.
 Acquired provider payloads are temporary. Typed child rows retain each data or

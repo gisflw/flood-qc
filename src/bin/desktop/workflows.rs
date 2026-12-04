@@ -1357,8 +1357,8 @@ impl Forms {
         ui.heading(Form::Forcing.label(pt));
         ui.label(text(
             pt,
-            "Canonical source files and engine mappings",
-            "Arquivos canônicos e associações do modelo",
+            "Canonical sources and explicit local or outlet sites",
+            "Fontes canônicas e locais explícitos ou condições de saída",
         ));
         if self.forcing_text.is_empty() {
             let selected = parameters.forcing.clone().unwrap_or_default();
@@ -1370,6 +1370,9 @@ impl Forms {
                 .desired_rows(10)
                 .code_editor(),
         );
+        ui.label(text(pt,
+            "Sites require quantity, sampling and response settings. Stage observations require a geometry datum offset. Restart is unavailable pending qualification.",
+            "Cada local exige grandeza, amostragem e resposta. Níveis observados exigem referência ao datum da geometria. Reinício indisponível até a qualificação."));
         if ui
             .button(text(
                 pt,
@@ -1400,8 +1403,8 @@ impl Forms {
         ui.separator();
         ui.label(text(
             pt,
-            "Hot-start save time (local hour)",
-            "Hora de gravação do estado (hora local)",
+            "State capture time (after a scenario interval)",
+            "Hora de gravação do estado (após um intervalo do cenário)",
         ));
         let selection = parameters.hot_start.get_or_insert_default();
         let mut date = selection.save_at.clone().unwrap_or_default();
@@ -1435,12 +1438,19 @@ impl Forms {
                 Some(mgb_ops::store::RoutingMode::Inertial),
                 text(pt, "Inertial", "Inercial"),
             );
-            ui.selectable_value(
-                routing,
-                Some(mgb_ops::store::RoutingMode::MuskingumCunge),
-                "Muskingum–Cunge",
-            );
+            ui.add_enabled_ui(false, |ui| {
+                ui.selectable_value(
+                    routing,
+                    Some(mgb_ops::store::RoutingMode::MuskingumCunge),
+                    "Muskingum–Cunge",
+                );
+            });
         });
+        ui.label(text(
+            pt,
+            "Hydraulic levels require inertial routing.",
+            "Níveis hidráulicos exigem propagação inercial.",
+        ));
         ui.label(&self.selection_notice);
     }
 
@@ -1556,7 +1566,7 @@ pub(super) fn baseline_geometry(project: &super::data::Project) -> PathBuf {
         .ok()
         .and_then(|config| config.engine)
         .and_then(|engine| engine.input_dir)
-        .unwrap_or_else(|| "model/Input".into());
+        .unwrap_or_else(|| "model/input".into());
     mgb_ops::app::engine_geometry_file(&project.workspace.join(input))
 }
 

@@ -22,9 +22,9 @@ fn flood_source(path: &Path) {
         "America/Sao_Paulo",
         "seconds since 2025-03-05 10:00:00",
         1,
-        r#"{"source_ids":["inundation-test"],"processing":{"flood_source":{"scenario":"reference","depth_datum":"model_channel_bed"}}}"#,
+        r#"{"source_ids":["inundation-test"],"processing":{"flood_source":{"scenario":"reference","datum":"HAND_relative_signed"}}}"#,
         &[1],
-        (&[3., 4., 4., 3.], &[2.]),
+        (&[1., 2., 2., 1.], &[2.]),
     );
 }
 

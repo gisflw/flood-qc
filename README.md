@@ -5,12 +5,24 @@ and forecasts, and runs the external MGB numerical engine in isolation. The CLI
 and optional native desktop interface use the shared Rust library for workspace
 runs, previews, and analysis of the active run and explicitly saved runs.
 
+Provider acquisition uses the pinned Chua Rust library. Ops handles canonical
+registration, QC, corrections and model workflows downstream. The numerical
+engine uses the MGB Core river protocol and requires reviewed modern model
+inputs; the earlier regional executable and input layout are unsupported. See
+the [workspace setup](docs/contracts/workspace.md) and
+[engine contract](docs/contracts/operations.md#engine-and-canonical-results).
+
 ## Development
 
 Install Rust with rustup; `rust-toolchain.toml` selects Rust 1.99.1 with rustfmt
 and Clippy. Dependency versions are recorded in `Cargo.lock`; no minimum Rust
 version is qualified. Toolchain updates are qualified separately.
 Linux is the validation platform; Windows remains unverified.
+
+Chua's native dependencies require C and C++ build tools and CMake. The shared
+Pixi environment supplies the Linux build tools used here; the
+[dependency rules](docs/contracts/rules-exceptions.md#approved-c-backed-exceptions)
+define their permitted scope.
 
 ```sh
 cargo fmt --check

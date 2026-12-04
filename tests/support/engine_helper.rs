@@ -1,4 +1,4 @@
-use std::{env, fs, path::PathBuf};
+use std::{env, fs};
 fn main() {
     if env::args().nth(1).as_deref() == Some("lock") {
         use std::io::{Read, Write};
@@ -15,15 +15,15 @@ fn main() {
         let _ = std::io::stdin().read(&mut byte);
         return;
     }
-    let input = PathBuf::from(env::var_os("MGB_INPUT_DIR").unwrap());
-    let output = PathBuf::from(env::var_os("MGB_OUTPUT_DIR").unwrap());
+    let input = env::current_dir().unwrap().join("input");
+    let output = env::current_dir().unwrap().join("output");
     let scenario = input
         .parent()
         .unwrap()
         .file_name()
         .unwrap()
         .to_string_lossy();
-    let control = fs::read_to_string(input.join("FCORPLU.txt")).unwrap_or_default();
+    let control = fs::read_to_string(input.join("hru.def")).unwrap_or_default();
     if control
         .lines()
         .any(|line| line == format!("log:{scenario}"))
@@ -71,38 +71,16 @@ fn main() {
         std::io::stdout().write_all(&vec![b'x'; 2_000_000]).unwrap();
         std::io::stderr().write_all(&vec![b'y'; 2_000_000]).unwrap();
     }
-    let meta = fs::read_to_string(input.join("Previsao.meta")).unwrap();
-    let lines: Vec<_> = meta.lines().collect();
-    let header = lines
-        .iter()
-        .position(|line| line.contains("HORIZ(NT)"))
-        .unwrap();
-    let row: Vec<_> = lines[header + 1].split_whitespace().collect();
-    let horizon: usize = row[4].parse().unwrap();
-    let par = fs::read_to_string(input.join("PARHIG.hig")).unwrap();
-    let lines: Vec<_> = par.lines().collect();
-    let header = lines
-        .iter()
-        .position(|line| line.contains("NT") && line.contains("DT"))
-        .unwrap();
-    let total: usize = lines[header + 1]
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
-    let history = total - horizon;
+    assert_eq!(env::var("MGB_NONINTERACTIVE").unwrap(), "1");
+    assert!(env::var_os("MGB_INPUT_DIR").is_none());
+    assert!(env::var_os("MGB_OUTPUT_DIR").is_none());
+    let history = fs::read(input.join("precipitation.bin")).unwrap().len() / 4;
+    let horizon = 0;
     let binary = |count: usize, value: f32| -> Vec<u8> {
         (0..count).flat_map(|_| value.to_le_bytes()).collect()
     };
-    fs::write(
-        output.join("QTUDO_Inercial_Atual.MGB"),
-        binary(history, 2.0),
-    )
-    .unwrap();
-    fs::write(output.join("QTUDO_Inercial_Prev.MGB"), binary(horizon, 3.0)).unwrap();
-    fs::write(output.join("YTUDO.MGB"), binary(history, 1.0041)).unwrap();
-    fs::write(output.join("YTUDO_prev.MGB"), binary(horizon, 1.0041)).unwrap();
+    fs::write(output.join("discharge.bin"), binary(history, 2.0)).unwrap();
+    fs::write(output.join("level.bin"), binary(history, 1.0041)).unwrap();
     if control.lines().any(|line| line == "hand") {
         let levels: Vec<_> = (0..history).map(|index| 3.5 + index as f32).collect();
         let bytes = |values: &[f32]| {
@@ -114,13 +92,12 @@ fn main() {
         };
         let mut mixed = levels.clone();
         mixed[..horizon].fill(5.5);
-        fs::write(output.join("YTUDO.MGB"), bytes(&mixed)).unwrap();
-        fs::write(output.join("YTUDO_prev.MGB"), binary(horizon, 5.5)).unwrap();
+        fs::write(output.join("level.bin"), bytes(&mixed)).unwrap();
         if !control
             .lines()
             .any(|line| line == format!("hand-missing:{scenario}"))
         {
-            let mut depth: Vec<_> = mixed.iter().map(|value| value - 2.0).collect();
+            let mut depth: Vec<_> = mixed.iter().map(|value| value - 10.0).collect();
             if control
                 .lines()
                 .any(|line| line == format!("hand-bad:{scenario}"))
@@ -134,14 +111,14 @@ fn main() {
             {
                 depth.pop();
             }
-            fs::write(output.join("HANDTUDO.MGB"), depth).unwrap();
+            fs::write(output.join("flooded_level.bin"), depth).unwrap();
         }
     }
     if control
         .lines()
         .any(|line| line == format!("malformed:{scenario}"))
     {
-        fs::write(output.join("YTUDO.MGB"), [1]).unwrap();
+        fs::write(output.join("level.bin"), [1]).unwrap();
     }
     if scenario != ".history" {
         fs::write(input.parent().unwrap().join("finished"), b"done").unwrap();

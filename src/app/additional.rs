@@ -1,8 +1,8 @@
 use super::request::ValidatedRequest;
-use crate::store::{CalibrationDocument, ForcingDocument, PreparationDocument, RoutingMode};
+use crate::store::{CalibrationDocument, ForcingDocument, PreparationDocument};
 use crate::store::{
-    IntervalAxis, ObservationInputs, ObservationReplacement, ObservationSample, ObservationStore,
-    ObservationValue, PreparedAdditionalForcing, ReservoirSchedules, WindObservations, digest_file,
+    IntervalAxis, ObservationInputs, ObservationStore, PreparedAdditionalForcing,
+    ReservoirSchedules, WindObservations, digest_file,
 };
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -64,73 +64,53 @@ fn parse_wind(bytes: &[u8]) -> Result<WindObservations, String> {
 
 fn flow_ids(doc: Option<&ForcingDocument>) -> Vec<&str> {
     doc.into_iter()
-        .flat_map(|doc| {
-            doc.mappings
-                .qobs
-                .iter()
-                .map(|item| item.series_id.as_str())
-                .chain(
-                    doc.mappings
-                        .reservoirs
-                        .iter()
-                        .filter_map(|item| item.observed_series_id.as_deref()),
-                )
+        .flat_map(|d| &d.mappings.sites)
+        .filter_map(|s| match &s.source {
+            crate::store::RiverSource::Observed { series_id, .. } => Some(series_id.as_str()),
+            crate::store::RiverSource::Schedule { .. } => None,
         })
         .collect()
 }
-
 pub(super) fn extra_stations(
     store: &ObservationStore,
     doc: &PreparationDocument,
 ) -> Result<Vec<String>, String> {
     let mut stations = doc.levels.station_ids.clone();
-    let flow = flow_ids(doc.forcing.as_ref());
-    if !flow.is_empty() {
-        let source = store.series_choices().map_err(|e| e.to_string())?;
-        for id in flow {
-            let (_, station, _) = source
-                .iter()
-                .find(|(series, _, variable)| series == id && variable == "flow")
-                .ok_or_else(|| format!("unknown observed flow series {id}"))?;
-            if !stations.contains(station) {
-                stations.push(station.clone());
-            }
+    let choices = store.series_choices().map_err(|e| e.to_string())?;
+    for id in flow_ids(doc.forcing.as_ref()) {
+        let (_, station, _) = choices
+            .iter()
+            .find(|(s, _, _)| s == id)
+            .ok_or_else(|| format!("unknown observed river series {id}"))?;
+        if !stations.contains(station) {
+            stations.push(station.clone());
         }
     }
     Ok(stations)
 }
-
-pub(super) fn validate_engine(doc: &PreparationDocument, sha256: &str) -> Result<(), String> {
+pub(super) fn validate_engine(doc: &PreparationDocument, _sha256: &str) -> Result<(), String> {
+    crate::model::definition(&doc.engine.definition)?;
     if doc
         .hot_start
         .as_ref()
-        .is_some_and(|state| state.use_bundle.is_some())
+        .is_some_and(|s| s.use_bundle.is_some())
     {
-        return Err("selected MGB build has no qualified hot-start reader".into());
-    }
-    if doc.routing == Some(RoutingMode::MuskingumCunge) {
-        return Err("selected MGB build has no qualified Muskingum–Cunge routing mode".into());
-    }
-    let needs_qualified_engine = doc.routing.is_some()
-        || doc
-            .hot_start
-            .as_ref()
-            .is_some_and(|state| state.save_at.is_some())
-        || doc
-            .forcing
-            .as_ref()
-            .is_some_and(|forcing| !forcing.mappings.is_empty());
-    if needs_qualified_engine && sha256 != crate::model::QUALIFIED_RS_ENGINE_SHA256 {
-        return Err("selected MGB executable is not qualified for explicit routing, hot-start capture or generated forcing".into());
+        return Err(
+            "restart is disabled pending Ops continuous/split qualification for mgb-core-river"
+                .into(),
+        );
     }
     Ok(())
 }
+pub(super) fn check_engine(doc: &PreparationDocument, _executable: &Path) -> Result<(), String> {
+    validate_engine(doc, "")
+}
 
-pub(super) fn check_engine(doc: &PreparationDocument, executable: &Path) -> Result<(), String> {
-    if doc.routing.is_none() && doc.hot_start.is_none() && doc.forcing.is_none() {
-        return Ok(());
-    }
-    validate_engine(doc, &digest_file(executable)?.0)
+/// River observations are instantaneous and include the run's initial and closing instants.
+pub(super) fn observation_axis(request: &ValidatedRequest) -> IntervalAxis {
+    let mut axis = request.historical.clone();
+    axis.bounds.extend(request.forecast.bounds.iter().cloned());
+    axis
 }
 
 pub(super) fn soil_identity(
@@ -150,7 +130,6 @@ pub(super) fn capture(
     staging: &Path,
     request: &ValidatedRequest,
     observations: &ObservationInputs,
-    registered: &[ObservationReplacement],
 ) -> Result<Option<AdditionalInputs>, String> {
     let Some(doc) = request
         .document
@@ -178,63 +157,11 @@ pub(super) fn capture(
                 .map_err(|e| e.to_string())
         })
         .transpose()?;
-    let selected_ids = flow_ids(Some(doc));
-    let mut raw = observations.clone();
-    raw.series
-        .retain(|item| selected_ids.contains(&item.series_id.as_str()));
-    raw.samples
-        .retain(|item| selected_ids.contains(&item.series_id.as_str()));
-    raw.stations.retain(|station| {
-        raw.series
-            .iter()
-            .any(|item| item.station_id == station.station_id)
-    });
-    raw.replacements = registered
-        .iter()
-        .filter(|item| item.variable == "flow")
-        .cloned()
-        .collect();
-    let mut hourly = ObservationInputs {
-        series: raw.series.clone(),
-        ..Default::default()
-    };
-    for series in raw.series {
-        let selected = ObservationInputs {
-            stations: raw
-                .stations
-                .iter()
-                .filter(|station| station.station_id == series.station_id)
-                .cloned()
-                .collect(),
-            samples: raw
-                .samples
-                .iter()
-                .filter(|sample| sample.series_id == series.series_id)
-                .cloned()
-                .collect(),
-            replacements: observations
-                .replacements
-                .iter()
-                .filter(|item| item.station_id == series.station_id && item.variable == "flow")
-                .cloned()
-                .collect(),
-            series: vec![series],
-            excluded_rain: Default::default(),
-        };
-        let points = crate::analysis::effective_flow_observations(&selected, &request.historical)
-            .map_err(|e| e.to_string())?;
-        hourly
-            .samples
-            .extend(points.into_iter().map(|point| ObservationSample {
-                series_id: point.series_id,
-                observed_at: point.observed_at,
-                value: point.effective_value.map(ObservationValue::FlowM3s),
-            }));
-    }
     let mut timeline: IntervalAxis = request.historical.clone();
     timeline
         .bounds
         .extend(request.forecast.bounds.iter().cloned());
+    let hourly = observations.clone();
     let prepared = crate::analysis::prepare_additional_forcing(
         &timeline,
         &doc.mappings,

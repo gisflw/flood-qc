@@ -540,7 +540,11 @@ impl Runners {
             );
             string(
                 ui,
-                &text(pt, "Baseline Input directory", "Diretório Input base"),
+                &text(
+                    pt,
+                    "Reviewed model input folder",
+                    "Pasta de entradas revisadas",
+                ),
                 &mut config.engine.get_or_insert_default().input_dir,
             );
             restore_empty(&original.spatial, &mut config.spatial);

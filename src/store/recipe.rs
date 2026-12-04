@@ -201,7 +201,7 @@ pub struct EngineDocument {
     pub omp_threads: usize,
 }
 fn default_engine_definition() -> String {
-    "regional-rsh".into()
+    "mgb-core-river".into()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

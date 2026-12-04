@@ -82,10 +82,12 @@ The workspace user supplies the model input folder, not individual model
 filenames or a filename mapping. Engine definitions belong to the tool at the
 API level, outside the workspace configuration and the user's setup duties.
 
-Prepare for more than one MGB engine version, including the engine preserved in
-the regional reference. Names may differ between versions without changing workspace
-setup. Differences in engine behavior are deferred; their detailed handling is
-outside this plan.
+Keep engine-specific names and behavior behind tool-owned definitions rather
+than workspace filename maps. The
+[Chua and MGB Core increment](../changes/chua-and-river-engine-integration.md)
+replaces regional engine support with the committed river-extension protocol.
+The preserved regional engine remains scientific reference evidence, not an
+execution fallback. Other engine versions require their own qualification.
 
 Use one authoritative geometry input consistently. Multiple names required by an
 engine must not become independently maintained geometry sources.
@@ -130,10 +132,12 @@ scenario's diagnostics.
 Remove user-supplied `Previsao.meta`, forecast-specific preparation and all
 `_prev` output streams from the target workflow, including prerequisite checks,
 result reading and retained products. The qualified regional executable always
-parses `Previsao.meta`: its tool-owned adapter must generate transient startup
-controls with horizon zero and a start one timestep after the last simulation
-label. Setting the mode to zero alone is insufficient. This required file is an
-engine detail, not an application forecast horizon or an additional run; see the
+parsed `Previsao.meta`: its earlier adapter generated transient startup controls
+with horizon zero and a start one timestep after the last simulation label.
+Setting the mode to zero alone was insufficient. That requirement belongs to
+the preserved regional qualification, not the replacement engine. Engine startup
+mechanics remain private adapter details rather than an application forecast
+horizon or an additional run; see the
 [engine qualification](../../references/regression/rs-hourly/rust-qualification.md#complete-scenario-engine-contract).
 Ordinary simulation outputs must cover the entire requested interval. Raw
 time-series outputs are temporary inputs to NetCDF conversion and validation,

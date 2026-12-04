@@ -98,7 +98,7 @@ pub fn open(
     let input = settings
         .engine
         .and_then(|e| e.input_dir)
-        .unwrap_or_else(|| "model/Input".into());
+        .unwrap_or_else(|| "model/input".into());
     let mini = mgb_ops::app::engine_geometry_file(&workspace.join(input));
     let geometry_source = settings
         .spatial

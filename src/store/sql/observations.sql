@@ -56,7 +56,7 @@ CREATE TABLE observation_replacement (
     deleted INTEGER NOT NULL CHECK (deleted IN (0, 1)),
     position INTEGER NOT NULL CHECK (position >= 0),
     station_id TEXT NOT NULL REFERENCES station(station_id),
-    variable TEXT NOT NULL CHECK (variable IN ('rain', 'flow')),
+    variable TEXT NOT NULL CHECK (variable IN ('rain', 'flow', 'level')),
     kind TEXT NOT NULL CHECK (kind IN ('point', 'period')),
     start_at TEXT NOT NULL,
     end_at TEXT,

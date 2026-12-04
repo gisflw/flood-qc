@@ -1,7 +1,7 @@
 # Inundation masks
 
 MGB Ops can produce a modeled inundation mask for a successful scenario from
-the RS engine layout. The input rasters are regional workspace files. Processing
+the mgb-core river engine layout. The input rasters are regional workspace files. Processing
 uses the chosen run, scenario, and raster paths directly.
 
 ## Required rasters
@@ -38,7 +38,7 @@ with the same inputs. An explicit run uses its selected raster pair.
 
 The chosen scenario must be complete and have `<scenario>/flood_source.nc`
 inside the active cache or explicitly exported bundle. Each source comes from
-that scenario's single full-interval ordinary depth output. It preserves the
+that scenario's single full-interval ordinary HAND-relative output. It preserves the
 simulation's time and MINI axes and selected geometry, without historical-prefix
 stitching. Runs without depth support remain usable for their other results.
 
@@ -53,8 +53,9 @@ Failed or cancelled processing leaves any existing product available.
 grid. `0` is eligible and dry, `1` is wet, and `255` is excluded or unavailable.
 Wet cells must have valid coverage and a modeled stage strictly above their
 HAND height converted from decimetres to metres, including zero and negative
-HAND heights. On the RS layout the stage in this comparison is
-`HANDTUDO − channel_depth`. NoData and cells without a valid catchment remain
+HAND heights. The stage in this comparison is signed `flooded_level.bin`, stored as
+`hand_relative_level` in the flood source. It is already relative to HAND; no
+channel-depth subtraction or clipping is applied. NoData and cells without a valid catchment remain
 excluded. Time coordinates use
 the run's local valid times. The desktop shows the timezone in the bottom strip. The
 product records the input identities and threshold method. Coarser display

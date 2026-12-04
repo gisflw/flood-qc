@@ -2,7 +2,7 @@
 
 Use one Rust Cargo package with a shared library, thin CLI and optional native
 desktop interface. Desktop dependencies are enabled only by the `desktop` feature.
-The external MGB executable remains the numerical engine. Add owners only when
+The external MGB Core executable remains the numerical engine. Add owners only when
 behavior exists; app, store, adapters, analysis and model own the implemented
 inspection, saved-forcing and execution capabilities.
 
@@ -31,7 +31,7 @@ product commitments; the [workspace](contracts/workspace.md),
 | Owner | Responsibility | Allowed internal dependencies |
 | --- | --- | --- |
 | `store` | Canonical data, schemas, metadata, persistence, queries, provenance, file lifecycle | None |
-| `adapters` | Provider acquisition, source parsing, normalization; return data without deciding persistence | `store` |
+| `adapters` | Chua acquisition integration and native-to-canonical mapping; return data without deciding persistence | `store` |
 | `analysis` | QC, corrections, transformations, forcing, diagnostics, metrics, report content/rendering | `store` |
 | `model` | Engine prerequisites, input serialization, execution, state mechanics, staged decoding, fixed station-reference conversion | `store` |
 | `app` | Workflows, private configuration/path resolution, selection, preparation/scenario coordination, failures, run outcomes | All four core owners |
@@ -48,6 +48,8 @@ flowchart TD
     app --> model["model"]
     app --> store["store"]
     adapters --> store
+    adapters -. uses .-> chua["Chua library: provider acquisition and native data"]
+    app -. controls .-> chua
     analysis --> store
     model --> store
     model -. invokes .-> engine["External MGB executable"]
@@ -59,6 +61,16 @@ connections or filesystem state. Adapters, analysis, and model do not depend on
 each other. App supplies selected data to analysis for canonical forcing, then to
 model for serialization, execution, and staged decoding. App also coordinates
 analysis for downstream diagnostics and rendering.
+
+Chua owns provider transport, parsing and reusable temporal operations. Adapters
+translate its explicit native values and source receipts into the application's
+declared canonical schemas. Ops owns immutable registration, QC, corrections and
+run selections downstream of that boundary. A mutable Chua collection is not an
+alternative authority for the inputs frozen by a retained run. Acquisition and
+saved-provider imports use the same dependency rather than maintaining another
+provider implementation in Ops. App owns the lifetime of transient source
+artifacts through canonical publication or abort. Store retains typed source
+facts, without Chua handles or temporary paths.
 
 Keep storage implementations private in store, rendering private in analysis,
 and interactive state in interfaces. Configuration/path helpers stay private in
@@ -76,12 +88,13 @@ first used. Do not equate missing values with zero or silently discard timezones
 flowchart TD
     accTitle: Operational data flow and responsibility boundaries
     accDescr: App coordinates adapters, store, analysis and model. Sources become canonical assets and frozen inputs, analysis prepares forcing, model runs MGB and decodes results, and app requests publication through store.
-    sources[Providers and regional source files] --> intake[adapters: parse and normalize]
+    sources[Providers and saved source files] --> chua[Chua: acquire and decode native data]
+    chua --> intake[adapters: map native values and source receipts]
     intake --> assets[store: reusable canonical assets]
     defaults[TOML defaults and session experiments] --> select[app: resolve selection and effective settings]
     assets --> select
     select --> frozen[store: freeze and index selected input values]
-    baseline[Model configuration, calibration and initial state] --> frozen
+    baseline[Reviewed model and calibration inputs] --> frozen
     frozen --> forcing[analysis: QC, edits and canonical forcing]
     forcing --> model[model: serialize inputs and execute]
     model --> engine[External MGB numerical engine]
@@ -95,8 +108,9 @@ flowchart TD
 
 Arrows describe data movement, not additional module dependencies. App
 coordinates cross-owner stages through the ownership boundaries above.
-Model configuration and initial state travel with frozen inputs; numerical
-simulation remains in the external executable.
+Reviewed model and calibration inputs travel with frozen inputs; numerical
+simulation remains in the external executable. The engine contract defines
+supported checkpoint capture and restart behavior.
 
 | Decision | Owner | Reason |
 | --- | --- | --- |
@@ -191,8 +205,10 @@ The [repository rules and exceptions](contracts/rules-exceptions.md#rust-safety-
 own Rust safety and dependency policy. Store's private NetCDF adapter maps the
 supported scientific schemas, dimension scales and typed metadata onto
 `rust-hdf5`, which supplies typed reads and compressed window writes in Rust.
-The same dependency reads raw provider HDF5 in adapters and supplies incremental
-mask I/O. Terrio remains the GRIB and spatial integration.
+The same dependency supplies incremental mask I/O. Chua owns raw provider
+decoding; Terrio supplies the spatial integration. The scoped exception for
+Chua's native dependency closure is owned by the repository rules and does not
+change the application's canonical scientific-array I/O boundary.
 The [dependency qualification rules](contracts/rules-exceptions.md#rust-safety-and-dependency-policy)
 apply to the complete resolved graph and actual platform linkage.
 OS and graphics integration use safe APIs. The ownership and execution lifecycle
@@ -258,8 +274,11 @@ Saved preparation and execution follow these rules:
   pruning follows active and retained graphs, protects archival observed data,
   and journals admitted deletions for interrupted cleanup.
 - Model uses bundled engine-role definitions consistently. One selected geometry
-  produces engine aliases; each scenario executes once over ordinary complete
-  forcing. App interprets historical/future segments. Canonical unrounded
+  defines catchment identities and ordering for all selected scientific inputs;
+  nested inputs and checkpoint companions travel with the frozen selection.
+  Each scenario executes once over ordinary complete forcing. Model maps the
+  canonical interval-ending axis to engine interval starts and maps output rows
+  back to their physical interval ends. App interprets historical/future segments. Canonical unrounded
   simulation data feeds chart-time station offsets, maps and reports; engine
   output streams are temporary conversion inputs.
 

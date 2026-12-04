@@ -36,36 +36,9 @@ fn time(value: &str) -> NaiveDateTime {
     NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S").unwrap()
 }
 fn fixture(root: &Path) -> ObservationBatch {
-    fs::create_dir_all(root.join("Input")).unwrap();
-    fs::write(
-        root.join("Input/MINI.gtp"),
-        "CatID Mini Xcen Ycen\n1 1 0 0\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("Input/PARHIG.hig"),
-        "DIA MES ANO HORA\n1 1 2020 0\nNT DT\n2 3600.\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("Input/Previsao.meta"),
-        "!HORIZ(NT)\n2020 1 1 0 1\n!NUMERO DE MINI-BACIAS\n1\n",
-    )
-    .unwrap();
-    fs::write(root.join("Input/FCORPLU.txt"), "").unwrap();
-    fs::copy(root.join("Input/MINI.gtp"), root.join("Input/Cell.hig")).unwrap();
-    for name in [
-        "albiaf.hig",
-        "paruso.hig",
-        "COTA_AREA.FLP",
-        "face.con",
-        "Azimute_Mini.txt",
-        "medias.cli",
-        "curvas_chave_parametros.txt",
-    ] {
-        fs::write(root.join("Input").join(name), b"fixture").unwrap();
-    }
-    fs::write(root.join("Input/FCORPLU.txt"), b"fixture").unwrap();
+    #[path = "../../src/model/test_inputs.rs"]
+    mod river_inputs;
+    river_inputs::install(&root.join("Input"));
     install_engine(root);
     let mut db = ObservationStore::create(&root.join("observations"), "UTC").unwrap();
     let station = Station {
@@ -121,7 +94,7 @@ station_ids = []
 series_ids = []
 replacement_ids = []
 [geometry]
-mini_gtp = "Input/Cell.hig"
+mini_gtp = "Input/mini.gtp"
 [grid]
 bbox = [-1.0,-1.0,1.0,1.0]
 resolution_degrees = 1.0
@@ -274,7 +247,7 @@ fn cli_streams_live_engine_output_without_holding_up_publication() {
     });
     configure_workspace(&root, &batch);
     fs::write(
-        root.join("Input/FCORPLU.txt"),
+        root.join("Input/hru.def"),
         "log:zero\nwait:zero\nlarge:zero\n",
     )
     .unwrap();
@@ -365,7 +338,7 @@ fn cli_streams_live_engine_output_without_holding_up_publication() {
         expected
     );
 
-    fs::write(root.join("Input/FCORPLU.txt"), "log:zero\nlog:zero\n").unwrap();
+    fs::write(root.join("Input/hru.def"), "log:zero\nlog:zero\n").unwrap();
     let second_preparation = root.join("prepared-fast");
     assert!(prepare(&second_preparation).status.success());
     let fast = execute(&second_preparation).arg("--json").output().unwrap();
@@ -432,14 +405,10 @@ fn optional_flood_source_retains_exact_depth_and_reports_invalid_scenarios() {
         .iter()
         .map(|(width, _, value)| format!("{value:>width$}"))
         .collect();
-    fs::write(path.join("Input/Cell.hig"), format!("{header}\n{row}\n")).unwrap();
+    fs::write(path.join("Input/mini.gtp"), format!("{header}\n{row}\n")).unwrap();
+    fs::write(path.join("Input/flood_stage.bin"), 10_i32.to_le_bytes()).unwrap();
     fs::write(
-        path.join("Input/COTA_AREA.FLP"),
-        "Minibacia Z0(m) Zfp(m) Areafp(km2)\n1 10 11 1\n",
-    )
-    .unwrap();
-    fs::write(
-        path.join("Input/FCORPLU.txt"),
+        path.join("Input/hru.def"),
         "hand\nhand-bad:other\nhand-missing:third\nhand-length:fourth\n",
     )
     .unwrap();
@@ -460,9 +429,9 @@ fn optional_flood_source_retains_exact_depth_and_reports_invalid_scenarios() {
     let source = trial.run_root.join("zero/flood_source.nc");
     use rust_hdf5::H5Type;
     let dataset = rust_hdf5::H5File::open(&source).unwrap();
-    let depth = dataset.dataset("depth").unwrap();
+    let depth = dataset.dataset("hand_relative_level").unwrap();
     assert_eq!(depth.datatype().unwrap(), f32::hdf5_type());
-    assert_eq!(depth.read_raw::<f32>().unwrap(), [1.5, 2.5, 3.5]);
+    assert_eq!(depth.read_raw::<f32>().unwrap(), [-6.5, -5.5, -4.5]);
     let channel = dataset.dataset("channel_depth").unwrap();
     assert_eq!(channel.read_raw::<f32>().unwrap(), [8.0]);
     assert_eq!(
@@ -485,13 +454,13 @@ fn optional_flood_source_retains_exact_depth_and_reports_invalid_scenarios() {
     assert!(
         !trial
             .run_root
-            .join(".engine/zero/Output/HANDTUDO.MGB")
+            .join(".engine/zero/output/flooded_level.bin")
             .exists()
     );
-    assert!(!trial.run_root.join(".engine/zero/Output").exists());
+    assert!(!trial.run_root.join(".engine/zero/output").exists());
     for (id, issue) in [
-        ("other", "HANDTUDO disagrees"),
-        ("third", "HANDTUDO.MGB"),
+        ("other", "HAND-relative flooded_level.bin disagrees"),
+        ("third", "flooded_level.bin"),
         ("fourth", "incorrect stream length"),
     ] {
         let results = trial.run_root.join(id);
@@ -703,7 +672,7 @@ fn failed_scenario_archives_sibling_outcome_and_cli_reports_failure() {
     let dir = tempfile::tempdir_in("runs").unwrap();
     let path = dir.path().canonicalize().unwrap();
     fixture(&path);
-    fs::write(path.join("Input/FCORPLU.txt"), "log:other\nfail:other\n").unwrap();
+    fs::write(path.join("Input/hru.def"), "log:other\nfail:other\n").unwrap();
     mgb_ops::app::prepare(mgb_ops::app::PreparationRequest {
         workspace: path.clone(),
         invocation_dir: path.clone(),
@@ -776,11 +745,7 @@ fn malformed_output_archives_completed_siblings_and_bounded_log_tails() {
     let path = dir.path().canonicalize().unwrap();
     fixture(&path);
     add_scenarios(&path, &["third"]);
-    fs::write(
-        path.join("Input/FCORPLU.txt"),
-        "malformed:other\nlarge:third\n",
-    )
-    .unwrap();
+    fs::write(path.join("Input/hru.def"), "malformed:other\nlarge:third\n").unwrap();
     mgb_ops::app::prepare(mgb_ops::app::PreparationRequest {
         workspace: path.clone(),
         invocation_dir: path.clone(),
@@ -824,7 +789,7 @@ fn final_manifest_failure_reaps_children_and_archives_attempt() {
     let dir = tempfile::tempdir_in("runs").unwrap();
     let path = dir.path().canonicalize().unwrap();
     fixture(&path);
-    fs::write(path.join("Input/FCORPLU.txt"), "manifest:other\n").unwrap();
+    fs::write(path.join("Input/hru.def"), "manifest:other\n").unwrap();
     mgb_ops::app::prepare(mgb_ops::app::PreparationRequest {
         workspace: path.clone(),
         invocation_dir: path.clone(),
@@ -896,8 +861,8 @@ fn lock_is_contended_by_another_process() {
 
 #[test]
 fn prepared_input_rejects_corruption_and_escaping_paths() {
-    fs::create_dir_all("runs").unwrap();
-    let dir = tempfile::tempdir_in("runs").unwrap();
+    // This corruption case requires symlink creation, unavailable on some data mounts.
+    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap();
     fixture(&path);
     mgb_ops::app::prepare(mgb_ops::app::PreparationRequest {
@@ -969,7 +934,7 @@ fn prepared_input_rejects_corruption_and_escaping_paths() {
         Err(mgb_ops::app::OperationError::InvalidPrepared { .. })
     ));
     fs::write(&manifest_path, original).unwrap();
-    let input = root.join("baseline/Input/Cell.hig");
+    let input = root.join("baseline/Input/mini.gtp");
     let backup = fs::read(&input).unwrap();
     fs::write(&input, b"changed").unwrap();
     assert!(matches!(
@@ -1034,14 +999,14 @@ fn readonly_baseline_is_copied_to_writable_private_inputs() {
     fixture(&path);
     fs::create_dir(path.join("Input/states")).unwrap();
     fs::write(path.join("Input/states/state.hot"), b"original state").unwrap();
-    for name in ["PARHIG.hig", "states/state.hot"] {
+    for name in ["config.nml", "states/state.hot"] {
         fs::set_permissions(
             path.join("Input").join(name),
             fs::Permissions::from_mode(0o444),
         )
         .unwrap();
     }
-    let original = fs::read(path.join("Input/PARHIG.hig")).unwrap();
+    let original = fs::read(path.join("Input/config.nml")).unwrap();
     mgb_ops::app::prepare(mgb_ops::app::PreparationRequest {
         workspace: path.clone(),
         invocation_dir: path.clone(),
@@ -1059,7 +1024,7 @@ fn readonly_baseline_is_copied_to_writable_private_inputs() {
         report.status,
         mgb_ops::app::BatchStatus::Completed
     ));
-    for name in ["PARHIG.hig"] {
+    for name in ["config.nml"] {
         for baseline in [path.join("Input"), path.join("prepared/baseline/Input")] {
             assert_eq!(
                 fs::metadata(baseline.join(name))
@@ -1081,7 +1046,7 @@ fn readonly_baseline_is_copied_to_writable_private_inputs() {
             );
         }
     }
-    assert_eq!(fs::read(path.join("Input/PARHIG.hig")).unwrap(), original);
+    assert_eq!(fs::read(path.join("Input/config.nml")).unwrap(), original);
 }
 
 #[test]
@@ -1126,10 +1091,7 @@ fn preparation_applies_selected_observation_and_forecast_edits() {
     fs::write(path.join("forecast.grib2"), source_bytes).unwrap();
     let hash = format!("{:x}", Sha256::digest(source_bytes));
     let settings = serde_json::json!({"provider":"noaa","model":"gfs","product":"fc","cycle_utc":"2026-01-01T02:00:00Z","operation_timezone":"UTC","crop_bbox":[-1.,-1.,1.,1.]});
-    let mut identity = Sha256::new();
-    identity.update(hash.as_bytes());
-    identity.update(serde_json::to_vec(&settings).unwrap());
-    let source_id = format!("{:x}", identity.finalize());
+    let source_id = "a".repeat(64);
     let source = ForecastSource {
         source_id: source_id.clone(),
         provider: ForecastProvider::Noaa,
@@ -1240,7 +1202,7 @@ fn cancellation_reaps_engines_archives_outcomes_and_releases_lock() {
     .unwrap();
     let previous_values = fs::read(previous.run_root.join("zero/simulation.nc")).unwrap();
     add_scenarios(&root, &["third"]);
-    fs::write(root.join("Input/FCORPLU.txt"), "sleep:other\nsleep:third\n").unwrap();
+    fs::write(root.join("Input/hru.def"), "sleep:other\nsleep:third\n").unwrap();
     mgb_ops::prepare(mgb_ops::PreparationRequest {
         workspace: root.clone(),
         invocation_dir: root.clone(),
@@ -1327,7 +1289,7 @@ fn cli_sigint_cancels_history_and_reaps_child() {
     let dir = tempfile::tempdir_in("runs").unwrap();
     let root = dir.path().canonicalize().unwrap();
     fixture(&root);
-    fs::write(root.join("Input/FCORPLU.txt"), "log:zero\nsleep:zero\n").unwrap();
+    fs::write(root.join("Input/hru.def"), "log:zero\nsleep:zero\n").unwrap();
     mgb_ops::prepare(mgb_ops::PreparationRequest {
         workspace: root.clone(),
         invocation_dir: root.clone(),
@@ -1402,7 +1364,7 @@ fn failed_worker_tree_is_removed_after_workers_stop_and_lock_releases() {
     let dir = tempfile::tempdir_in("runs").unwrap();
     let root = dir.path().canonicalize().unwrap();
     fixture(&root);
-    fs::write(root.join("Input/FCORPLU.txt"), "sleep:other\n").unwrap();
+    fs::write(root.join("Input/hru.def"), "sleep:other\n").unwrap();
     mgb_ops::prepare(mgb_ops::PreparationRequest {
         workspace: root.clone(),
         invocation_dir: root.clone(),
@@ -1889,14 +1851,23 @@ fn history_pruning_preserves_kept_replay_and_reclaims_only_unreferenced_versions
         assert!(report.error.is_none(), "{:?}", report.error);
         report.execution.unwrap()
     };
-    fs::write(root.join("Input/albiaf.hig"), b"first").unwrap();
+    let vegetation = fs::read_to_string(root.join("Input/vegetation.par")).unwrap();
+    fs::write(
+        root.join("Input/vegetation.par"),
+        vegetation.replace("0.12", "0.13"),
+    )
+    .unwrap();
     let first = run();
     mgb_ops::app::keep_workspace_results(&root, &first.run_id, true).unwrap();
     let first_manifest = mgb_ops::store::read_retained_manifest(&first.run_root).unwrap();
     let selected = root.join("runs").join(format!("{}.toml", first.run_id));
     let before =
         mgb_ops::store::read_result_series(&first.run_root.join("zero/simulation.nc")).unwrap();
-    fs::write(root.join("Input/albiaf.hig"), b"second unique version").unwrap();
+    fs::write(
+        root.join("Input/vegetation.par"),
+        vegetation.replace("0.12", "0.14"),
+    )
+    .unwrap();
     let second = run();
     let second_inputs = mgb_ops::store::current_input_set(&root).unwrap().unwrap();
     let second_set = mgb_ops::store::read_input_set(
@@ -1906,7 +1877,7 @@ fn history_pruning_preserves_kept_replay_and_reclaims_only_unreferenced_versions
     let orphan = second_set
         .objects
         .iter()
-        .find(|o| o.path == Path::new("baseline/Input/albiaf.hig"))
+        .find(|o| o.path == Path::new("baseline/Input/vegetation.par"))
         .unwrap()
         .member
         .clone()
@@ -1919,7 +1890,11 @@ fn history_pruning_preserves_kept_replay_and_reclaims_only_unreferenced_versions
     let new_revision = registry.revision().unwrap();
     assert!(new_revision > first_manifest.recipe.document.observed.revision.unwrap());
     drop(registry);
-    fs::write(root.join("Input/albiaf.hig"), b"third").unwrap();
+    fs::write(
+        root.join("Input/vegetation.par"),
+        vegetation.replace("0.12", "0.15"),
+    )
+    .unwrap();
     let latest = run();
     let revision_before_prune =
         ObservationStore::open_read_only(&root.join("assets/registry.sqlite"))
@@ -2209,4 +2184,140 @@ fn registered_imerg_runs_are_pinned_and_exported_for_replay() {
     assert_eq!(original.flow_valid, replay.flow_valid);
     assert_eq!(original.raw_level_m, replay.raw_level_m);
     assert_eq!(original.raw_level_valid, replay.raw_level_valid);
+}
+
+#[test]
+fn river_sites_capture_initial_and_closing_instants_and_replay_without_sources() {
+    use mgb_ops::store::{
+        ForcingDocument, ForcingSelections, PreparedAdditionalForcing, RiverQuantity, RiverRole,
+        RiverSampling, RiverSite, RiverSource,
+    };
+    fs::create_dir_all("runs").unwrap();
+    let temp = tempfile::tempdir_in("runs").unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fixture(&root);
+    let mut db = ObservationStore::open_writable(&root.join("observations")).unwrap();
+    db.write_batch(&ObservationBatch {
+        series: vec![ObservationSeries {
+            series_id: "q".into(),
+            station_id: "s".into(),
+            variable: "flow".into(),
+            state: "raw".into(),
+            unit: "m3/s".into(),
+            interval_seconds: None,
+            created_at: time("2026-01-01T00:00:00"),
+        }],
+        samples: [(0, Some(0.0)), (1, None), (2, Some(5.0)), (3, Some(9.0))]
+            .into_iter()
+            .map(|(h, v)| ObservationSample {
+                series_id: "q".into(),
+                observed_at: time("2026-01-01T00:00:00") + chrono::Duration::hours(h),
+                value: v.map(ObservationValue::FlowM3s),
+            })
+            .collect(),
+        ..ObservationBatch::default()
+    })
+    .unwrap();
+    drop(db);
+    let mut document: mgb_ops::PreparationDocument =
+        mgb_ops::store::read_draft(&root.join("request.toml")).unwrap();
+    document.forcing = Some(ForcingDocument {
+        mappings: ForcingSelections {
+            sites: vec![RiverSite {
+                id: "gauge".into(),
+                mini_id: 1,
+                role: RiverRole::Local,
+                quantity: RiverQuantity::Flow,
+                sampling: RiverSampling::Interpolated,
+                response_seconds: 3600.0,
+                kp: 0.0,
+                source: RiverSource::Observed {
+                    series_id: "q".into(),
+                    stage_offset_m: None,
+                },
+                fallback: None,
+            }],
+            wind: vec![],
+        },
+        ..Default::default()
+    });
+    mgb_ops::store::write_draft(&root.join("request.toml"), &document).unwrap();
+    mgb_ops::prepare(mgb_ops::PreparationRequest {
+        workspace: root.clone(),
+        invocation_dir: root.clone(),
+        request_file: "request.toml".into(),
+        output: "prepared".into(),
+    })
+    .unwrap();
+    let selected: PreparedAdditionalForcing =
+        mgb_ops::store::read_draft(&root.join("prepared/forcing/additional.toml")).unwrap();
+    assert_eq!(
+        selected.sites[0]
+            .samples
+            .iter()
+            .map(|s| s.value)
+            .collect::<Vec<_>>(),
+        [Some(0.0), None, Some(5.0), Some(9.0)]
+    );
+    execute_replacing_inputs(mgb_ops::ExecutionRequest {
+        workspace: root.clone(),
+        invocation_dir: root.clone(),
+        prepared: "prepared".into(),
+    })
+    .unwrap();
+    let bundle = root.join("bundle");
+    let retained = mgb_ops::store::current_input_root(&root).unwrap().unwrap();
+    mgb_ops::store::save_input_set(&retained, &bundle).unwrap();
+    fs::remove_dir_all(root.join("Input")).unwrap();
+    fs::remove_file(root.join("observations")).unwrap();
+    fs::remove_dir_all(root.join("prepared")).unwrap();
+    fs::remove_dir_all(root.join("assets")).unwrap();
+    fs::remove_dir_all(root.join("cache")).unwrap();
+    let receiver = root.join("receiver");
+    fs::create_dir(&receiver).unwrap();
+    let replay = mgb_ops::app::execute_input_set(
+        &receiver,
+        &bundle,
+        &root.join("engine"),
+        &Default::default(),
+    )
+    .unwrap();
+    assert!(
+        fs::read_to_string(replay.run_root.join("zero/boundaries.txt"))
+            .unwrap()
+            .contains("gauge 1 prescription discharge interpolated ops_site_1 3600 0")
+    );
+    let store = ObservationStore::open_read_only(&receiver.join("assets/registry.sqlite")).unwrap();
+    let axis = mgb_ops::IntervalAxis {
+        time_zone: "UTC".into(),
+        bounds: (0..3)
+            .map(|h| mgb_ops::TimeInterval {
+                start: time("2026-01-01T00:00:00") + chrono::Duration::hours(h),
+                end: time("2026-01-01T00:00:00") + chrono::Duration::hours(h + 1),
+            })
+            .collect(),
+    };
+    let (values, _) = store
+        .read_selection(
+            &mgb_ops::store::ObservationSelection {
+                provider_codes: vec![],
+                station_ids: vec!["s".into()],
+            },
+            &axis,
+            &[],
+        )
+        .unwrap();
+    let flows: Vec<_> = values
+        .samples
+        .iter()
+        .filter(|s| s.series_id == "q")
+        .collect();
+    assert_eq!(
+        flows.first().unwrap().observed_at,
+        time("2026-01-01T00:00:00")
+    );
+    assert_eq!(
+        flows.last().unwrap().observed_at,
+        time("2026-01-01T03:00:00")
+    );
 }

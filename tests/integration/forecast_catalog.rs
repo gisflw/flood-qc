@@ -11,10 +11,7 @@ fn revised_forecasts_keep_previous_versions() {
     std::fs::write(&src, b"source").unwrap();
     let hash = format!("{:x}", Sha256::digest(b"source"));
     let settings = serde_json::json!({"provider":"noaa","model":"gfs","product":"fc","cycle_utc":"2026-07-20T00:00:00Z","operation_timezone":"UTC","crop_bbox":[0.,0.,1.,1.]});
-    let mut identity = Sha256::new();
-    identity.update(hash.as_bytes());
-    identity.update(serde_json::to_vec(&settings).unwrap());
-    let id = format!("{:x}", identity.finalize());
+    let id = "a".repeat(64);
     let source = ForecastSource {
         source_id: id.clone(),
         provider: ForecastProvider::Noaa,
@@ -73,6 +70,9 @@ fn revised_forecasts_keep_previous_versions() {
     let mut bad_source = source.clone();
     bad_source.files[0].source.byte_length = 7;
     assert!(c.register_native(&src, &bad_source, &native).is_err());
+    bad_source = source.clone();
+    bad_source.files[0].kind = mgb_ops::store::ForecastFileKind::Metadata;
+    assert!(c.register_native(&src, &bad_source, &native).is_err());
     assert!(c.asset_choices().unwrap().is_empty());
     let first = c.register_native(&src, &source, &native).unwrap();
     assert_eq!(c.asset_choices().unwrap()[0].asset_id, first.asset_id);
@@ -87,10 +87,7 @@ fn revised_forecasts_keep_previous_versions() {
     let mut revised = source.clone();
     revised.files[0].source.sha256 = format!("{:x}", Sha256::digest(b"revised source"));
     revised.files[0].source.byte_length = 14;
-    let mut identity = Sha256::new();
-    identity.update(revised.files[0].source.sha256.as_bytes());
-    identity.update(serde_json::to_vec(&revised.normalization_json).unwrap());
-    revised.source_id = format!("{:x}", identity.finalize());
+    revised.source_id = "b".repeat(64);
     updated.provenance.source_ids = vec![revised.source_id.clone()];
     let second = c.register_native_force(&src, &revised, &updated).unwrap();
     assert_eq!(
@@ -216,7 +213,14 @@ fn canonical_snapshot_contains_native_and_inline_selection() {
     let imported = receiver
         .register_canonical(&dir.path().join(&asset.native_artifact), &metadata)
         .unwrap();
-    assert_eq!(imported.asset_id, asset.asset_id);
+    assert_ne!(imported.asset_id, asset.asset_id);
+    assert_eq!(
+        receiver
+            .register_canonical(&dir.path().join(&asset.native_artifact), &metadata)
+            .unwrap()
+            .asset_id,
+        imported.asset_id
+    );
     assert_ne!(imported.native_artifact, occupied.native_artifact);
     assert_eq!(
         receiver.load_native(&occupied.asset_id).unwrap().1.values,
@@ -229,7 +233,7 @@ fn canonical_snapshot_contains_native_and_inline_selection() {
     let imported_first = receiver
         .register_canonical(&dir.path().join(&first.native_artifact), &metadata)
         .unwrap();
-    assert_eq!(imported_first.asset_id, first.asset_id);
+    assert_ne!(imported_first.asset_id, first.asset_id);
     assert_ne!(imported_first.native_artifact, first.native_artifact);
     assert_eq!(
         receiver

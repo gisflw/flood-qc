@@ -287,8 +287,15 @@ fn bind_recipe(
                 &recipe.document.historical_first_end,
             )
             .map_err(|e| fail(inputs, e))?,
-            super::request::timestamp("historical_last_end", &recipe.document.historical_last_end)
-                .map_err(|e| fail(inputs, e))?,
+            super::request::timestamp(
+                "closing_time",
+                recipe
+                    .document
+                    .forecast_last_end
+                    .as_deref()
+                    .unwrap_or(&recipe.document.historical_last_end),
+            )
+            .map_err(|e| fail(inputs, e))?,
             &recipe.document.time_zone,
             "historical",
         )
