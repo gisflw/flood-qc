@@ -362,6 +362,11 @@ mod tests {
         use chrono::TimeZone;
         std::fs::create_dir_all("runs").unwrap();
         let directory = tempfile::tempdir_in("runs").unwrap();
+        crate::store::ObservationStore::create(
+            &directory.path().join("assets/registry.sqlite"),
+            "UTC",
+        )
+        .unwrap();
         let scratch = directory.path().join("scratch");
         let first = directory.path().join("first.HDF5");
         let second = directory.path().join("second.HDF5");
@@ -451,10 +456,11 @@ mod tests {
             chrono_tz::America::Sao_Paulo,
         )
         .unwrap();
-        crate::store::write_grid_series(&canonical, &revised.series).unwrap();
+        let revised_canonical = directory.path().join("day-revised.nc");
+        crate::store::write_grid_series(&revised_canonical, &revised.series).unwrap();
         let revised_id = crate::store::register_imerg_day_with_sources(
             directory.path(),
-            &canonical,
+            &revised_canonical,
             revised.sources.clone(),
         )
         .unwrap();
@@ -470,6 +476,7 @@ mod tests {
         std::fs::remove_file(first).unwrap();
         std::fs::remove_file(second).unwrap();
         std::fs::remove_file(canonical).unwrap();
+        std::fs::remove_file(revised_canonical).unwrap();
         let replay = crate::store::registered_imerg(directory.path(), &id).unwrap();
         assert_eq!(replay.valid[..4], [true, true, false, false]);
         assert_eq!(replay.values[..2], [0., 6.]);

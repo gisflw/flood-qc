@@ -198,6 +198,7 @@ pub(crate) fn normalize_native_forecast(
                 || dataset.units != expected_units
                 || dataset.statistic != "accumulation"
                 || dataset.station.is_some()
+                || dataset.time_basis != chua::store::TimeBasis::OffsetTimestamps
             {
                 return Err(invalid("inconsistent native forecast measurement metadata"));
             }
@@ -269,7 +270,9 @@ pub(crate) fn normalize_native_forecast(
             if let Some(prior) = cumulative.get(&end_seconds) {
                 let prior: &chua::acquisition::Batch = prior;
                 duplicate_count += 1;
-                if prior.block.values != batch.block.values || prior.dataset != batch.dataset {
+                // Meaning, native interval and physical grid were checked above.
+                // Provider dataset IDs are descriptive hints, not measurement identity.
+                if prior.block.values != batch.block.values {
                     return Err(NormalizationError::ConflictingDuplicate(format!(
                         "lead {end_seconds} seconds"
                     )));
@@ -514,6 +517,7 @@ mod native_tests {
             })
             .unwrap();
         }
+        sources[0].batches[1].dataset.id = "another-descriptive-hint".into();
         // Also qualify Ops canonical permutation independently of the decoder's
         // current signed-coordinate default.
         let batch = &sources[0].batches[0];
@@ -575,10 +579,19 @@ mod native_tests {
             files[1].source.sha256,
             "c7449c6a80b8ab63ffce16643fdd4a987f6dd2b0dc429dd868bf93b1bfe567be"
         );
+        assert!(files.iter().all(|file| file.source.byte_length == 406));
+        assert_eq!(files[0].intervals.len(), 1);
+        assert_eq!(files[0].intervals[0].start, cycle);
+        assert_eq!(
+            files[0].intervals[0].end,
+            cycle + chrono::Duration::hours(6)
+        );
+        assert_eq!(files[1].intervals.len(), 2);
         assert!(
-            files
+            files[1]
+                .intervals
                 .iter()
-                .all(|file| file.source.byte_length == 406 && file.intervals.len() == 2)
+                .all(|interval| interval.end == cycle + chrono::Duration::hours(9))
         );
         drop(normalized);
         assert!(
