@@ -126,14 +126,17 @@ fn workspace_edit_csv_preserves_order_and_invalid_edits_roll_back() {
     let mut store =
         mgb_ops::ObservationStore::create(&root.join("assets/registry.sqlite"), "UTC").unwrap();
     store
-        .update_station_inventory(&[mgb_ops::Station {
-            station_id: "ana:123".into(),
-            provider_code: "ana".into(),
-            station_code: "123".into(),
-            name: "Station".into(),
-            latitude: Some(0.),
-            longitude: Some(0.),
-        }])
+        .write_batch(&mgb_ops::ObservationBatch {
+            stations: vec![mgb_ops::Station {
+                station_id: "ana:123".into(),
+                provider_code: "ana".into(),
+                station_code: "123".into(),
+                name: "Station".into(),
+                latitude: Some(0.),
+                longitude: Some(0.),
+            }],
+            ..Default::default()
+        })
         .unwrap();
     let input = root.join("edits.csv");
     let output = root.join("export.csv");
