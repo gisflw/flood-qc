@@ -261,11 +261,7 @@ mod tests {
             .unwrap();
         let root = dir.path().canonicalize().unwrap();
         let executable = root.join("engine");
-        fs::write(
-            &executable,
-            "#!/bin/sh\necho $$ > \"output/pid\"\nexec /bin/sleep 30\n",
-        )
-        .unwrap();
+        fs::write(&executable, "#!/bin/sh\necho \"$$\"\nexec /bin/sleep 30\n").unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
         let plan = EnginePlan {
             definition: super::super::river().clone(),
@@ -278,24 +274,32 @@ mod tests {
             time_zone: "UTC".into(),
         };
         let cancelled = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            let worker = scope.spawn(|| run_engine(&plan, &cancelled, None).unwrap());
-            let pid_path = plan.output.join("pid");
-            for _ in 0..200 {
-                if pid_path.exists() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            let pid = fs::read_to_string(pid_path).unwrap();
-            cancelled.store(true, Ordering::Release);
-            let outcome = worker.join().unwrap();
-            assert!(outcome.error.unwrap().to_string().contains("cancelled"));
-            #[cfg(target_os = "linux")]
+        let mut ready = Vec::new();
+        let mut pid = None;
+        let mut observer = |stream: EngineStream, bytes: &[u8]| {
+            if let EngineStream::Stdout = stream
+                && pid.is_none()
             {
-                let reaped = !Path::new("/proc").join(pid.trim()).exists();
-                assert!(reaped);
+                ready.extend_from_slice(bytes);
+                if let Some(end) = ready.iter().position(|byte| *byte == b'\n') {
+                    pid = std::str::from_utf8(&ready[..end])
+                        .ok()
+                        .and_then(|line| line.parse::<u32>().ok())
+                        .filter(|pid| *pid > 0);
+                    if pid.is_some() {
+                        cancelled.store(true, Ordering::Release);
+                    }
+                }
             }
-        });
+        };
+        let outcome = run_engine(&plan, &cancelled, Some(&mut observer)).unwrap();
+        let pid = pid.expect("engine stdout supplied a complete newline-terminated positive PID");
+        assert!(pid > 0);
+        assert!(outcome.error.unwrap().to_string().contains("cancelled"));
+        #[cfg(target_os = "linux")]
+        {
+            let reaped = !Path::new("/proc").join(pid.to_string()).exists();
+            assert!(reaped);
+        }
     }
 }
