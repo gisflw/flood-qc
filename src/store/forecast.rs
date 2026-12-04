@@ -70,25 +70,22 @@ impl CanonicalForecastMetadata {
         Ok(())
     }
 }
-fn canonical_source_id(hash: &str, settings: &str) -> String {
-    let mut identity = Sha256::new();
-    identity.update(b"canonical-forecast:");
-    identity.update(hash.as_bytes());
-    identity.update(settings.as_bytes());
-    format!("{:x}", identity.finalize())
+fn new_revision_id() -> Result<String, StoreError> {
+    let mut bytes = [0_u8; 32];
+    getrandom::fill(&mut bytes).map_err(|error| std::io::Error::other(error.to_string()))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
-fn forecast_asset_id(identity: &ForecastIdentity, source_id: &str) -> Result<String, StoreError> {
-    let mut digest = Sha256::new();
-    digest.update(b"forecast-asset:");
-    digest.update(
-        serde_json::to_vec(&serde_json::to_value(identity).map_err(|e| invalid(e.to_string()))?)
-            .map_err(|e| invalid(e.to_string()))?,
-    );
-    digest.update(source_id.as_bytes());
+fn valid_revision_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+fn new_forecast_asset_id(identity: &ForecastIdentity) -> Result<String, StoreError> {
     Ok(format!(
-        "{}-{:x}",
+        "{}-{}",
         forecast_label(identity)?,
-        digest.finalize()
+        new_revision_id()?
     ))
 }
 fn forecast_label(identity: &ForecastIdentity) -> Result<String, StoreError> {
@@ -241,16 +238,15 @@ fn check_source(source: &ForecastSource, native: &GridSeries) -> Result<(), Stor
             "native source identity mismatch".into(),
         ));
     }
-    if source.source_id.len() != 64
-        || !source
-            .source_id
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    {
+    if !valid_revision_id(&source.source_id) {
         return Err(invalid("invalid source identity"));
     }
-    if source.files.is_empty() {
-        return Err(invalid("forecast requires source receipts"));
+    if !source
+        .files
+        .iter()
+        .any(|file| file.kind == super::ForecastFileKind::Data)
+    {
+        return Err(invalid("forecast requires a data source receipt"));
     }
     for file in &source.files {
         let provider = match source.provider {
@@ -372,13 +368,13 @@ struct ForecastGridIdentity {
     latitudes: Vec<f64>,
     longitudes: Vec<f64>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 enum ForecastNormalization {
     Canonical(CanonicalForecastMetadata),
     Grib(GribNormalization),
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GribNormalization {
     provider: super::ForecastProvider,
@@ -452,7 +448,12 @@ impl ForecastCatalog {
             return Err(invalid("invalid asset ID"));
         }
         let record = relational::record(self, id)?;
-        if forecast_asset_id(&record.logical_identity, &record.source_id)? != id {
+        let prefix = format!("{}-", forecast_label(&record.logical_identity)?);
+        if id
+            .strip_prefix(&prefix)
+            .is_none_or(|revision| !valid_revision_id(revision))
+            || !valid_revision_id(&record.source_id)
+        {
             return Err(StoreError::Integrity("forecast identity mismatch".into()));
         }
         Ok(record)
@@ -716,21 +717,16 @@ impl ForecastCatalog {
                 .map_err(|error| invalid(error.to_string()))?;
         }
         let ids = relational::ids(&database)?;
-        if record.source_format == "grib2" {
-            for id in &ids {
-                let prior = self.record(id)?;
-                if prior.source_format == record.source_format
-                    && prior.logical_identity == record.logical_identity
-                    && prior.source_files == record.source_files
-                    && serde_json::to_value(&prior.normalization)
-                        .map_err(|e| invalid(e.to_string()))?
-                        == serde_json::to_value(&record.normalization)
-                            .map_err(|e| invalid(e.to_string()))?
-                {
-                    record.asset_id = prior.asset_id;
-                    record.source_id = prior.source_id;
-                    break;
-                }
+        for id in &ids {
+            let prior = self.record(id)?;
+            if prior.source_format == record.source_format
+                && prior.logical_identity == record.logical_identity
+                && prior.source_files == record.source_files
+                && prior.normalization == record.normalization
+            {
+                record.asset_id = prior.asset_id;
+                record.source_id = prior.source_id;
+                break;
             }
         }
         if ids.contains(&record.asset_id) {
@@ -870,8 +866,7 @@ impl ForecastCatalog {
         let series = read_grid_series(source)?;
         metadata.validate(&series)?;
         let settings = serde_json::to_value(metadata).map_err(|e| invalid(e.to_string()))?;
-        let encoded = serde_json::to_string(metadata).map_err(|e| invalid(e.to_string()))?;
-        let source_id = canonical_source_id(&sha, &encoded);
+        let source_id = new_revision_id()?;
         let (start, end) = bounds(&series);
         let logical_identity = logical_identity(
             &metadata.provider,
@@ -881,7 +876,7 @@ impl ForecastCatalog {
             &series,
         );
         let record = AssetRecord {
-            asset_id: forecast_asset_id(&logical_identity, &source_id)?,
+            asset_id: new_forecast_asset_id(&logical_identity)?,
             source_id,
             logical_identity,
             registered_at: Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
@@ -977,7 +972,7 @@ impl ForecastCatalog {
             native,
         );
         let record = AssetRecord {
-            asset_id: forecast_asset_id(&logical_identity, &source.source_id)?,
+            asset_id: new_forecast_asset_id(&logical_identity)?,
             source_id: source.source_id.clone(),
             logical_identity,
             registered_at: Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
@@ -1049,13 +1044,13 @@ impl ForecastCatalog {
                 serde_json::to_value(&r.normalization).map_err(|e| invalid(e.to_string()))?,
             )
             .map_err(|e| StoreError::Integrity(e.to_string()))?;
-            let encoded = serde_json::to_string(&metadata).map_err(|e| invalid(e.to_string()))?;
-            if canonical_source_id(&r.source_files[0].source.sha256, &encoded) != r.source_id
+            if r.source_files.len() != 1
                 || metadata.provider != r.provider
                 || metadata.model != r.model
                 || metadata.product != r.product
                 || metadata.cycle() != r.cycle_utc
-                || r.source_files.len() != 1
+                || r.source_files[0].kind != super::ForecastFileKind::Data
+                || r.source_files[0].source.provider != r.provider
                 || r.source_files[0].source.sha256 != r.native_sha256
                 || r.source_files[0].source.byte_length != r.native_byte_length
             {

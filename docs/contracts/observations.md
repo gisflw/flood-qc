@@ -13,6 +13,10 @@ existing destination. `open_read_only(path)` validates its tables and IANA
 timezone without creating data. `write_batch` commits all
 supplied rows together and rolls back invalid batches. Publication validates referential integrity and atomically selects a complete generation.
 
+Observation and forecast APIs require the current typed forecast-source tables
+and a replacement domain supporting rain, flow and level. Incompatible registries
+are rejected even when empty. Create a fresh workspace; no conversion is provided.
+
 SQLite metadata and NetCDF sample files implement the [data model](#data-model). IDs are
 nonempty strings. Station coordinates are both present or both absent. Missing
 station coordinates are permitted for search and data-only review; forcing

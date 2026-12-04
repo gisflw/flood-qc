@@ -9,9 +9,88 @@ pub(super) async fn create(conn: &turso::Connection) -> Result<(), ObservationEr
     conn.execute_batch(SCHEMA).await.map_err(io_error)
 }
 
-pub(super) async fn validate_replacement_constraint(
-    conn: &turso::Connection,
-) -> Result<(), ObservationError> {
+pub(super) async fn validate_structure(conn: &turso::Connection) -> Result<(), ObservationError> {
+    validate_replacement_constraint(conn).await?;
+    let tables: &[(&str, &[&str])] = &[
+        (
+            "forecast_asset",
+            &[
+                "asset_id",
+                "source_id",
+                "registered_at",
+                "provider",
+                "model",
+                "product",
+                "cycle_utc",
+                "file_name",
+                "native_sha256",
+                "native_byte_length",
+                "source_format",
+                "operation_timezone",
+                "valid_from",
+                "valid_to",
+                "crop_west",
+                "crop_south",
+                "crop_east",
+                "crop_north",
+                "grid_resolution",
+            ],
+        ),
+        (
+            "forecast_source_file",
+            &[
+                "asset_id",
+                "position",
+                "provider",
+                "source_id",
+                "sha256",
+                "byte_length",
+                "request_start",
+                "request_end",
+                "lead_hours",
+                "source_kind",
+                "request_west",
+                "request_south",
+                "request_east",
+                "request_north",
+            ],
+        ),
+        (
+            "forecast_source_interval",
+            &[
+                "asset_id",
+                "source_position",
+                "position",
+                "start_utc",
+                "end_utc",
+            ],
+        ),
+        (
+            "forecast_coordinate",
+            &["asset_id", "axis", "position", "value"],
+        ),
+    ];
+    for (table, expected) in tables {
+        let mut rows = conn
+            .query(&format!("PRAGMA table_info({table})"), ())
+            .await
+            .map_err(io_error)?;
+        let mut columns = Vec::new();
+        while let Some(row) = rows.next().await.map_err(io_error)? {
+            columns.push(string(&row, 1)?);
+        }
+        // Insertion uses the declared SQL column order, so extra columns and
+        // reordered layouts are incompatible even when a subset can be read.
+        if columns != *expected {
+            return Err(error(format!(
+                "incompatible observation registry: {table} columns differ from the supported layout; initialize a new workspace without migrating this store"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn validate_replacement_constraint(conn: &turso::Connection) -> Result<(), ObservationError> {
     let mut rows = conn
         .query(
             "SELECT sql FROM sqlite_schema WHERE type='table' AND name='observation_replacement'",

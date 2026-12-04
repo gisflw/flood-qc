@@ -1091,10 +1091,7 @@ fn preparation_applies_selected_observation_and_forecast_edits() {
     fs::write(path.join("forecast.grib2"), source_bytes).unwrap();
     let hash = format!("{:x}", Sha256::digest(source_bytes));
     let settings = serde_json::json!({"provider":"noaa","model":"gfs","product":"fc","cycle_utc":"2026-01-01T02:00:00Z","operation_timezone":"UTC","crop_bbox":[-1.,-1.,1.,1.]});
-    let mut identity = Sha256::new();
-    identity.update(hash.as_bytes());
-    identity.update(serde_json::to_vec(&settings).unwrap());
-    let source_id = format!("{:x}", identity.finalize());
+    let source_id = "a".repeat(64);
     let source = ForecastSource {
         source_id: source_id.clone(),
         provider: ForecastProvider::Noaa,
