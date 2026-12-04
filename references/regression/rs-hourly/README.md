@@ -41,3 +41,10 @@ uses frozen depths directly, so engine-rerun drift does not prevent mask checks.
 
 The [Rust qualification record](rust-qualification.md) records driver/source
 identity, saved-path comparisons and numerical caveats for the successor.
+
+The preserved `saved_rs_full_workflow` harness now requires independently prepared
+canonical `ecmwf.nc` and `noaa.nc` through `MGB_RS_CANONICAL_FORECASTS`, in addition
+to its frozen reference selection. Provider normalization is outside Ops. Frozen
+stream comparisons and rainfall expectations remain unchanged; this harness is
+not the current MGB Core engine qualification, which is recorded
+[separately](../river-engine.md).

@@ -32,7 +32,7 @@ from the pinned Chua INMET automatic saved-file parser. Station coordinates,
 offset and local time bases, valid zero, missingness and explicit interval
 metadata are covered. This qualifies a consumer shape, not live providers.
 
-## Limits and remaining acceptance
+## Limits
 
 Chua grid/forecast selection, arbitrary temporal resampling and combined Chua
 rain/hydraulic observation/reference selections are not implemented. Canonical
@@ -41,13 +41,47 @@ Self-contained Chua export remains separate work. Replay intentionally depends
 on current collection availability and values; retained recipes are not immutable
 source histories. No Chua pin/features or native exceptions change in this PR.
 
-Meaningful validation must cover ordinary CLI preparation/execution and recipe
-replay after source replacement, QC before ordered edits, no rain rows/revision
-or snapshots in the Ops catalog, explicit export rejection and unchanged active
-results after replay failure. Desktop all-target Clippy passed with warnings denied. The two focused Chua
-reader and CLI prepare/run/replay tests passed; the expanded runtime-override
-regression, full desktop suite, Linux release build, CLI verification and desktop
-startup evidence remain to be recorded.
+## Validation
+
+Formatting and desktop all-target Clippy with warnings denied passed. The full
+desktop suite passed 277 tests with 11 explicit environment/data/graphics ignores
+and no failures. The verified source archive ran on native Linux storage with
+four test threads; an earlier shared-data-filesystem run exceeded the unchanged
+cache reader/publication test's ten-second wait.
+
+The integration coverage includes:
+
+- Actual pinned INMET automatic parser output, offset and zoned-local clocks,
+  bounded selection, explicit interval-end metadata, valid zero and missingness.
+- Ordinary CLI prepare and Run All, automatic QC before ordered edits, and recipe
+  replay after replacing collection values. Synthetic rainfall results change
+  from `[0, 2]` to `[4, 2]` mm. Unfilled flagged rain and a missing collection fail
+  while preserving the active result.
+- No Chua rain station/series rows, revision or snapshot in the Ops catalog;
+  untouched collection values; explicit input/bundle export rejection without
+  a published destination; default-versus-runtime rainfall overrides and mixed
+  plain/independent Chua scenarios sharing the same workspace edit file.
+- Overlapping station IDs with inherited workspace edits, explicit other-source
+  replacement IDs, explicit empty inline edits and explicit inline values.
+  Prepared forcing independently verifies the selected edit for every scenario.
+- Existing database edits remain readable until the first explicit file save;
+  an empty file overrides them. Invalid edit bounds preserve prior saved values.
+
+The baseline is `9bf3cbb`. Excluding test-only Rust items and the test input helper,
+physical production source lines decrease from 60,404 to 55,862: 995 added and
+5,537 deleted, net deletion 4,542. Comments and blank lines remain included. The
+raw `src/` diff is 1,011 added and 6,985 deleted lines.
+
+Both Linux release binaries built with the locked desktop feature graph. Release
+CLI version/help, canonical-only forecast/observation command surfaces, Chua run
+flags, provider-free configuration example and fresh workspace initialization all
+passed. Desktop startup on an existing Wayland compositor remained alive for the
+20-second probe and emitted no errors; the probe then terminated it. Application
+state and the startup workspace were disposable. This is startup evidence,
+without operator-hardware, rendering-performance or regional-data qualification.
+The existing main-checkout release CLI and desktop hashes were unchanged after
+building the separate worktree release artifacts.
+
 Windows, live provider acquisition, regional memory/storage/performance and
 hydrological accuracy are not qualified by synthetic workflow checks. Historical
 frozen numerical comparisons remain unchanged; the saved regional harness now
