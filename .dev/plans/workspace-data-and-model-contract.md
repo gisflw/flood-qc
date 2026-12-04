@@ -132,10 +132,12 @@ scenario's diagnostics.
 Remove user-supplied `Previsao.meta`, forecast-specific preparation and all
 `_prev` output streams from the target workflow, including prerequisite checks,
 result reading and retained products. The qualified regional executable always
-parses `Previsao.meta`: its tool-owned adapter must generate transient startup
-controls with horizon zero and a start one timestep after the last simulation
-label. Setting the mode to zero alone is insufficient. This required file is an
-engine detail, not an application forecast horizon or an additional run; see the
+parsed `Previsao.meta`: its earlier adapter generated transient startup controls
+with horizon zero and a start one timestep after the last simulation label.
+Setting the mode to zero alone was insufficient. That requirement belongs to
+the preserved regional qualification, not the replacement engine. Engine startup
+mechanics remain private adapter details rather than an application forecast
+horizon or an additional run; see the
 [engine qualification](../../references/regression/rs-hourly/rust-qualification.md#complete-scenario-engine-contract).
 Ordinary simulation outputs must cover the entire requested interval. Raw
 time-series outputs are temporary inputs to NetCDF conversion and validation,
