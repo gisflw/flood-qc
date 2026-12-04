@@ -2364,7 +2364,13 @@ mod sqlite_tests {
                 crate::store::ForecastCatalog::open_read_only(
                     dir.path(),
                     Path::new("assets/registry.sqlite"),
-                    Path::new("assets/objects/forecast"),
+                )
+                .err()
+                .unwrap()
+                .to_string(),
+                crate::store::ForecastCatalog::open_writable(
+                    dir.path(),
+                    Path::new("assets/registry.sqlite"),
                 )
                 .err()
                 .unwrap()
