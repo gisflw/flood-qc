@@ -109,7 +109,7 @@ value to each catchment. This is a timing probe, not observed-rain validation.
 
 ## Ops runtime evidence
 
-The ignored Ops integration test passed on 2026-12-04 in 248.22 seconds with the
+The ignored Ops integration test passed on 2026-12-04 in 171.29 seconds with the
 exact binary above, 8,649 catchments and six hourly intervals. Its cold-start
 historical-only window spans physical `2026-02-20 00:00` through `06:00`, with
 canonical output labels `01:00` through `06:00`. It checks the complete timeline,
