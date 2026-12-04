@@ -2419,7 +2419,12 @@ fn independent_sources_keep_their_selected_edits_and_inherited_sources_use_works
         ("inline", 3.),
     ] {
         let forcing = mgb_ops::store::read_basin_forcing(
-            &report.prepared.join("forcing").join(format!("{id}.nc")),
+            &report
+                .prepared
+                .join("scenario-inputs")
+                .join(id)
+                .join("forcing")
+                .join(format!("{id}.nc")),
         )
         .unwrap();
         assert_eq!(forcing.values, [value, value], "scenario {id}");
