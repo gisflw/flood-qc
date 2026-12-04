@@ -49,6 +49,7 @@ flowchart TD
     app --> store["store"]
     adapters --> store
     adapters -. uses .-> chua["Chua library: provider acquisition and native data"]
+    app -. controls .-> chua
     analysis --> store
     model --> store
     model -. invokes .-> engine["External MGB executable"]
@@ -67,7 +68,9 @@ declared canonical schemas. Ops owns immutable registration, QC, corrections and
 run selections downstream of that boundary. A mutable Chua collection is not an
 alternative authority for the inputs frozen by a retained run. Acquisition and
 saved-provider imports use the same dependency rather than maintaining another
-provider implementation in Ops.
+provider implementation in Ops. App owns the lifetime of transient source
+artifacts through canonical publication or abort. Store retains typed source
+facts, without Chua handles or temporary paths.
 
 Keep storage implementations private in store, rendering private in analysis,
 and interactive state in interfaces. Configuration/path helpers stay private in
@@ -91,7 +94,7 @@ flowchart TD
     defaults[TOML defaults and session experiments] --> select[app: resolve selection and effective settings]
     assets --> select
     select --> frozen[store: freeze and index selected input values]
-    baseline[Model configuration, calibration and initial state] --> frozen
+    baseline[Reviewed model and calibration inputs] --> frozen
     frozen --> forcing[analysis: QC, edits and canonical forcing]
     forcing --> model[model: serialize inputs and execute]
     model --> engine[External MGB numerical engine]
@@ -105,8 +108,9 @@ flowchart TD
 
 Arrows describe data movement, not additional module dependencies. App
 coordinates cross-owner stages through the ownership boundaries above.
-Model configuration and initial state travel with frozen inputs; numerical
-simulation remains in the external executable.
+Reviewed model and calibration inputs travel with frozen inputs; numerical
+simulation remains in the external executable. The engine contract defines
+supported checkpoint capture and restart behavior.
 
 | Decision | Owner | Reason |
 | --- | --- | --- |
