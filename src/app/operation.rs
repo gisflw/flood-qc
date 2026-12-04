@@ -1303,6 +1303,12 @@ fn run_scenario(
                 fs::copy(source, result_dir.join(name)).map_err(|error| error.to_string())?;
             }
         }
+        for name in &plan.definition.diagnostics {
+            let source = plan.output.join(name);
+            if source.is_file() {
+                fs::copy(source, result_dir.join(name)).map_err(|e| e.to_string())?;
+            }
+        }
         let outcome = outcome?;
         record.exit_code = outcome.exit_code;
         record.signal = outcome.signal;

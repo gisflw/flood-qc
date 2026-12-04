@@ -340,7 +340,15 @@ impl<'ast> Visit<'ast> for Gate {
                         && literal.value() == "../../../assets/desktop/br.ufrgs.hge.MgbOps.desktop")
                         || (self.owner == "model"
                             && self.source.as_deref() == Some(Path::new("model/definition.rs"))
-                            && literal.value() == "../../assets/engines/regional-rsh.toml")
+                            && literal.value() == "../../assets/engines/mgb-core-river.toml")
+                        || (self.owner == "model"
+                            && [
+                                Path::new("model/input.rs"),
+                                Path::new("model/test_inputs.rs"),
+                            ]
+                            .into_iter()
+                            .any(|path| self.source.as_deref() == Some(path))
+                            && literal.value() == "../../tests/fixtures/river-config.nml")
                         || (self.owner == "store"
                             && self.source.as_deref()
                                 == Some(Path::new("store/observations/relational.rs"))
@@ -951,4 +959,34 @@ fn json_literals_check_embedded_rust_paths() {
         .is_empty()
     );
     assert!(!check("app", r#"fn f() { json!({"key":1}); }"#).is_empty());
+}
+
+#[test]
+fn engine_protocol_static_text_is_limited_to_its_definition_and_test_helpers() {
+    let definition =
+        r#"const ENGINE:&str=include_str!("../../assets/engines/mgb-core-river.toml");"#;
+    assert!(
+        check_source(
+            "model",
+            definition,
+            2,
+            Some(Path::new("model/definition.rs"))
+        )
+        .is_empty()
+    );
+    assert!(
+        !check_source(
+            "store",
+            definition,
+            2,
+            Some(Path::new("model/definition.rs"))
+        )
+        .is_empty()
+    );
+    assert!(!check_source("model", definition, 2, Some(Path::new("model/input.rs"))).is_empty());
+    let fixture = r#"const CONFIG:&str=include_str!("../../tests/fixtures/river-config.nml");"#;
+    for path in ["model/input.rs", "model/test_inputs.rs"] {
+        assert!(check_source("model", fixture, 2, Some(Path::new(path))).is_empty());
+    }
+    assert!(!check_source("model", fixture, 2, Some(Path::new("model/process.rs"))).is_empty());
 }

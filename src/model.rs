@@ -175,5 +175,4 @@ mod flood_source;
 pub(crate) use self::flood_source::capture_flood_source;
 
 #[cfg(test)]
-#[path = "../tests/support/river_inputs.rs"]
 mod test_inputs;

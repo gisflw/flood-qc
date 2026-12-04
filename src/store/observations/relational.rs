@@ -3,10 +3,10 @@
 use super::*;
 use turso::{Row, Value};
 
+pub(super) const SCHEMA: &str = include_str!("../sql/observations.sql");
+
 pub(super) async fn create(conn: &turso::Connection) -> Result<(), ObservationError> {
-    conn.execute_batch(include_str!("../sql/observations.sql"))
-        .await
-        .map_err(io_error)
+    conn.execute_batch(SCHEMA).await.map_err(io_error)
 }
 
 pub(super) async fn validate_replacement_constraint(

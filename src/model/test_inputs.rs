@@ -28,7 +28,7 @@ pub fn install(input: &Path) {
     fs::write(input.join("mini.gtp"), format!("{header}\n{row}\n")).unwrap();
     fs::write(
         input.join("config.nml"),
-        include_str!("../fixtures/river-config.nml"),
+        include_str!("../../tests/fixtures/river-config.nml"),
     )
     .unwrap();
     fs::write(
@@ -36,20 +36,12 @@ pub fn install(input: &Path) {
         "catchment region\n     1     1\n",
     )
     .unwrap();
+    let soil_fields = [50.0, 0.2, 1.0, 12.0, 0.67, 0.0, 0.3, 0.0]
+        .map(|v| format!("{v:8.3}"))
+        .concat();
     let soil = format!(
         "Watershed 1\n       use      Wm       b    Kbas    Kint      XL     CAP      Wc\n{:<10}{}\n{:<10}{:>8}\n{:<10}{:>8}\n{:<10}{:>8}\n{:<10}{:>8}\n",
-        "hru",
-        [50.0, 0.2, 1.0, 12.0, 0.67, 0.0, 0.3, 0.0]
-            .map(|v| format!("{v:8.3}"))
-            .concat(),
-        "CS",
-        "24.0",
-        "CI",
-        "46.0",
-        "CB",
-        "100.0",
-        "QB_M3/SKM2",
-        "0.003"
+        "hru", soil_fields, "CS", "24.0", "CI", "46.0", "CB", "100.0", "QB_M3/SKM2", "0.003"
     );
     fs::write(input.join("soil.par"), soil).unwrap();
     let mut vegetation = String::new();
@@ -57,11 +49,8 @@ pub fn install(input: &Path) {
         for _ in 0..if i == 0 { 4 } else { 2 } {
             vegetation.push_str("header\n");
         }
-        vegetation.push_str(&format!(
-            "{:<10}{}\n",
-            "hru",
-            format!("{value:5.2}").repeat(12)
-        ));
+        let monthly = format!("{value:5.2}").repeat(12);
+        vegetation.push_str(&format!("{:<10}{}\n", "hru", monthly));
     }
     fs::write(input.join("vegetation.par"), vegetation).unwrap();
     let climate: Vec<f32> = [20.0, 70.0, 10.0, 1.0, 100.0]

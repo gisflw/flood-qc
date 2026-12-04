@@ -132,7 +132,8 @@ pub(super) fn validate_modern_parameters(
     soil_path: Option<&Path>,
 ) -> Result<(), String> {
     let soil = read_bytes(soil_path.unwrap_or(&input.join(&files.soil)))?;
-    let classes = soil::baseline_classes(&soil, cfg.model.hru_count)?;
+    let baseline = read_bytes(&input.join(&files.soil))?;
+    let classes = soil::baseline_classes(&baseline, cfg.model.hru_count)?;
     let soil = SoilFile::parse(soil, cfg.model.subbasin_count, &classes)?;
     let geometry = std::fs::read_to_string(geometry_path).map_err(|e| e.to_string())?;
     for row in geometry.lines().skip(1).filter(|s| !s.trim().is_empty()) {
@@ -155,16 +156,18 @@ pub(super) fn validate_modern_parameters(
         }
     }
     let bytes = read_bytes(&input.join(&files.vegetation))?;
-    let text =
-        std::str::from_utf8(&bytes).map_err(|_| "vegetation.par must be ASCII fixed-field data")?;
-    let mut rows = text.lines();
+    // Numeric fields are ASCII; fixed-width labels and headers retain the
+    // Latin-1 bytes accepted by the committed engine reader.
+    let mut rows = bytes
+        .split(|byte| *byte == b'\n')
+        .map(<[u8]>::trim_ascii_end);
     for _ in 0..cfg.model.climate_region_count {
         for block in 0..4 {
             for _ in 0..if block == 0 { 4 } else { 2 } {
                 rows.next().ok_or("missing vegetation header")?;
             }
             for _ in 0..cfg.model.hru_count {
-                let row = rows.next().ok_or("missing vegetation HRU")?.as_bytes();
+                let row = rows.next().ok_or("missing vegetation HRU")?;
                 if row.len() < 70 {
                     return Err("vegetation requires A10 plus twelve F5.2 monthly fields".into());
                 }
@@ -184,7 +187,7 @@ pub(super) fn validate_modern_parameters(
             }
         }
     }
-    if rows.any(|s| !s.trim().is_empty()) {
+    if rows.any(|s| !s.trim_ascii().is_empty()) {
         return Err("unexpected vegetation records".into());
     }
     Ok(())

@@ -36,7 +36,7 @@ fn time(value: &str) -> NaiveDateTime {
     NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S").unwrap()
 }
 fn fixture(root: &Path) -> ObservationBatch {
-    #[path = "../support/river_inputs.rs"]
+    #[path = "../../src/model/test_inputs.rs"]
     mod river_inputs;
     river_inputs::install(&root.join("Input"));
     install_engine(root);
@@ -861,8 +861,8 @@ fn lock_is_contended_by_another_process() {
 
 #[test]
 fn prepared_input_rejects_corruption_and_escaping_paths() {
-    fs::create_dir_all("runs").unwrap();
-    let dir = tempfile::tempdir_in("runs").unwrap();
+    // This corruption case requires symlink creation, unavailable on some data mounts.
+    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap();
     fixture(&path);
     mgb_ops::app::prepare(mgb_ops::app::PreparationRequest {

@@ -16,3 +16,4 @@ rainfall = "precipitation.bin"
 flow = "discharge.bin"
 level = "level.bin"
 depth = "flooded_level.bin"
+diagnostics = ["model.log", "boundary_fluxes.txt", "outlet_fluxes.txt"]

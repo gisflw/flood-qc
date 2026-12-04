@@ -109,6 +109,15 @@ pub(super) fn validate_baseline(
     input: &Path,
     geometry: &Path,
 ) -> Result<(), String> {
+    validate_baseline_with_soil(files, input, geometry, None)
+}
+
+pub(super) fn validate_baseline_with_soil(
+    files: &super::EngineDefinition,
+    input: &Path,
+    geometry: &Path,
+    soil: Option<&Path>,
+) -> Result<(), String> {
     let cfg = super::configuration::Configuration::read(&input.join(&files.controls))?;
     if cfg.model.hotstart_read_mode != 0 {
         return Err("restart is disabled pending Ops continuous/split qualification; provide reviewed config.nml with hotstart_read_mode=0".into());
@@ -220,7 +229,7 @@ pub(super) fn validate_baseline(
         )?;
     }
     // Soil and vegetation are fixed-field modern files with absolute parameters.
-    super::calibration::validate_modern_parameters(input, files, &cfg, geometry, None)?;
+    super::calibration::validate_modern_parameters(input, files, &cfg, geometry, soil)?;
     for name in files.selected_inputs(input)? {
         if !input.join(&name).is_file() {
             return Err(format!("missing modern engine input {}", name.display()));
@@ -407,10 +416,11 @@ mod protocol_tests {
         f.valid[0] = true;
         f.values[0] = f64::MAX;
         assert!(write_rainfall(&path, &f).is_err());
-        assert!(matches!(
+        let missing_is_io = matches!(
             read_basin_geometry(&dir.path().join("absent")),
             Err(super::super::ModelError::Io(_))
-        ));
+        );
+        assert!(missing_is_io);
     }
     #[test]
     fn interval_start_labels_cross_the_month_boundary_without_an_extra_row() {
@@ -434,6 +444,9 @@ mod protocol_tests {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("model");
         crate::model::test_inputs::install(&source);
+        let mut vegetation = fs::read(source.join("vegetation.par")).unwrap();
+        vegetation[0] = 0xff;
+        fs::write(source.join("vegetation.par"), &vegetation).unwrap();
         let files = super::super::river();
         let path = source.join(&files.controls);
         let mut cfg = super::super::configuration::Configuration::read(&path).unwrap();
@@ -447,7 +460,7 @@ mod protocol_tests {
         )
         .unwrap();
         let target = dir.path().join("frozen");
-        super::super::stage_baseline(files, &source, &source.join(&files.geometry), &target)
+        super::super::stage_baseline(files, &source, &source.join(&files.geometry), None, &target)
             .unwrap();
         fs::remove_dir_all(&source).unwrap();
         validate_baseline(files, &target, &target.join(&files.geometry)).unwrap();
@@ -461,5 +474,86 @@ mod protocol_tests {
         )
         .unwrap();
         assert!(super::super::forcing::validate_series_coverage(files, &target, &frozen).is_err());
+    }
+    #[test]
+    fn native_meteorology_is_sliced_by_interval_starts_without_a_shift() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::model::test_inputs::install(dir.path());
+        let files = super::super::river();
+        let path = dir.path().join("config.nml");
+        let mut cfg = super::super::configuration::Configuration::read(&path).unwrap();
+        cfg.forcing.use_wind_timeseries = 1;
+        fs::write(path, cfg.serialize()).unwrap();
+        fs::write(
+            dir.path().join("wind_speed.bin"),
+            [1_f32, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let basins = read_basin_geometry(&dir.path().join(&files.geometry)).unwrap();
+        write_metadata(
+            files,
+            dir.path(),
+            "2026-07-10T03:00:00".parse().unwrap(),
+            2,
+            &basins,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(dir.path().join("wind_speed.bin")).unwrap(),
+            [4_f32, 8.0]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+    }
+    #[test]
+    fn selected_geometry_and_soil_are_validated_as_one_scientific_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        crate::model::test_inputs::install(&source);
+        let files = super::super::river();
+        let path = source.join("config.nml");
+        let mut cfg = super::super::configuration::Configuration::read(&path).unwrap();
+        cfg.model.subbasin_count = 2;
+        cfg.model.last_subbasin = 2;
+        fs::write(path, cfg.serialize()).unwrap();
+        let original = fs::read_to_string(source.join("soil.par")).unwrap();
+        let unused = original
+            .replace("Watershed 1", "Watershed 2")
+            .replace("   0.300", "   0.000");
+        fs::write(source.join("soil.par"), format!("{original}{unused}")).unwrap();
+        let chosen_soil = dir.path().join("chosen.par");
+        fs::write(
+            &chosen_soil,
+            format!(
+                "{}{}",
+                original.replace("   0.300", "   0.000"),
+                original.replace("Watershed 1", "Watershed 2")
+            ),
+        )
+        .unwrap();
+        let mut mini = fs::read_to_string(source.join("mini.gtp")).unwrap();
+        let row = mini.find('\n').unwrap() + 1;
+        mini.replace_range(row + 46..row + 54, "       2");
+        let chosen_geometry = dir.path().join("chosen.gtp");
+        fs::write(&chosen_geometry, mini).unwrap();
+        assert!(validate_baseline(files, &source, &chosen_geometry).is_err());
+        let target = dir.path().join("frozen");
+        super::super::stage_baseline(
+            files,
+            &source,
+            &chosen_geometry,
+            Some(&chosen_soil),
+            &target,
+        )
+        .unwrap();
+        validate_baseline(files, &target, &target.join("mini.gtp")).unwrap();
+        assert_eq!(
+            fs::read(target.join("soil.par")).unwrap(),
+            fs::read(chosen_soil).unwrap()
+        );
     }
 }

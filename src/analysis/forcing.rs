@@ -251,14 +251,14 @@ mod tests {
     }
     fn observations() -> ObservationInputs {
         ObservationInputs {
-            stations: vec![Station {
+            stations: Vec::from([Station {
                 station_id: "s".into(),
                 provider_code: "test".into(),
                 station_code: "s".into(),
                 name: "S".into(),
                 latitude: None,
                 longitude: None,
-            }],
+            }]),
             series: [("q", "flow", "m3/s"), ("z", "level", "cm")]
                 .into_iter()
                 .map(|(id, v, u)| ObservationSeries {
@@ -271,7 +271,7 @@ mod tests {
                     created_at: at(0),
                 })
                 .collect(),
-            samples: vec![
+            samples: Vec::from([
                 ObservationSample {
                     series_id: "q".into(),
                     observed_at: at(0),
@@ -287,7 +287,7 @@ mod tests {
                     observed_at: at(0),
                     value: Some(ObservationValue::LevelCm(100)),
                 },
-            ],
+            ]),
             ..Default::default()
         }
     }
@@ -316,20 +316,20 @@ mod tests {
     #[test]
     fn explicit_sites_apply_ordered_edits_preserve_zero_signed_values_and_datum() {
         let mut obs = observations();
-        obs.replacements = vec![
+        obs.replacements = Vec::from([
             edit("period", "flow", 0, Some(3), Some(0.0)),
             edit("exclude", "flow", 1, None, None),
             edit("last", "flow", 1, None, Some(-7.0)),
             edit("stage_period", "level", 0, Some(3), Some(150.0)),
             edit("stage_zero", "level", 0, None, Some(0.0)),
             edit("closing_exclusion", "flow", 3, None, None),
-        ];
+        ]);
         let selection = ForcingSelections {
-            sites: vec![
+            sites: Vec::from([
                 site(RiverQuantity::Flow, RiverRole::Local),
                 site(RiverQuantity::Stage, RiverRole::Outlet),
-            ],
-            wind: vec![],
+            ]),
+            wind: Vec::from([]),
         };
         let prepared = prepare_additional_forcing(&axis(), &selection, &obs, None, None).unwrap();
         assert_eq!(
@@ -362,8 +362,8 @@ mod tests {
         let mut selected = site(RiverQuantity::Flow, RiverRole::Local);
         selected.sampling = RiverSampling::Interpolated;
         let selections = ForcingSelections {
-            sites: vec![selected],
-            wind: vec![],
+            sites: Vec::from([selected]),
+            wind: Vec::from([]),
         };
         let obs = observations();
         let p = prepare_additional_forcing(&axis(), &selections, &obs, None, None).unwrap();
@@ -373,5 +373,55 @@ mod tests {
         assert!(prepare_additional_forcing(&axis(), &selections, &no_closing, None, None).is_err());
         let old = "qobs = []\nreservoirs = []";
         assert!(toml::from_str::<ForcingSelections>(old).is_err());
+    }
+    #[test]
+    fn wind_requires_start_and_closing_vectors_and_preserves_calm_zero() {
+        use crate::store::{WindMapping, WindMissingPolicy, WindSample, WindVector};
+        let selections = ForcingSelections {
+            sites: Vec::from([]),
+            wind: Vec::from([WindMapping {
+                catchments: Vec::from([1]),
+                series_id: "wind".into(),
+                river_azimuth_degrees: 90.0,
+                stress_coefficient: 0.00002,
+                missing_policy: WindMissingPolicy::Reject,
+            }]),
+        };
+        let mut wind = WindObservations {
+            time_zone: "UTC".into(),
+            samples: (0..=3)
+                .map(|h| WindSample {
+                    series_id: "wind".into(),
+                    at: at(h),
+                    wind: Some(WindVector {
+                        speed_mps: if h == 0 { 0.0 } else { h as f64 },
+                        direction_degrees: 90.0 * h as f64,
+                    }),
+                })
+                .collect(),
+        };
+        let prepared = prepare_additional_forcing(
+            &axis(),
+            &selections,
+            &ObservationInputs::default(),
+            None,
+            Some(&wind),
+        )
+        .unwrap();
+        assert_eq!(prepared.wind[0].values[0].speed_mps, 0.0);
+        assert_eq!(prepared.wind[0].values.len(), 4);
+        wind.samples.pop();
+        assert!(
+            prepare_additional_forcing(
+                &axis(),
+                &selections,
+                &ObservationInputs::default(),
+                None,
+                Some(&wind)
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("missing_policy=reject")
+        );
     }
 }

@@ -652,10 +652,15 @@ fn capture_sources(
             .map_err(|e| source_error(&doc.forecasts.catalog, e))?;
         selected.into_iter()
     };
+    let selected_soil = doc
+        .calibration
+        .as_ref()
+        .and_then(|selection| selection.soil.as_deref());
     crate::model::stage_baseline(
         crate::model::definition(&doc.engine.definition).map_err(|e| source_error(stage, e))?,
         &doc.engine.input_dir,
         &doc.geometry.mini_gtp,
+        selected_soil,
         &stage.join("baseline/Input"),
     )
     .map_err(|e| source_error(&doc.engine.input_dir, e))?;

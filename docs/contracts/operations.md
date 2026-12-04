@@ -153,6 +153,8 @@ Each scenario runs once in an isolated directory with lowercase `input/`,
 explicit OpenMP thread count. The engine ignores input/output directory environment
 variables. Cancellation kills and reaps the owned process, and publication retains
 the previous active experiment until every required scenario product validates.
+The scenario retains `model.log` and available boundary/outlet volume ledgers
+beside process logs, including diagnostics from a failed engine attempt.
 
 Rainfall is little-endian f32, time outermost and catchment innermost. Canonical
 rainfall covers intervals ending at `e`; engine labels are their starts `e-step`.

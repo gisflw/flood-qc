@@ -35,10 +35,10 @@ pub(crate) fn configure_run(
 }
 fn names(directory: &Path, at: NaiveDateTime) -> Result<Vec<String>, ModelError> {
     let suffix = at.format("%Y%m%d%H").to_string();
-    let mut names = vec![
+    let mut names = Vec::from([
         format!("runoff_state_{suffix}.bin"),
         format!("inertial_state_{suffix}.bin"),
-    ];
+    ]);
     for prefix in ["connection_state_", "assimilation_state_"] {
         let name = format!("{prefix}{suffix}.txt");
         if directory.join(&name).is_file() {

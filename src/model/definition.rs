@@ -28,6 +28,7 @@ pub(crate) struct EngineDefinition {
     pub flow: String,
     pub level: String,
     pub depth: String,
+    pub diagnostics: Vec<String>,
 }
 impl EngineDefinition {
     pub fn required_inputs(&self) -> Vec<&str> {
@@ -127,6 +128,7 @@ impl EngineDefinition {
             &value.level,
             &value.depth,
         ]);
+        names.extend(value.diagnostics.iter().map(String::as_str));
         let mut unique = BTreeSet::new();
         for name in names {
             if name.is_empty()
@@ -162,10 +164,12 @@ pub(crate) fn stage_baseline(
     files: &EngineDefinition,
     source: &Path,
     geometry: &Path,
+    soil: Option<&Path>,
     target: &Path,
 ) -> Result<(), String> {
     // Validate the reviewed model before freezing; filenames do not convert old formats.
-    super::input::validate_baseline(files, source, geometry)?;
+    super::input::validate_baseline(files, source, &source.join(&files.geometry))?;
+    super::input::validate_baseline_with_soil(files, source, geometry, soil)?;
     std::fs::create_dir_all(target).map_err(|e| e.to_string())?;
     for name in files.selected_inputs(source)? {
         if name == Path::new(&files.geometry) {
@@ -175,7 +179,13 @@ pub(crate) fn stage_baseline(
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        crate::store::copy_staged_tree(&source.join(name), &destination)?;
+        let selected = if name == Path::new(&files.soil) {
+            soil.map(Path::to_path_buf)
+                .unwrap_or_else(|| source.join(&name))
+        } else {
+            source.join(&name)
+        };
+        crate::store::copy_staged_tree(&selected, &destination)?;
     }
     crate::store::copy_staged_tree(geometry, &target.join(&files.geometry))?;
     super::input::validate_baseline(files, target, &target.join(&files.geometry))?;

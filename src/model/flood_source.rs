@@ -82,7 +82,19 @@ pub(crate) fn capture_flood_source(
         }
     }
     let mut provenance = simulation.provenance.clone();
-    provenance.processing.as_object_mut().ok_or("invalid flood provenance")?.insert("flood_source".into(),serde_json::json!({"scenario":scenario,"datum":"HAND_relative_signed","engine_stream":"flooded_level.bin","stream_sha256":format!("{:x}",Sha256::digest(&bytes))}));
+    let mut detail = serde_json::Map::new();
+    detail.insert("scenario".into(), scenario.into());
+    detail.insert("datum".into(), "HAND_relative_signed".into());
+    detail.insert("engine_stream".into(), "flooded_level.bin".into());
+    detail.insert(
+        "stream_sha256".into(),
+        format!("{:x}", Sha256::digest(&bytes)).into(),
+    );
+    provenance
+        .processing
+        .as_object_mut()
+        .ok_or("invalid flood provenance")?
+        .insert("flood_source".into(), detail.into());
     Ok(FloodSource {
         timeline: simulation.timeline.clone(),
         mini_ids: simulation.basins.mini_ids.clone(),

@@ -2395,7 +2395,7 @@ mod sqlite_tests {
         File::create(dir.path().join("incompatible.lock")).unwrap();
         let db = Db::open(&old, true).unwrap();
         pollster::block_on(async {
-            let sql = include_str!("sql/observations.sql").replace(
+            let sql = relational::SCHEMA.replace(
                 "variable IN ('rain', 'flow', 'level')",
                 "variable IN ('rain', 'flow')",
             );

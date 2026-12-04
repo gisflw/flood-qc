@@ -254,6 +254,9 @@ pub(super) fn validate_boundary_geometry(
             }
             number(f[7])?;
         }
+        if ids.is_empty() {
+            return Err("enabled lateral connections require at least one connection".into());
+        }
     }
     if cfg.routing.wind_stress_enabled == 1 {
         wind_references(&input.join(&files.wind))?;
@@ -524,7 +527,42 @@ fn write_inner(
             }
             values
         };
+        let selected_catchments: HashSet<_> = forcing
+            .wind
+            .iter()
+            .flat_map(|wind| wind.mapping.catchments.iter().copied())
+            .collect();
+        let inherited = if cfg.routing.wind_stress_enabled == 1 {
+            lines(&input.join(&files.wind))?
+                .into_iter()
+                .filter(|row| {
+                    row.split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .is_some_and(|n| !selected_catchments.contains(&n))
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let mut retained_references = HashSet::new();
+        for row in &inherited {
+            let f: Vec<_> = row.split_whitespace().collect();
+            if number(f[2])? > 0.0 {
+                retained_references.insert(f[3]);
+            }
+        }
+        for index in 0..forcing.wind.len() {
+            if retained_references.contains(format!("ops_wind_{}", index + 1).as_str()) {
+                return Err(
+                    "generated wind direction ID collides with an inherited wind reference".into(),
+                );
+            }
+        }
         let mut parameters = String::new();
+        for row in &inherited {
+            writeln!(parameters, "{row}").unwrap();
+        }
         fs::create_dir_all(input.join("wind_direction")).map_err(|e| e.to_string())?;
         for (index, wind) in forcing.wind.iter().enumerate() {
             let reference = format!("ops_wind_{}", index + 1);
@@ -627,12 +665,12 @@ mod tests {
         PreparedAdditionalForcing {
             timeline: IntervalAxis {
                 time_zone: "UTC".into(),
-                bounds: vec![TimeInterval {
+                bounds: Vec::from([TimeInterval {
                     start,
                     end: start + chrono::Duration::hours(1),
-                }],
+                }]),
             },
-            sites: vec![PreparedSite {
+            sites: Vec::from([PreparedSite {
                 site: RiverSite {
                     id: "gauge".into(),
                     mini_id: 1,
@@ -647,7 +685,7 @@ mod tests {
                     },
                     fallback: None,
                 },
-                samples: vec![
+                samples: Vec::from([
                     RiverSample {
                         at: start,
                         value: Some(0.0),
@@ -656,9 +694,9 @@ mod tests {
                         at: start + chrono::Duration::hours(1),
                         value: None,
                     },
-                ],
-            }],
-            wind: vec![],
+                ]),
+            }]),
+            wind: Vec::from([]),
         }
     }
     fn input() -> tempfile::TempDir {
@@ -732,11 +770,175 @@ mod tests {
         assert_eq!(fs::read_to_string(reference).unwrap(), "2026 7 10 0 17\n");
         assert!(
             ForcingSelections {
-                sites: vec![data.sites[0].site.clone(), data.sites[0].site.clone()],
-                wind: vec![]
+                sites: Vec::from([data.sites[0].site.clone(), data.sites[0].site.clone()]),
+                wind: Vec::from([])
             }
             .validate()
             .is_err()
+        );
+    }
+    #[test]
+    fn generated_wind_uses_speed_vectors_parameters_and_explicit_direction_instants() {
+        use crate::store::{PreparedWind, WindMapping, WindMissingPolicy, WindVector};
+        let dir = input();
+        let files = super::super::river();
+        let mut data = forcing();
+        data.sites.clear();
+        data.wind = Vec::from([PreparedWind {
+            mapping: WindMapping {
+                catchments: Vec::from([1]),
+                series_id: "wind".into(),
+                river_azimuth_degrees: 90.0,
+                stress_coefficient: 0.00002,
+                missing_policy: WindMissingPolicy::Reject,
+            },
+            values: Vec::from([
+                WindVector {
+                    speed_mps: 0.0,
+                    direction_degrees: 0.0,
+                },
+                WindVector {
+                    speed_mps: 2.0,
+                    direction_degrees: 90.0,
+                },
+            ]),
+        }]);
+        write_additional_forcing(files, dir.path(), &data).unwrap();
+        assert_eq!(
+            fs::read(dir.path().join("wind_speed.bin")).unwrap(),
+            0_f32.to_le_bytes()
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("wind_parameters.txt")).unwrap(),
+            "1 90 0.00002 ops_wind_1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("wind_direction/ops_wind_1.txt")).unwrap(),
+            "2026 7 10 0 0\n2026 7 10 1 90\n"
+        );
+        let cfg = Configuration::read(&dir.path().join("config.nml")).unwrap();
+        assert_eq!(cfg.forcing.use_wind_timeseries, 1);
+        assert_eq!(cfg.routing.wind_stress_enabled, 1);
+    }
+    #[test]
+    fn wind_override_keeps_other_catchment_speed_direction_and_stress() {
+        use crate::store::{PreparedWind, WindMapping, WindMissingPolicy, WindVector};
+        let dir = input();
+        let root = dir.path();
+        let files = super::super::river();
+        let path = root.join("config.nml");
+        let mut cfg = Configuration::read(&path).unwrap();
+        cfg.model.catchment_count = 2;
+        cfg.forcing.use_wind_timeseries = 1;
+        cfg.routing.wind_stress_enabled = 1;
+        fs::write(&path, cfg.serialize()).unwrap();
+        let mini = root.join("mini.gtp");
+        let original = fs::read_to_string(&mini).unwrap();
+        let mut row: Vec<_> = original
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        row[0] = "2".into();
+        row[1] = "2".into();
+        row[2] = "1".into();
+        row[3] = "1".into();
+        fs::write(&mini, format!("{original}{}\n", row.join(" "))).unwrap();
+        fs::write(root.join("climate.reg"), "catchment region\n1 1\n2 1\n").unwrap();
+        let climate = fs::read(root.join("monthly_climatology.bin")).unwrap();
+        fs::write(
+            root.join("monthly_climatology.bin"),
+            climate
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|b| [*b, *b])
+                .flatten()
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("flood_stage.bin"),
+            [10_i32; 2]
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let area = fs::read(root.join("flood_area.bin")).unwrap();
+        fs::write(root.join("flood_area.bin"), [area.clone(), area].concat()).unwrap();
+        fs::write(
+            root.join("wind_speed.bin"),
+            [5_f32, 7.0]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        fs::create_dir(root.join("wind_direction")).unwrap();
+        fs::write(
+            root.join("wind_parameters.txt"),
+            "1 90 0.00002 A\n2 180 0.00003 B\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("wind_direction/A.txt"),
+            "2026 7 10 0 0\n2026 7 10 1 0\n",
+        )
+        .unwrap();
+        let b = "2026 7 10 0 45\n2026 7 10 1 90\n";
+        fs::write(root.join("wind_direction/B.txt"), b).unwrap();
+        super::super::input::validate_baseline(files, root, &mini).unwrap();
+        let mut data = forcing();
+        data.sites.clear();
+        data.wind = Vec::from([PreparedWind {
+            mapping: WindMapping {
+                catchments: Vec::from([1]),
+                series_id: "selected".into(),
+                river_azimuth_degrees: 270.0,
+                stress_coefficient: 0.00004,
+                missing_policy: WindMissingPolicy::Reject,
+            },
+            values: Vec::from([
+                WindVector {
+                    speed_mps: 0.0,
+                    direction_degrees: 0.0,
+                },
+                WindVector {
+                    speed_mps: 2.0,
+                    direction_degrees: 90.0,
+                },
+            ]),
+        }]);
+        write_additional_forcing(files, root, &data).unwrap();
+        assert_eq!(
+            fs::read(root.join("wind_speed.bin")).unwrap(),
+            [0_f32, 7.0]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            fs::read_to_string(root.join("wind_parameters.txt"))
+                .unwrap()
+                .contains("2 180 0.00003 B\n")
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("wind_direction/B.txt")).unwrap(),
+            b
+        );
+        fs::write(
+            root.join("wind_parameters.txt"),
+            "1 90 0.00002 A\n2 180 0.00003 ops_wind_1\n",
+        )
+        .unwrap();
+        let original = fs::read(root.join("wind_direction/ops_wind_1.txt")).unwrap();
+        assert!(write_additional_forcing(files, root, &data).is_err());
+        assert_eq!(
+            fs::read(root.join("wind_direction/ops_wind_1.txt")).unwrap(),
+            original
         );
     }
 }
