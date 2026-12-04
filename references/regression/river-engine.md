@@ -97,12 +97,9 @@ to the independent three-hour closing `2026022003` payloads:
 | Connection | 150,438 | `55b8cb9e0487f25554d902caf2934f4ef049111daa587ba2ff1170fa9b1c917d` |
 | Assimilation | 946 | `89c55e17fba0fc7de9cefec6ca32d492f475688ff3a281f0a701e3f076ff2a24` |
 
-Probe inputs, native outputs, comparison script and logs are preserved under this
-worktree's `runs/river-state-timing-x02jpd0v`,
-`runs/probe-river-state-timing.py` and `runs/river-state-timing.log`. This qualifies
-the committed filename mapping, including the complete companion set; it does
-not qualify restart consumption. Operational scenarios still invoke the model
-once. Date arithmetic has separate day/month-boundary tests.
+This qualifies the committed filename mapping, including the complete companion
+set; it does not qualify restart consumption. Operational scenarios still invoke
+the model once.
 
 The six-vector little-endian f32 rainfall file SHA256 was
 `bf43ce50e5a129b26ed68b87c94eb66de5e2627b876097981f841d4c69fa19e9`.
@@ -136,28 +133,10 @@ decoding, checkpoint capture and portable replay paths, without establishing
 hydrological validity for a new regional forecast or qualifying Ops restart
 consumption. Restart remains disabled.
 
-The log is `runs/river-ops-qualification.log`; the preserved workspace is
-`runs/river-ops-qualification-CUCoyQ`. Complete combined default/desktop checks
-and release/graphics handoff belong to the final integrated source validation.
-
-## Reproducing the Ops execution check
-
-The ignored integration test requires an explicitly selected executable and an
-extracted modern fixture. From this worktree root, the local qualification command
-is:
-
-```sh
-MGB_RIVER_ENGINE="$PWD/runs/river-engine-build-d0d82d9/mgb_model" \
-MGB_RIVER_FIXTURE="$PWD/runs/river-fixture/rs_inertial" \
-CARGO_BUILD_JOBS=1 \
-pixi run --locked --manifest-path /run/media/rb/DATA/projs/pixi.toml \
-  cargo test --locked --test river_engine -- --ignored --nocapture --test-threads=1
-```
-
-It preserves its disposable workspace under `runs/river-ops-qualification-*`.
-The test copies the fixture, changes only its copy to cold initialization and
-explicit controller response settings, and supplies the synthetic rainfall above.
-The source fixture and active engine development tree remain untouched.
+The [committed qualification test](../../tests/river_engine.rs) owns the
+executable and fixture selection, reproduction command and comparisons.
+Combined default/desktop validation and release handoff are tracked in the
+[integration specification](../../.dev/changes/chua-and-river-engine-integration.md).
 
 ## Routing capability limit
 

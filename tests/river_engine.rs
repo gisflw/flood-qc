@@ -1,6 +1,14 @@
 //! Explicit end-to-end qualification against an independently built committed engine.
 //! The regional fixture supplies reviewed modern geometry/parameters/extensions;
 //! rainfall and station data here are synthetic, and the run starts cold.
+//!
+//! From the repository root, select the reviewed executable and extracted fixture:
+//! ```text
+//! MGB_RIVER_ENGINE=/absolute/path/to/mgb_model \
+//! MGB_RIVER_FIXTURE=/absolute/path/to/rs_inertial \
+//! cargo test --locked --test river_engine -- --ignored --nocapture --test-threads=1
+//! ```
+//! Only disposable copies are changed; the source fixture and engine tree remain intact.
 use chrono::{Duration, NaiveDateTime};
 use mgb_ops::{
     ObservationBatch, ObservationSample, ObservationSeries, ObservationStore, ObservationValue,
