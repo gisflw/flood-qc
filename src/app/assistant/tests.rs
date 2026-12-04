@@ -112,7 +112,9 @@ fn catalog_discovery_and_incomplete_edit_guards() {
 
 #[test]
 fn active_selection_rejects_aliases_and_keeps_saved_reads_fixed() {
-    let dir = temp();
+    // Qualify symlink handling on the host temporary filesystem even when the
+    // checkout lives on a filesystem without symlink creation support.
+    let dir = tempfile::tempdir().unwrap();
     let session = session(dir.path());
     assert_eq!(
         session.run_snapshot().read(None, |_, _| Ok(())).unwrap(),
