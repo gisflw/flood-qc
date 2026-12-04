@@ -13,6 +13,18 @@ detailed implementation mechanics are outside this document. Existing ownership 
 engineering rules remain in the [architecture](../../docs/architecture.md) and
 [repository rules](../../docs/contracts/rules-exceptions.md).
 
+## Collection-input direction
+
+The [first collection-input increment](../changes/chua-run-inputs.md) changes the
+rainfall boundary: operators acquire once with Chua, Ops selects from the existing
+collection and reprocesses on demand. Ops no longer owns provider commands or
+source revision management. Chua station-rainfall recipes do not snapshot their
+sources; replay reads current collection values. Independent portable exports
+remain a separate deliverable. The prior registration/freeze design below
+continues to describe imported canonical and model inputs, and supplies historical
+context for the remaining broader deliverables; it does not require reimporting
+Chua rainfall or retaining removed provider implementations.
+
 ## Source data: acquire, normalize, register
 
 Station observations, observed satellite grids and forecasts follow the same

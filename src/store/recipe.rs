@@ -146,6 +146,10 @@ pub enum HistoricalRainfall {
     Imerg {
         object_ids: Vec<String>,
     },
+    ChuaStations {
+        collection: PathBuf,
+        datasets: Vec<String>,
+    },
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

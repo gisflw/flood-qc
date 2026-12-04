@@ -261,7 +261,7 @@ unsaved workspace settings.
 **Processing → Operation → New run** opens the workspace defaults. Edit the local reference
 hour and day horizons. The form shows the resulting coverage and scenarios.
 Use **Restore defaults** to return to the configured scenarios or automatic
-selection. Each scenario can use zero rain, a normalized forecast, or an earlier
+selection. Each scenario can use zero rain, a canonical forecast asset ID, or an earlier
 scenario as its base. Add or reorder working-grid edits and preview their effects.
 See [scenarios](operations.md#scenarios) for time windows, region and
 transformation semantics. Changes apply to this session. The [input contract](inputs.md) describes registered versions and independent exports.
@@ -271,9 +271,11 @@ Load, edit, and save the ordered workspace observation edits from the same page.
 
 ## Controlled jobs
 
-**Run All** acquires the configured inputs, prepares and executes, and publishes
-the results and rainfall cache together on success. Use **Processing → Operation → Acquire
-inputs** to update the catalog independently. See [acquisition](acquisition.md).
+**Run All** reads selected inputs, prepares and executes, and publishes the
+results and rainfall cache together on success. Chua rainfall selection offers
+a collection directory and dataset IDs, applied explicitly; forecast days can
+be zero. Recipe replay reads current collection values. Provider acquisition
+happens outside Ops. See [collection inputs](acquisition.md).
 
 Operational file work and processing run on a dedicated worker, separately from
 monitoring loading. One operational job runs at a time per workspace, with backend
@@ -297,7 +299,7 @@ performance, long-session memory behavior, HiDPI/input packaging, Wayland or
 Windows compatibility. Performance/memory thresholds and hardware acceptance
 remain open. Basemap equivalence to the legacy Carto style is unqualified.
 
-The saved-data and acquisition forms use the same validated workflows as the
+The saved-data and collection-selection forms use the same validated workflows as the
 CLI. See the [assistant contract](assistant.md) for assistant adapter settings.
 
 When IMERG is selected for historical rainfall, **Register IMERG NetCDF…**

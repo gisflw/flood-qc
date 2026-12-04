@@ -1,8 +1,5 @@
 use mgb_ops::store::{ObservationStore, copy_tree};
-use mgb_ops::{
-    BatchStatus, ExecutionRequest, NormalizeForecastRequest, PreparationRequest, execute_prepared,
-    normalize_forecast, prepare,
-};
+use mgb_ops::{BatchStatus, ExecutionRequest, PreparationRequest, execute_prepared, prepare};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -61,33 +58,24 @@ fn saved_rs_full_workflow() {
         &root.join("engine"),
     )
     .unwrap();
+    let canonical = PathBuf::from(std::env::var_os("MGB_RS_CANONICAL_FORECASTS").expect("MGB_RS_CANONICAL_FORECASTS must contain independently normalized ecmwf.nc and noaa.nc for the frozen case"));
     let mut assets = Vec::new();
-    for (provider, model, source) in [
-        (
-            "ecmwf",
-            "ifs",
-            "frozen/downloads/ecmwf/ifs_fc_20260720T000000Z.grib2",
-        ),
-        (
-            "noaa",
-            "gfs",
-            "frozen/downloads/noaa/gfs_fc_20260720T000000Z.grib2",
-        ),
-    ] {
-        let source_path = root.join(format!("{provider}.grib2"));
-        fs::copy(reference.join(source), &source_path).unwrap();
-        let text = format!(
-            "provider = \"{provider}\"\nmodel = \"{model}\"\nproduct = \"fc\"\ncycle_utc = \"2026-07-20T00:00:00Z\"\noperation_timezone = \"America/Sao_Paulo\"\nsource = \"{}\"\ncrop_bbox = [-79.13530,-50.61209,-28.67245,-10.08729]\ncatalog = \"forecast-assets\"\nartifact_root = \"forecast-assets\"\n",
-            source_path.display()
-        );
-        let path = root.join(format!("normalize-{provider}.toml"));
-        fs::write(&path, text).unwrap();
+    for (provider, model) in [("ecmwf", "ifs"), ("noaa", "gfs")] {
         assets.push(
-            normalize_forecast(NormalizeForecastRequest {
-                workspace: root.clone(),
-                invocation_dir: root.clone(),
-                request_file: path,
-            })
+            mgb_ops::app::import_canonical_forecast(
+                &root,
+                mgb_ops::app::CanonicalForecastDocument {
+                    catalog: "forecast-assets".into(),
+                    artifact_root: "forecast-assets".into(),
+                    source: canonical.join(format!("{provider}.nc")),
+                    metadata: mgb_ops::store::CanonicalForecastMetadata {
+                        provider: provider.into(),
+                        model: model.into(),
+                        product: "fc".into(),
+                        cycle_utc: "2026-07-20T00:00:00Z".parse().unwrap(),
+                    },
+                },
+            )
             .unwrap()
             .asset_id,
         );
@@ -169,8 +157,6 @@ asset_id = "{}"
     fs::remove_file(root.join("engine")).unwrap();
     fs::remove_file(root.join("observations")).unwrap();
     fs::remove_dir_all(root.join("forecast-assets")).unwrap();
-    fs::remove_file(root.join("ecmwf.grib2")).unwrap();
-    fs::remove_file(root.join("noaa.grib2")).unwrap();
     let run = |workspace| {
         execute_prepared(ExecutionRequest {
             workspace,

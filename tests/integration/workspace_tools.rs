@@ -75,8 +75,6 @@ lookback_days = 10
 [spatial]
 bounds = [-59.0,-35.0,-48.0,-26.0]
 
-[acquisition]
-forecast_providers = ["ecmwf","noaa"]
 "#;
     std::fs::write(&config, contents).unwrap();
     let now = chrono::DateTime::parse_from_rfc3339("2026-07-20T03:45:00Z")
@@ -104,7 +102,7 @@ forecast_providers = ["ecmwf","noaa"]
             .set_scenarios(&["corrected:ecmwf".into()])
             .is_err()
     );
-    let corrected = r#"{"id":"edited","base":{"kind":"forecast","forecast":"ecmwf@2026-07-20T00:00:00Z"},"edits":[{"start":"2026-07-20T03:00:00","end":"2026-07-20T09:00:00","bbox":null,"multiplication_factor":1.25,"rotation_deg":0.0,"shift_lon_pixels":0.0,"shift_lat_pixels":0.0}]}"#;
+    let corrected = r#"{"id":"edited","base":{"kind":"forecast","forecast":"canonical-asset-id"},"edits":[{"start":"2026-07-20T03:00:00","end":"2026-07-20T09:00:00","bbox":null,"multiplication_factor":1.25,"rotation_deg":0.0,"shift_lon_pixels":0.0,"shift_lat_pixels":0.0}]}"#;
     operation
         .set_scenarios(&["zero".into(), corrected.into()])
         .unwrap();
@@ -120,25 +118,23 @@ forecast_providers = ["ecmwf","noaa"]
 }
 
 #[test]
-fn workspace_edit_csv_order_and_rollback_are_shared_with_the_database() {
+fn workspace_edit_csv_preserves_order_and_invalid_edits_roll_back() {
     std::fs::create_dir_all("runs").unwrap();
     let dir = tempfile::tempdir_in("runs").unwrap();
     let root = dir.path();
-    let inventory = root.join("inventory.csv");
     std::fs::write(root.join("config.toml"), "[run]\ntime_zone='UTC'\n").unwrap();
-    std::fs::write(&inventory,
-        "provider_code,station_code,station_name,latitude,longitude,observed_variables\nana,123,Station,0,0,rain\n",
-    ).unwrap();
-    mgb_ops::app::import_workspace_inventory(root, &inventory).unwrap();
-    let exported_inventory = root.join("exported-inventory.csv");
-    assert_eq!(
-        mgb_ops::app::export_workspace_inventory(root, &exported_inventory).unwrap(),
-        1
-    );
-    assert_eq!(
-        mgb_ops::app::import_workspace_inventory(root, &exported_inventory).unwrap(),
-        1
-    );
+    let mut store =
+        mgb_ops::ObservationStore::create(&root.join("assets/registry.sqlite"), "UTC").unwrap();
+    store
+        .update_station_inventory(&[mgb_ops::Station {
+            station_id: "ana:123".into(),
+            provider_code: "ana".into(),
+            station_code: "123".into(),
+            name: "Station".into(),
+            latitude: Some(0.),
+            longitude: Some(0.),
+        }])
+        .unwrap();
     let input = root.join("edits.csv");
     let output = root.join("export.csv");
     let header = "station_id,variable,kind,start_at,end_at,value,reason\n";
@@ -150,7 +146,7 @@ fn workspace_edit_csv_order_and_rollback_are_shared_with_the_database() {
     );
     std::fs::write(
         &input,
-        format!("{header}ana:missing,rain,point,2026-07-20T00:00:00,,0,invalid\n"),
+        format!("{header}ana:123,rain,point,2026-07-20T00:00:00,,-1,invalid\n"),
     )
     .unwrap();
     assert!(mgb_ops::app::import_workspace_edits(root, &input).is_err());
@@ -166,4 +162,48 @@ fn workspace_edit_csv_order_and_rollback_are_shared_with_the_database() {
     assert_eq!(&records[0][6], "first");
     assert_eq!(&records[1][6], "second");
     assert_eq!(&records[1][5], "");
+}
+
+#[test]
+fn workspace_file_edits_override_existing_registered_edits_including_explicit_empty() {
+    std::fs::create_dir_all("runs").unwrap();
+    let temp = tempfile::tempdir_in("runs").unwrap();
+    let root = temp.path();
+    let mut store =
+        mgb_ops::ObservationStore::create(&root.join("assets/registry.sqlite"), "UTC").unwrap();
+    let at = "2026-07-20T00:00:00".parse().unwrap();
+    store
+        .write_batch(&mgb_ops::ObservationBatch {
+            stations: vec![mgb_ops::Station {
+                station_id: "s".into(),
+                provider_code: "fixture".into(),
+                station_code: "s".into(),
+                name: "Station".into(),
+                latitude: Some(0.),
+                longitude: Some(0.),
+            }],
+            replacements: vec![mgb_ops::ObservationReplacement {
+                replacement_id: "existing".into(),
+                station_id: "s".into(),
+                variable: "rain".into(),
+                kind: mgb_ops::ReplacementKind::Point,
+                start_at: at,
+                end_at: None,
+                value: Some(2.),
+                reason: "existing".into(),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        mgb_ops::app::workspace_observation_edits(root).unwrap()[0].value,
+        Some(2.)
+    );
+    mgb_ops::app::save_workspace_observation_edits(root, vec![]).unwrap();
+    assert!(
+        mgb_ops::app::workspace_observation_edits(root)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.replacement_choices().unwrap(), ["existing"]);
 }

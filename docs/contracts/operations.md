@@ -2,8 +2,8 @@
 
 ## Run from a workspace
 
-The CLI and desktop use the same Rust application workflow. Run All acquires
-configured inputs, captures immutable selections, prepares complete scenario
+The CLI and desktop use the same Rust application workflow. Run All reads
+selected inputs, records the recipe, prepares complete scenario
 forcing, runs each scenario once, validates outputs and publishes the experiment.
 Desktop **Capture inputs** and `inputs capture` stop before execution; `operation
 prepare` also materializes forcing. Relative command paths resolve from the
@@ -17,7 +17,7 @@ mgb-ops operation execute --workspace /region --prepared /prepared --json
 
 For replacement, include the reviewed active ID with `--retain-active RUN_ID`
 or `--discard-active RUN_ID`. The first publication needs no replacement choice.
-The choice is validated before acquisition and again at publication.
+The choice is validated before preparation and again at publication.
 
 `--reference-time`, `--lookback-days` and `--forecast-days` override defaults.
 History labels start at midnight on the reference date minus lookback days and
@@ -30,10 +30,9 @@ ambiguous/nonexistent local labels and windows crossing an offset change fail.
 ## Scenarios
 
 Each scenario has a unique ID matching `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`. Its
-future rainfall base is zero, a forecast selector or an earlier scenario. Plain
-`zero` and `provider[/model/product][@UTC-cycle]` CLI shorthands are supported.
-With a future period and no explicit list, automatic selection chooses zero and
-the latest usable cycle per product. Historical-only selection needs no forecast.
+future rainfall base is zero, a canonical forecast asset ID or an earlier scenario.
+Plain `zero` and asset IDs are supported; provider/cycle shorthands are rejected.
+With no explicit list, the default is zero future rainfall. Historical-only selection needs no forecast.
 
 Ordered grid edits select `[start,end)` whole-hour intervals and optionally a
 geographic bounding box. They apply nonnegative multiplication, pixel translation
@@ -53,8 +52,9 @@ axis. They may have different observed forcing and model geometry or parameters.
 No shared historical simulation or equality of historical rainfall is required.
 
 The run record contains resolved per-scenario recipes when independent selections
-are used. Each pins its own observation revision, corrections, offsets and model
-inputs. Replay and consumers use those resolved selections. CLI structured
+are used. Imported canonical inputs pin observation revisions, corrections, offsets and model
+inputs. Chua rainfall records collection/dataset selectors and corrections; replay
+reads current source values as described in [collection inputs](acquisition.md). Replay and consumers use those resolved selections. CLI structured
 scenario values and workspace scenario TOML use this same typed API.
 
 ## Active run and rainfall cache
@@ -93,8 +93,8 @@ retention or write admission. Independent exports own their dependencies.
 
 ## Execution lifecycle
 
-One workspace admits one operation at a time. App freezes scientific selections,
-store registers immutable data, analysis produces forcing and model serializes
+One workspace admits one operation at a time. App records scientific selections,
+store retains immutable canonical/model inputs or reads selected Chua rainfall, analysis produces forcing and model serializes
 engine inputs. Each scenario gets an isolated disposable worker under `work/`.
 The external executable runs once over its complete ordinary forcing axis.
 There is no extra history worker or forecast-specific result stitching.

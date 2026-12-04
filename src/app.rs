@@ -39,18 +39,10 @@ pub use self::operation::{
 };
 pub use self::request::retained_day_horizons;
 pub use self::sharing::{RunBundleReport, export_run, import_run, import_run_to, regenerate_run};
-mod acquisition;
 mod forecast;
-pub use self::acquisition::{
-    AcquisitionKind, AcquisitionReport, AcquisitionRequest, AnaAcquisitionReport,
-    AnaStationOutcome, DownloadEvent, ForecastAcquisitionOutcome, acquire_inputs,
-    export_workspace_inventory, import_ana_csv, import_workspace_inventory,
-};
 pub use self::forecast::{
-    CanonicalForecastDocument, NormalizeForecastDocument, NormalizeForecastError,
-    NormalizeForecastReport, NormalizeForecastRequest, import_canonical_forecast,
-    import_workspace_forecast, normalize_forecast, normalize_forecast_document,
-    normalize_workspace_forecast,
+    CanonicalForecastDocument, NormalizeForecastReport, import_canonical_forecast,
+    import_workspace_forecast,
 };
 
 mod additional;
@@ -69,9 +61,9 @@ pub use self::edits::{
 mod workspace;
 use self::workspace::absolute;
 pub use self::workspace::{
-    Finding, FindingCode, FindingStatus, InspectionReport, InspectionRequest, WorkspaceAcquisition,
-    WorkspaceConfig, WorkspaceEngine, WorkspaceRun, WorkspaceSpatial, example_config,
-    forecast_assets, initialize_workspace, inspect, observation_assets, read_workspace_config,
+    Finding, FindingCode, FindingStatus, InspectionReport, InspectionRequest, WorkspaceConfig,
+    WorkspaceEngine, WorkspaceRun, WorkspaceSpatial, example_config, forecast_assets,
+    initialize_workspace, inspect, observation_assets, read_workspace_config,
     workspace_config_path, write_workspace_config,
 };
 
@@ -119,18 +111,12 @@ pub use self::assistant::{
     assistant_mcp_stdio,
 };
 
-mod source_acquisition;
-pub use self::source_acquisition::{
-    AcquisitionSource, SourceAcquisitionReport, SourceAcquisitionRequest, acquire_source,
-};
-
 mod input_sets;
 pub use self::input_sets::{
     capture_run_inputs, capture_workspace_inputs, current_workspace_inputs,
     discard_workspace_inputs, execute_input_set, save_registered_inputs, save_workspace_inputs,
 };
 mod registry;
-pub use self::registry::register_imerg_acquisition;
 pub use self::registry::{
     MeteorologicalStationInput, engine_geometry_file, imerg_choices, keep_workspace_results,
     prune_workspace_history, register_meteorological_grid, register_meteorological_station,

@@ -1,5 +1,10 @@
 # Chua acquisition and MGB Core integration
 
+The [collection-input refactor](chua-run-inputs.md) supersedes this document's
+provider acquisition and Chua-rainfall freezing requirements. Its status and
+remaining acceptance apply to the new collection route; the implementation and
+provider evidence below describe the preceding increment.
+
 This increment replaces provider acquisition with a Chua library dependency and
 replaces the regional numerical-engine adapter with MGB Core's committed river
 extension protocol. It builds on the

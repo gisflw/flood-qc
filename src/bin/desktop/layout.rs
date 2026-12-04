@@ -13,7 +13,6 @@ pub enum Form {
     #[serde(alias = "Prepare")]
     Jobs,
     Intake,
-    Acquisition,
     Review,
     Forcing,
     RunBundle,
@@ -31,7 +30,6 @@ impl Form {
             Self::NewRun => super::text(pt, "New run", "Nova execução"),
             Self::Jobs => super::text(pt, "Jobs", "Tarefas"),
             Self::Intake => super::text(pt, "Import data", "Importar dados"),
-            Self::Acquisition => super::text(pt, "Acquire inputs", "Adquirir entradas"),
             Self::Review => super::text(pt, "Observation review", "Revisão de observações"),
             Self::Forcing => super::text(pt, "Forcing and state", "Entradas e estado"),
             Self::RunBundle => super::text(pt, "Share runs", "Compartilhar execuções"),

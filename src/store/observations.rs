@@ -1,4 +1,64 @@
 mod files;
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AnaPartialCoverage {
+    stations: BTreeMap<(String, Vec<String>), PartialDay>,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PartialDay {
+    day: chrono::NaiveDate,
+    through_utc: i64,
+}
+
+impl AnaPartialCoverage {
+    fn key(station: &str, variables: &[String]) -> Result<(String, Vec<String>), String> {
+        let mut variables = variables.to_vec();
+        variables.sort();
+        variables.dedup();
+        if variables.is_empty()
+            || variables
+                .iter()
+                .any(|v| !matches!(v.as_str(), "rain" | "flow" | "level"))
+        {
+            return Err("invalid coverage variables".into());
+        }
+        Ok((station.to_owned(), variables))
+    }
+    #[cfg(test)]
+    pub(crate) fn covers(
+        &self,
+        station: &str,
+        variables: &[String],
+        day: chrono::NaiveDate,
+        through_utc: i64,
+    ) -> Result<bool, String> {
+        Ok(self
+            .stations
+            .get(&Self::key(station, variables)?)
+            .is_some_and(|entry| entry.day == day && entry.through_utc >= through_utc))
+    }
+    pub(crate) fn record(
+        &mut self,
+        station: &str,
+        variables: &[String],
+        day: chrono::NaiveDate,
+        through_utc: i64,
+    ) -> Result<(), String> {
+        let key = Self::key(station, variables)?;
+        self.stations
+            .entry(key)
+            .and_modify(|entry| {
+                if entry.day != day {
+                    *entry = PartialDay { day, through_utc };
+                } else {
+                    entry.through_utc = entry.through_utc.max(through_utc);
+                }
+            })
+            .or_insert(PartialDay { day, through_utc });
+        Ok(())
+    }
+}
+
 mod relational;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -67,6 +127,7 @@ pub enum ObservationValue {
     FlowM3s(f64),
     LevelCm(i32),
 }
+#[cfg(test)]
 pub(crate) type ProviderSamples = Vec<(NaiveDateTime, ObservationValue)>;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ObservationSample {
@@ -346,7 +407,7 @@ struct Metadata {
     variables: Vec<InventoryVariable>,
     flags: Vec<Flag>,
     coverage: Vec<Coverage>,
-    partial_coverage: super::AnaPartialCoverage,
+    partial_coverage: AnaPartialCoverage,
     provenance: Vec<ObservationProvenance>,
 }
 impl Metadata {
@@ -1032,6 +1093,7 @@ impl ObservationStore {
             &[],
         )
     }
+    #[cfg(test)]
     pub(crate) fn replace_replacements(
         &mut self,
         replacements: Vec<ObservationReplacement>,
@@ -1462,6 +1524,7 @@ impl ObservationStore {
     }
 }
 
+#[cfg(test)]
 fn raw_series(
     meta: &Metadata,
     station: &str,
@@ -1480,127 +1543,6 @@ fn raw_series(
     Ok(matches.first().map(|s| s.series_id.clone()))
 }
 impl ObservationStore {
-    pub(crate) fn register_provider_observations(
-        &mut self,
-        provider: &str,
-        code: &str,
-        variable: &str,
-        rows: &[(NaiveDateTime, Option<ObservationValue>)],
-        sources: &[super::DatasetSource],
-    ) -> Result<i64, ObservationError> {
-        let meta = {
-            let _guard = self.read_lock()?;
-            self.metadata(self.manifest()?.as_ref())?
-        };
-        let station = meta
-            .stations
-            .iter()
-            .find(|s| s.provider_code == provider && s.station_code == code)
-            .cloned()
-            .unwrap_or_else(|| Station {
-                station_id: format!("{provider}:{code}"),
-                provider_code: provider.into(),
-                station_code: code.into(),
-                name: code.into(),
-                latitude: None,
-                longitude: None,
-            });
-        let id = raw_series(&meta, &station.station_id, variable)?;
-        let series = match id {
-            Some(id) => meta
-                .series
-                .iter()
-                .find(|s| s.series_id == id)
-                .expect("selected series")
-                .clone(),
-            None => ObservationSeries {
-                series_id: format!("{}.{variable}.raw", station.station_id),
-                station_id: station.station_id.clone(),
-                variable: variable.into(),
-                state: "raw".into(),
-                unit: match variable {
-                    "rain" => "mm",
-                    "flow" => "m3/s",
-                    "level" => "cm",
-                    _ => return Err(error("unsupported provider observation variable")),
-                }
-                .into(),
-                interval_seconds: (variable == "rain").then_some(3600),
-                created_at: chrono::Utc::now()
-                    .naive_utc()
-                    .with_nanosecond(0)
-                    .ok_or_else(|| error("invalid creation time"))?,
-            },
-        };
-        let provenance = sources
-            .iter()
-            .map(|source| {
-                Ok(ObservationProvenance {
-                    provider: provider.into(),
-                    station_id: station.station_id.clone(),
-                    variables: vec![variable.into()],
-                    request_start: source
-                        .request_start
-                        .as_deref()
-                        .map(str::parse)
-                        .transpose()
-                        .map_err(io_error)?,
-                    request_end: source
-                        .request_end
-                        .as_deref()
-                        .map(str::parse)
-                        .transpose()
-                        .map_err(io_error)?,
-                    reference_time: chrono::Utc::now().to_rfc3339(),
-                    source_kind: source.source_id.clone(),
-                    sha256: source.sha256.clone(),
-                    byte_length: source.byte_length,
-                })
-            })
-            .collect::<Result<Vec<_>, ObservationError>>()?;
-        let batch = ObservationBatch {
-            stations: vec![station],
-            samples: rows
-                .iter()
-                .map(|(observed_at, value)| ObservationSample {
-                    series_id: series.series_id.clone(),
-                    observed_at: *observed_at,
-                    value: *value,
-                })
-                .collect(),
-            series: vec![series],
-            ..ObservationBatch::default()
-        };
-        self.register_canonical_batch(&batch, &provenance)
-    }
-
-    pub(crate) fn station_inventory(
-        &self,
-    ) -> Result<Vec<(Station, Vec<String>)>, ObservationError> {
-        let _guard = self.read_lock()?;
-        let m = self.manifest()?;
-        let metadata = self.metadata(&m)?;
-        let mut indexed: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-        for item in &metadata.variables {
-            indexed
-                .entry(&item.station_id)
-                .or_default()
-                .push(item.variable.clone());
-        }
-        let mut rows = metadata
-            .stations
-            .iter()
-            .map(|station| {
-                let mut variables = indexed
-                    .remove(station.station_id.as_str())
-                    .unwrap_or_default();
-                variables.sort();
-                (station.clone(), variables)
-            })
-            .collect::<Vec<_>>();
-        rows.sort_by(|a, b| a.0.station_id.cmp(&b.0.station_id));
-        Ok(rows)
-    }
     pub fn observed_variables(&self, station_id: &str) -> Result<Vec<String>, ObservationError> {
         let _guard = self.read_lock()?;
         let meta = self.metadata(self.manifest()?.as_ref())?;
@@ -1612,81 +1554,6 @@ impl ObservationStore {
             .collect::<Vec<_>>();
         result.sort();
         Ok(result)
-    }
-    pub(crate) fn import_ana_inventory(
-        &mut self,
-        stations: &[Station],
-        entries: &[(String, Vec<String>)],
-    ) -> Result<(), ObservationError> {
-        self.mutate(|_, _, meta, _| {
-            for station in stations {
-                validate_station(station)?;
-                if station.provider_code != "ana" {
-                    return Err(error("invalid ANA provider"));
-                }
-                if meta.stations.iter().any(|s| {
-                    s.provider_code == station.provider_code
-                        && s.station_code == station.station_code
-                        && s.station_id != station.station_id
-                }) {
-                    return Err(error("conflicting ANA station identity"));
-                }
-                if let Some(s) = meta
-                    .stations
-                    .iter_mut()
-                    .find(|s| s.station_id == station.station_id)
-                {
-                    if s.provider_code != station.provider_code
-                        || s.station_code != station.station_code
-                    {
-                        return Err(error("conflicting ANA station identity"));
-                    }
-                    *s = station.clone();
-                } else {
-                    meta.stations.push(station.clone());
-                }
-            }
-            for (station, variables) in entries {
-                if !meta.stations.iter().any(|s| s.station_id == *station) {
-                    return Err(error("unknown inventory station"));
-                }
-                meta.variables.retain(|v| v.station_id != *station);
-                let mut seen = HashSet::new();
-                for variable in variables {
-                    if !matches!(variable.as_str(), "rain" | "level" | "flow")
-                        || !seen.insert(variable)
-                    {
-                        return Err(error("invalid inventory variable"));
-                    }
-                    meta.variables.push(InventoryVariable {
-                        station_id: station.clone(),
-                        variable: variable.clone(),
-                    });
-                }
-            }
-            Ok(())
-        })
-    }
-    #[cfg(test)]
-    pub(crate) fn ana_raw_times(
-        &self,
-        station: &str,
-        variable: &str,
-        start: NaiveDateTime,
-        end: NaiveDateTime,
-    ) -> Result<Vec<NaiveDateTime>, ObservationError> {
-        let _guard = self.read_lock()?;
-        let m = self.manifest()?;
-        let meta = self.metadata(&m)?;
-        let Some(id) = raw_series(&meta, station, variable)? else {
-            return Ok(Vec::new());
-        };
-        Ok(self
-            .samples_range(&m, &id, start, end)?
-            .into_iter()
-            .filter(|s| s.observed_at >= start && s.observed_at < end && s.value.is_some())
-            .map(|s| s.observed_at)
-            .collect())
     }
     #[cfg(test)]
     pub(crate) fn upsert_ana_raw(
@@ -1703,15 +1570,15 @@ impl ObservationStore {
         let manifest = self.manifest()?;
         Ok(self.metadata(&manifest)?.provenance.clone())
     }
-    pub(crate) fn ana_partial_coverage(
-        &self,
-    ) -> Result<super::AnaPartialCoverage, ObservationError> {
+    #[cfg(test)]
+    pub(crate) fn ana_partial_coverage(&self) -> Result<AnaPartialCoverage, ObservationError> {
         let _guard = self.read_lock()?;
         let manifest = self.manifest()?;
         let meta = self.metadata(&manifest)?;
         Ok(meta.partial_coverage.clone())
     }
     #[allow(clippy::too_many_arguments)] // The registration groups data, coverage and retained source evidence.
+    #[cfg(test)]
     pub(crate) fn upsert_ana_raw_with_coverage(
         &mut self,
         station: &str,
@@ -1985,6 +1852,7 @@ impl ObservationStore {
     }
 }
 
+#[cfg(test)]
 fn coverage_key(variables: &[String]) -> Result<String, ObservationError> {
     let mut values = variables.to_vec();
     values.sort();
@@ -1999,6 +1867,7 @@ fn coverage_key(variables: &[String]) -> Result<String, ObservationError> {
     Ok(values.join(","))
 }
 impl ObservationStore {
+    #[cfg(test)]
     pub(crate) fn ana_coverage(
         &self,
         station: &str,
@@ -2013,38 +1882,6 @@ impl ObservationStore {
             .filter(|c| c.station_id == station && c.variables_key == key)
             .map(|c| c.day)
             .collect())
-    }
-    #[cfg(test)]
-    pub(crate) fn mark_ana_coverage(
-        &mut self,
-        station: &str,
-        variables: &[String],
-        days: &[chrono::NaiveDate],
-    ) -> Result<(), ObservationError> {
-        let key = coverage_key(variables)?;
-        self.mutate(|_, _, meta, _| {
-            if !meta
-                .stations
-                .iter()
-                .any(|s| s.station_id == station && s.provider_code == "ana")
-            {
-                return Err(error("unknown ANA station"));
-            }
-            for day in days {
-                if !meta
-                    .coverage
-                    .iter()
-                    .any(|c| c.station_id == station && c.variables_key == key && c.day == *day)
-                {
-                    meta.coverage.push(Coverage {
-                        station_id: station.into(),
-                        variables_key: key.clone(),
-                        day: *day,
-                    });
-                }
-            }
-            Ok(())
-        })
     }
 }
 
@@ -2300,7 +2137,7 @@ impl ObservationStore {
                 .filter(|r| station_ids.contains(r.station_id.as_str()))
                 .cloned()
                 .collect(),
-            partial_coverage: super::AnaPartialCoverage {
+            partial_coverage: AnaPartialCoverage {
                 stations: original
                     .partial_coverage
                     .stations

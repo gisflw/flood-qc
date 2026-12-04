@@ -3,10 +3,9 @@ use chrono::NaiveDateTime;
 use eframe::egui;
 use mgb_ops::analysis::ReviewVariable;
 use mgb_ops::app::{
-    AcquisitionKind, AcquisitionReport, AcquisitionRequest, AutomationControl, AutomationJobStatus,
-    BulletinPreview, BulletinRequest, CanonicalForcingKind, HydrographReport, ObservationEdit,
-    ObservationReviewReport, ObservationReviewRequest, OperationControl, ReviewWindow,
-    RunParameters, SpatialObservationQcReport,
+    AutomationControl, AutomationJobStatus, BulletinPreview, BulletinRequest, CanonicalForcingKind,
+    HydrographReport, ObservationEdit, ObservationReviewReport, ObservationReviewRequest,
+    OperationControl, ReviewWindow, RunParameters, SpatialObservationQcReport,
 };
 use mgb_ops::store::{GridFrame, IdwSettings, ObservationSelection, ReplacementKind};
 use std::path::{Path, PathBuf};
@@ -36,8 +35,6 @@ impl Intake {
 #[derive(Clone)]
 pub enum Task {
     PruneHistory(String, bool),
-    Acquire(AcquisitionRequest, AcquisitionKind),
-    ImportAnaCsv(AcquisitionRequest, PathBuf),
     Init(PathBuf, String),
     ObservationBatch(PathBuf, PathBuf),
     Inventory(PathBuf, PathBuf),
@@ -74,7 +71,6 @@ pub enum AutomationTask {
 pub enum Output {
     PruneHistory(mgb_ops::store::HistoryPruneReport),
     Notice(String),
-    Acquisition(Box<AcquisitionReport>),
     Edits(Vec<ObservationEdit>),
     Availability(ObservationReviewReport),
     Spatial(SpatialObservationQcReport),
@@ -113,14 +109,6 @@ impl Task {
             Self::PruneHistory(before, apply) => {
                 return mgb_ops::app::prune_workspace_history(workspace, &before, apply)
                     .map(Output::PruneHistory);
-            }
-            Self::Acquire(request, kind) => {
-                return mgb_ops::app::acquire_inputs(&request, kind, control)
-                    .map(|report| Output::Acquisition(Box::new(report)));
-            }
-            Self::ImportAnaCsv(request, path) => {
-                return mgb_ops::app::import_ana_csv(&request, &[path], control)
-                    .map(|report| Output::Acquisition(Box::new(report)));
             }
             Self::Init(path, zone) => {
                 let path = resolve(&path);
@@ -165,18 +153,46 @@ impl Task {
             }
             Self::Availability(mut request) => {
                 request.database = resolve(&request.database);
-                request.replacement_ids = ObservationStore::open_read_only(&request.database)
-                    .and_then(|store| store.replacement_choices())
-                    .map_err(|error| error.to_string())?;
+                request.replacement_ids.clear();
+                request.replacements = Some(
+                    mgb_ops::app::workspace_observation_edits(workspace)?
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, row)| mgb_ops::store::ObservationReplacement {
+                            replacement_id: format!("edit-{}", index + 1),
+                            station_id: row.station_id,
+                            variable: row.variable,
+                            kind: row.kind,
+                            start_at: row.start_at,
+                            end_at: row.end_at,
+                            value: row.value,
+                            reason: row.reason,
+                        })
+                        .collect(),
+                );
                 return mgb_ops::app::review_observations(&request)
                     .map(Output::Availability)
                     .map_err(|e| e.to_string());
             }
             Self::Spatial(mut request, station, idw) => {
                 request.database = resolve(&request.database);
-                request.replacement_ids = ObservationStore::open_read_only(&request.database)
-                    .and_then(|store| store.replacement_choices())
-                    .map_err(|error| error.to_string())?;
+                request.replacement_ids.clear();
+                request.replacements = Some(
+                    mgb_ops::app::workspace_observation_edits(workspace)?
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, row)| mgb_ops::store::ObservationReplacement {
+                            replacement_id: format!("edit-{}", index + 1),
+                            station_id: row.station_id,
+                            variable: row.variable,
+                            kind: row.kind,
+                            start_at: row.start_at,
+                            end_at: row.end_at,
+                            value: row.value,
+                            reason: row.reason,
+                        })
+                        .collect(),
+                );
                 return mgb_ops::app::spatial_observation_qc(&request, station.as_deref(), &idw)
                     .map(Output::Spatial)
                     .map_err(|e| e.to_string());
@@ -301,8 +317,6 @@ impl AutomationTask {
 pub struct Forms {
     prune_before: String,
     prune_preview: Option<mgb_ops::store::HistoryPruneReport>,
-    acquisition_reference: String,
-    acquisition_csv: PathBuf,
     intake: Intake,
     forecast_provider: String,
     forecast_model: String,
@@ -387,57 +401,6 @@ fn optional_path(
 }
 
 impl Forms {
-    pub fn acquisition(&mut self, ui: &mut egui::Ui, pt: bool, workspace: &Path) -> Option<Task> {
-        ui.heading(Form::Acquisition.label(pt));
-        ui.label(text(
-            pt,
-            "Reference hour (current if blank)",
-            "Hora de referência (atual se vazia)",
-        ));
-        ui.add(
-            egui::TextEdit::singleline(&mut self.acquisition_reference)
-                .hint_text("YYYY-MM-DDTHH:00:00"),
-        );
-        let request = AcquisitionRequest {
-            workspace: workspace.to_path_buf(),
-            reference_time: (!self.acquisition_reference.trim().is_empty())
-                .then(|| self.acquisition_reference.trim().to_owned()),
-        };
-        let mut task = None;
-        ui.horizontal_wrapped(|ui| {
-            if ui.button(text(pt, "Update ANA", "Atualizar ANA")).clicked() {
-                task = Some(Task::Acquire(
-                    request.clone(),
-                    AcquisitionKind::Observations,
-                ));
-            }
-            if ui
-                .button(text(pt, "Update forecasts", "Atualizar previsões"))
-                .clicked()
-            {
-                task = Some(Task::Acquire(request.clone(), AcquisitionKind::Forecasts));
-            }
-        });
-        path_field(
-            ui,
-            "acquisition-csv",
-            text(pt, "Saved ANA CSV", "CSV ANA salvo"),
-            &mut self.acquisition_csv,
-            false,
-            pt,
-        );
-        if ui
-            .add_enabled(
-                !self.acquisition_csv.as_os_str().is_empty(),
-                egui::Button::new(text(pt, "Import ANA CSV", "Importar CSV ANA")),
-            )
-            .clicked()
-        {
-            task = Some(Task::ImportAnaCsv(request, self.acquisition_csv.clone()));
-        }
-        task
-    }
-
     pub fn receive(&mut self, response: Output, context: &egui::Context) {
         match response {
             Output::PruneHistory(report) => {
@@ -811,12 +774,6 @@ impl Forms {
                         ui.label(format!("{:?} · {:?}", stage.stage, stage.state));
                         if let Some(run_id) = &stage.run_id {
                             ui.label(run_id);
-                        }
-                        for finding in &stage.acquisition_findings {
-                            ui.label(finding);
-                        }
-                        for artifact in &stage.artifacts {
-                            ui.label(artifact.display().to_string());
                         }
                         if let Some(error) = &stage.error {
                             ui.label(error);

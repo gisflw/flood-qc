@@ -101,8 +101,9 @@ identities to files and records scientific revisions, checksums and byte lengths
 readers resolve that metadata instead of deriving identity from a filename.
 Station values and metadata publish through scientific
 revisions. Typed SQLite also catalogs flat forecast, observed-grid and model
-objects. Provider originals are temporary; user-supplied import files remain
-untouched. Canonical scientific arrays use NetCDF-4 backed by HDF5. Extra
+objects. Provider acquisition is outside Ops; user-supplied import files remain
+untouched. Chua station rainfall is read from an existing collection without
+registration in this catalog; its selector is recorded in the run. Canonical scientific arrays use NetCDF-4 backed by HDF5. Extra
 meteorological station/grid schemas declare variable, units,
 time support and missingness explicitly. Schedules and user-authored wind
 forcing tables may be supplied as TOML; acquired paired wind is canonical NetCDF.
@@ -117,7 +118,9 @@ and [portable input exports](inputs.md#capture-export-and-replay) when needed.
 
 Initialize a new workspace with `mgb-ops workspace init --workspace /region`.
 Configuration and reviewed model sources must already be present. The registry
-starts empty; import the station inventory and acquire fresh inputs. Existing
+starts empty. Select an existing [Chua rainfall collection](acquisition.md), or
+import supported canonical inputs. Normal Chua operations initialize the catalog
+for model-file retention without requiring observation initialization. Existing
 incompatible application stores are rejected without modification or migration.
 
 ## Path resolution

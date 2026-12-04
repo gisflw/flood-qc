@@ -5,8 +5,9 @@ and forecasts, and runs the external MGB numerical engine in isolation. The CLI
 and optional native desktop interface use the shared Rust library for workspace
 runs, previews, and analysis of the active run and explicitly saved runs.
 
-Provider acquisition uses the pinned Chua Rust library. Ops handles canonical
-registration, QC, corrections and model workflows downstream. The numerical
+Ops reads selected rainfall directly from an existing Chua collection, then
+applies QC, corrections and model workflows. Acquire providers outside Ops.
+The numerical
 engine uses the MGB Core river protocol and requires reviewed modern model
 inputs; the earlier regional executable and input layout are unsupported. See
 the [workspace setup](docs/contracts/workspace.md) and
@@ -68,9 +69,8 @@ External-data and graphics qualifications remain explicit ignored checks.
 | Task | Start with | Details |
 | --- | --- | --- |
 | Inspect a regional workspace | `workspace inspect` | [Configuration and checks](docs/contracts/workspace.md) |
-| Acquire ANA observations and ECMWF/NOAA forecasts | `observation acquire`, `forecast acquire`, or Desktop **Processing → Operation → Acquire inputs** | [Acquisition and Run All](docs/contracts/acquisition.md) |
-| Acquire and register IMERG, BNDMET rain/wind or ONS hourly flow | `acquisition` | [Provider registration](docs/contracts/acquisition.md#additional-source-acquisition) |
-| Normalize a saved forecast | `forecast normalize` | [Forecast inputs and catalog](docs/contracts/forecasts.md) |
+| Select existing Chua rainfall and run | `operation run-all` or Desktop **New run** | [Collection inputs and replay](docs/contracts/acquisition.md) |
+| Import a canonical forecast | `forecast import-canonical` | [Forecast inputs and catalog](docs/contracts/forecasts.md) |
 | Capture or replay registered inputs | `inputs capture`, `inputs execute` | [Registered inputs](docs/contracts/inputs.md) |
 | Prepare and execute a workspace operation | `operation prepare`, then `operation execute` | [Execution paths and retained artifacts](docs/contracts/operations.md#run-from-a-workspace) |
 | Run an operation and update the rainfall display | Desktop **Processing → Operation → New run → Run All** | [Operational run setup](docs/contracts/desktop.md#controlled-jobs) |
@@ -104,15 +104,15 @@ path rules, findings, and inspection limits. Library callers use the same
 ### Run an operation and retain its inputs
 
 For a visual tour, start with the [workspace tree and data roles](docs/contracts/workspace.md#operating-layout),
-then follow [station acquisition](docs/contracts/acquisition.md#ana-observations),
+then follow [rainfall selection](docs/contracts/acquisition.md#chua-station-rainfall),
 [input capture and replay](docs/contracts/inputs.md#capture-export-and-replay),
 and [execution](docs/contracts/operations.md#run-from-a-workspace).
 The [architecture flow](docs/architecture.md#operational-data-flow) explains
 which module owns each stage.
 
 Set the routine run window and providers in the workspace’s `config.toml`.
-Import station metadata as described in the [acquisition
-contract](docs/contracts/acquisition.md). Run All acquires configured inputs,
+Select an existing Chua collection as described in the [rainfall
+contract](docs/contracts/acquisition.md). Run All reads selected inputs,
 registers the selected data and settings, executes MGB and publishes the results.
 
 ```sh

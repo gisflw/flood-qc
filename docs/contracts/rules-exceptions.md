@@ -70,8 +70,12 @@ frozen-reference evidence retain their own identities and formats.
 
 A workspace has one authoritative operation record per attempt in
 `runs/<id>.toml`. Results reference that ID. Recovery bookkeeping is temporary.
-Keep enough immutable inputs to replay retained history, and preserve canonical
-observations as archival data. Explicit pruning may reclaim only inputs proven
+For imported canonical/model data, keep enough immutable inputs to replay retained
+history, and preserve canonical observations as archival data. Chua station-rainfall
+recipes deliberately retain only collection/dataset selectors and edits: replay
+reprocesses current collection values, without source revision management or
+per-run rainfall snapshots. Portable exports reject those dependencies until
+self-contained export is implemented. Explicit pruning may reclaim only inputs proven
 unreferenced by the supported retention roots. Verify these requirements against
 actual database structure and generated artifacts, as well as behavior tests for
 publication, reader retirement, pruning, interruption and replay.

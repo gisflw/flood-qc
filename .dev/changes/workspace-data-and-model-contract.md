@@ -1,5 +1,10 @@
 # Workspace data contract implementation
 
+The [collection-input refactor](chua-run-inputs.md) supersedes this document's
+provider acquisition and Chua-rainfall freezing requirements. Its status and
+remaining acceptance apply to the new collection route; the implementation and
+provider evidence below describe the preceding increment.
+
 This specification covers all seven deliverables of the
 [workspace data and model plan](../plans/workspace-data-and-model-contract.md).
 It is the authority for delivery status and remaining acceptance requirements,
@@ -137,7 +142,7 @@ exports retain those dependencies, and pruning protects archival observations.
 ANA now downloads into temporary storage, normalizes hourly readings and
 publishes station samples, coverage and provenance together. CSV import preserves
 the supplied source. Existing selection, quality control and correction behavior
-continues to apply; see [ANA acquisition](../../docs/contracts/acquisition.md#ana-observations)
+continues to apply; see [ANA acquisition](../../docs/contracts/acquisition.md#chua-station-rainfall)
 and the [observation schema](../../docs/contracts/observations.md#data-model).
 
 ### Station-file management and NetCDF consolidation

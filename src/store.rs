@@ -46,7 +46,6 @@ pub use self::netcdf::{
     write_grid_frame, write_grid_series,
 };
 
-pub(crate) use self::forecast::create_workspace_dir;
 pub use self::forecast::{
     CanonicalForecastMetadata, ForecastAsset, ForecastAssetChoice, ForecastCatalog,
     ForecastSnapshotSelection, check_correction,
@@ -139,12 +138,13 @@ pub(crate) use self::input_sets::{
     validate_run_inputs, write_cache_json,
 };
 
-mod acquisition;
-pub(crate) use self::acquisition::AnaPartialCoverage;
+mod reference_csv;
+pub use self::reference_csv::{
+    ParsedReferences, ReferenceRow, normalize_station_code, read_reference_csvs,
+};
 
 pub use self::run_cache::{keep_run_results, retained_run_results};
 mod imerg;
-pub(crate) use self::imerg::register_imerg_day_with_sources;
 pub use self::imerg::{
     register_imerg_day, registered_imerg, registered_imerg_choices, registered_imerg_path,
 };
@@ -170,3 +170,6 @@ pub(crate) use self::operation::read_run_identity;
 
 pub(crate) use self::run_cache::validate_cache_replacement;
 pub use self::run_cache::{CacheReplacement, RetentionDecision, active_experiment_id};
+
+mod chua_rainfall;
+pub use self::chua_rainfall::read_chua_station_rainfall;

@@ -1,10 +1,12 @@
+#[path = "../../src/model/test_inputs.rs"]
+pub(super) mod river_inputs;
 use chrono::NaiveDateTime;
 use mgb_ops::{
     ObservationBatch, ObservationSample, ObservationSeries, ObservationStore, ObservationValue,
     Station, StationOffset,
 };
 use std::{fs, path::Path, process::Command};
-fn install_engine(root: &Path) {
+pub(super) fn install_engine(root: &Path) {
     static ENGINE: std::sync::OnceLock<(Vec<u8>, fs::Permissions)> = std::sync::OnceLock::new();
     let (bytes, permissions) = ENGINE.get_or_init(|| {
         fs::create_dir_all("runs").unwrap();
@@ -36,8 +38,6 @@ fn time(value: &str) -> NaiveDateTime {
     NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S").unwrap()
 }
 fn fixture(root: &Path) -> ObservationBatch {
-    #[path = "../../src/model/test_inputs.rs"]
-    mod river_inputs;
     river_inputs::install(&root.join("Input"));
     install_engine(root);
     let mut db = ObservationStore::create(&root.join("observations"), "UTC").unwrap();
@@ -1480,13 +1480,8 @@ fn workspace_parameters_resolve_cycles_and_freeze_forecast_corrections_once() {
         fs::remove_file(source).unwrap();
     }
     let mut operation = OperationalRun::open_workspace(root.clone(), reference.and_utc()).unwrap();
-    let forecast = "fixture/native/hourly@2026-01-01T02:00:00Z";
     let defaults = operation.default_scenarios().unwrap();
-    assert_eq!(defaults.len(), 3);
-    assert_eq!(defaults[0], RunScenario::parse("zero").unwrap());
-    assert!(
-        matches!(&defaults[2].base, ScenarioBase::Forecast { forecast: value } if value == forecast)
-    );
+    assert_eq!(defaults, [RunScenario::parse("zero").unwrap()]);
     assert_eq!(operation.available_forecasts().unwrap().len(), 3);
     let newest = catalog
         .asset_choices()
@@ -1494,22 +1489,25 @@ fn workspace_parameters_resolve_cycles_and_freeze_forecast_corrections_once() {
         .into_iter()
         .find(|asset| asset.product == "hourly" && asset.cycle_utc == "2026-01-01T02:00:00Z")
         .unwrap();
+    let forecast = newest.asset_id.clone();
     let (newest, _) = catalog.load_native(&newest.asset_id).unwrap();
     let native = root.join(&newest.native_artifact);
     let mut corrupted = fs::read(&native).unwrap();
     let original_bytes = corrupted.clone();
     corrupted[0] ^= 1;
     fs::write(&native, corrupted).unwrap();
-    let defaults = operation.default_scenarios().unwrap();
+    assert!(!operation.available_forecasts().unwrap().contains(&forecast));
     assert!(
-        matches!(&defaults[2].base, ScenarioBase::Forecast { forecast } if forecast == "fixture/native/hourly@2026-01-01T00:00:00Z")
+        operation
+            .set_scenarios(&["fixture/native/hourly@2026-01-01T00:00:00Z".into()])
+            .is_err()
     );
     fs::write(&native, original_bytes).unwrap();
     let scenario = RunScenario {
         inputs: None,
         id: "variant".into(),
         base: ScenarioBase::Forecast {
-            forecast: forecast.into(),
+            forecast: forecast.clone(),
         },
         edits: [2.0, 3.0]
             .into_iter()
@@ -1539,7 +1537,7 @@ fn workspace_parameters_resolve_cycles_and_freeze_forecast_corrections_once() {
             "--scenario",
             "zero",
             "--scenario",
-            forecast,
+            &forecast,
             "--scenario",
         ])
         .arg(serde_json::to_string(&scenario).unwrap())
@@ -1580,7 +1578,7 @@ fn workspace_parameters_resolve_cycles_and_freeze_forecast_corrections_once() {
     operation
         .set_scenarios(&[
             "zero".into(),
-            forecast.into(),
+            forecast.clone(),
             serde_json::to_string(&scenario).unwrap(),
         ])
         .unwrap();

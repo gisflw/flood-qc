@@ -1,9 +1,8 @@
-mod acquisition;
 mod assistant;
 mod output;
 mod progress;
 
-use self::output::{acquisition_result, operation_result};
+use self::output::operation_result;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -17,11 +16,6 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
-    /// Acquire source data and register canonical workspace datasets.
-    Acquisition {
-        #[command(subcommand)]
-        command: acquisition::AcquisitionCommand,
-    },
     /// Chat with an installed agent in an explicitly selected workspace.
     Assistant(assistant::Options),
     Automation {
@@ -257,15 +251,6 @@ enum EditsCommand {
 
 #[derive(Subcommand)]
 enum ObservationCommand {
-    /// Download ANA observations and import the normalized hourly values.
-    Acquire(AcquisitionOptions),
-    /// Import retained legacy-format ANA CSV files.
-    ImportAnaCsv {
-        #[command(flatten)]
-        options: AcquisitionOptions,
-        #[arg(long)]
-        input: Vec<PathBuf>,
-    },
     Init {
         #[arg(long)]
         assets: PathBuf,
@@ -277,18 +262,6 @@ enum ObservationCommand {
         assets: PathBuf,
         #[arg(long)]
         input: PathBuf,
-    },
-    ImportInventory {
-        #[arg(long)]
-        workspace: PathBuf,
-        #[arg(long)]
-        input: PathBuf,
-    },
-    ExportInventory {
-        #[arg(long)]
-        workspace: PathBuf,
-        #[arg(long)]
-        output: PathBuf,
     },
     Inventory {
         #[arg(long)]
@@ -308,27 +281,6 @@ enum ObservationCommand {
         #[arg(long)]
         interpolation: PathBuf,
     },
-}
-
-#[derive(Args)]
-struct AcquisitionOptions {
-    #[arg(long)]
-    force: bool,
-    #[arg(long)]
-    workspace: PathBuf,
-    #[arg(long)]
-    reference_time: Option<String>,
-    #[arg(long)]
-    json: bool,
-}
-
-impl AcquisitionOptions {
-    fn request(self) -> mgb_ops::app::AcquisitionRequest {
-        mgb_ops::app::AcquisitionRequest {
-            workspace: self.workspace,
-            reference_time: self.reference_time,
-        }
-    }
 }
 
 #[derive(ValueEnum, Clone, Copy)]
@@ -564,8 +516,6 @@ struct RunOptions {
     #[arg(long)]
     config: Option<PathBuf>,
     #[arg(long)]
-    force: bool,
-    #[arg(long)]
     reference_time: Option<String>,
     #[arg(long)]
     lookback_days: Option<u32>,
@@ -574,10 +524,15 @@ struct RunOptions {
     /// Historical rainfall source: stations or registered IMERG grids.
     #[arg(long)]
     historical_rainfall: Option<String>,
+    /// Existing Chua collection directory; use with --rainfall-dataset.
+    #[arg(long)]
+    rainfall_collection: Option<PathBuf>,
+    #[arg(long)]
+    rainfall_dataset: Vec<String>,
     /// Registered IMERG day object ID; repeat for multiple days.
     #[arg(long = "imerg-object")]
     imerg_objects: Vec<String>,
-    /// Select zero, a forecast product/cycle, or a JSON scenario value. Repeat to select a set.
+    /// Select zero, a canonical forecast asset ID, or a JSON scenario. Repeat for a set.
     #[arg(long = "scenario")]
     scenarios: Vec<mgb_ops::app::RunScenario>,
     #[arg(long)]
@@ -625,12 +580,16 @@ impl RunOptions {
                 reference_time: self.reference_time,
                 lookback_days: self.lookback_days,
                 forecast_days: self.forecast_days,
-                historical_rainfall: match self.historical_rainfall.as_deref() {
+                historical_rainfall: if let Some(collection) = self.rainfall_collection {
+                    if self.historical_rainfall.is_some() || !self.imerg_objects.is_empty() || self.rainfall_dataset.is_empty() { return Err("Use --rainfall-collection and --rainfall-dataset together, without another rainfall override".into()); }
+                    Some(mgb_ops::store::HistoricalRainfall::ChuaStations { collection, datasets: self.rainfall_dataset })
+                } else { if !self.rainfall_dataset.is_empty() { return Err("--rainfall-dataset requires --rainfall-collection".into()); }
+                match self.historical_rainfall.as_deref() {
                     Some("stations") if self.imerg_objects.is_empty() => Some(mgb_ops::store::HistoricalRainfall::Stations),
                     Some("imerg") if !self.imerg_objects.is_empty() => Some(mgb_ops::store::HistoricalRainfall::Imerg { object_ids: self.imerg_objects }),
                     None if self.imerg_objects.is_empty() => None,
                     _ => return Err("select --historical-rainfall imerg with one or more --imerg-object values, or stations without objects".into()),
-                },
+                } },
                 scenarios: (!self.scenarios.is_empty()).then_some(self.scenarios),
                 forcing: self.forcing.as_deref().map(parse_parameter).transpose()?,
                 calibration: self
@@ -694,7 +653,7 @@ enum InputCommand {
 
 #[derive(Subcommand)]
 enum OperationCommand {
-    /// Acquire configured inputs, prepare, execute and publish.
+    /// Read selected inputs, prepare, execute and publish.
     RunAll(Box<RunOptions>),
     /// Freeze selected saved inputs to a new directory for later execution.
     Prepare {
@@ -716,8 +675,6 @@ enum OperationCommand {
 }
 #[derive(Subcommand)]
 enum ForecastCommand {
-    /// Download and register the configured forecasts.
-    Acquire(AcquisitionOptions),
     ImportCanonical {
         #[arg(long)]
         workspace: PathBuf,
@@ -732,30 +689,6 @@ enum ForecastCommand {
         #[arg(long)]
         cycle: chrono::DateTime<chrono::Utc>,
     },
-    Normalize {
-        #[arg(long)]
-        workspace: PathBuf,
-        #[arg(long)]
-        source: PathBuf,
-        #[arg(long)]
-        provider: String,
-        #[arg(long)]
-        model: String,
-        #[arg(long)]
-        product: String,
-        #[arg(long)]
-        cycle: String,
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-fn parse_provider(value: &str) -> Result<mgb_ops::store::ForecastProvider, String> {
-    match value {
-        "ecmwf" => Ok(mgb_ops::store::ForecastProvider::Ecmwf),
-        "noaa" => Ok(mgb_ops::store::ForecastProvider::Noaa),
-        _ => Err("Use ecmwf or noaa".into()),
-    }
 }
 
 #[derive(Subcommand)]
@@ -808,14 +741,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         return assistant::run(options);
     }
     let control = mgb_ops::OperationControl::default();
-    if matches!(
-        &cli.command,
-        Command::Inundation { .. }
-            | Command::Acquisition { .. }
-            | Command::Observation {
-                command: ObservationCommand::ImportAnaCsv { .. }
-            }
-    ) {
+    if matches!(&cli.command, Command::Inundation { .. }) {
         let signal_control = control.clone();
         ctrlc::set_handler(move || signal_control.cancel())?;
     }
@@ -823,7 +749,6 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let mut out = stdout.lock();
     match cli.command {
         Command::Assistant(_) => unreachable!("handled interactive command"),
-        Command::Acquisition { command } => acquisition::run(command, &control, &mut out),
         Command::Automation { command } => automation_action(command, &mut out),
         Command::Report { command } => {
             match command {
@@ -854,26 +779,6 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         Command::Observation { command } => {
             use mgb_ops::store::ObservationStore;
             let result = match command {
-                ObservationCommand::Acquire(options) => {
-                    let json = options.json;
-                    let result = progress::acquire(&mut out, json, |control| {
-                        mgb_ops::app::acquire_inputs(
-                            &options.request(),
-                            mgb_ops::app::AcquisitionKind::Observations,
-                            control,
-                        )
-                    })?;
-                    return acquisition_result(result, json, true, &mut out);
-                }
-                ObservationCommand::ImportAnaCsv { options, input } => {
-                    let json = options.json;
-                    return acquisition_result(
-                        mgb_ops::app::import_ana_csv(&options.request(), &input, &control),
-                        json,
-                        false,
-                        &mut out,
-                    );
-                }
                 ObservationCommand::Init { assets, time_zone } => {
                     ObservationStore::create(&assets, &time_zone)?;
                     serde_json::to_value(BTreeMap::from([("assets", assets)]))?
@@ -885,14 +790,6 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                         ("stations", batch.stations.len()),
                         ("samples", batch.samples.len()),
                     ]))?
-                }
-                ObservationCommand::ImportInventory { workspace, input } => {
-                    let count = mgb_ops::app::import_workspace_inventory(&workspace, &input)?;
-                    serde_json::to_value(BTreeMap::from([("stations", count)]))?
-                }
-                ObservationCommand::ExportInventory { workspace, output } => {
-                    let count = mgb_ops::app::export_workspace_inventory(&workspace, &output)?;
-                    serde_json::to_value(BTreeMap::from([("stations", count)]))?
                 }
                 ObservationCommand::Inventory { assets, input } => {
                     let stations: Vec<mgb_ops::store::Station> = read_json(&input)?;
@@ -1149,13 +1046,9 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             match command {
                 InputCommand::Capture(options) => {
                     let json = options.json;
-                    let force = options.force;
                     let session = (*options).session()?;
                     let result = progress::run(&mut out, json, |control| {
-                        mgb_ops::app::capture_workspace_inputs(
-                            &session,
-                            &control.clone().with_force_acquisition(force),
-                        )
+                        mgb_ops::app::capture_workspace_inputs(&session, control)
                     })?;
                     let manifest = result?;
                     serde_json::to_writer_pretty(&mut out, &manifest)?;
@@ -1218,10 +1111,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         } => {
             let json = options.json;
             let report = progress::run_all(&mut out, json, |control| {
-                let configured = options
-                    .replacement
-                    .configure(control)
-                    .with_force_acquisition(options.force);
+                let configured = options.replacement.configure(control);
                 options
                     .operation()
                     .map(|operation| operation.run_all_report(&configured))
@@ -1296,20 +1186,6 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             Ok(matches!(report.status, mgb_ops::BatchStatus::Completed))
         }
         Command::Forecast {
-            command: ForecastCommand::Acquire(options),
-        } => {
-            let json = options.json;
-            let result = progress::acquire(&mut out, json, |control| {
-                let configured = control.clone().with_force_acquisition(options.force);
-                mgb_ops::app::acquire_inputs(
-                    &options.request(),
-                    mgb_ops::app::AcquisitionKind::Forecasts,
-                    &configured,
-                )
-            })?;
-            acquisition_result(result, json, true, &mut out)
-        }
-        Command::Forecast {
             command:
                 ForecastCommand::ImportCanonical {
                     workspace,
@@ -1332,41 +1208,6 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             )?;
             serde_json::to_writer(&mut out, &report)?;
             writeln!(out)?;
-            Ok(true)
-        }
-        Command::Forecast {
-            command:
-                ForecastCommand::Normalize {
-                    workspace,
-                    source,
-                    provider,
-                    model,
-                    product,
-                    cycle,
-                    json,
-                },
-        } => {
-            let workspace = workspace.canonicalize()?;
-            let source = std::env::current_dir()?.join(source);
-            let provider = parse_provider(&provider)?;
-            let label = format!(
-                "{}/{model}/{product}@{cycle}",
-                match provider {
-                    mgb_ops::store::ForecastProvider::Ecmwf => "ecmwf",
-                    mgb_ops::store::ForecastProvider::Noaa => "noaa",
-                }
-            );
-            let report = mgb_ops::app::normalize_workspace_forecast(
-                &workspace, source, provider, model, product, cycle,
-            )?;
-            if json {
-                serde_json::to_writer(&mut out, &report)?;
-                writeln!(out)?;
-            } else {
-                writeln!(out, "Forecast: {label}")?;
-                writeln!(out, "Native artifact: {}", report.native_artifact.display())?;
-            }
-            out.flush()?;
             Ok(true)
         }
         Command::Config {
