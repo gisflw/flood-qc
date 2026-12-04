@@ -19,6 +19,11 @@ and Clippy. Dependency versions are recorded in `Cargo.lock`; no minimum Rust
 version is qualified. Toolchain updates are qualified separately.
 Linux is the validation platform; Windows remains unverified.
 
+Chua's native dependencies require C and C++ build tools and CMake. The shared
+Pixi environment supplies the Linux build tools used here; the
+[dependency rules](docs/contracts/rules-exceptions.md#approved-c-backed-exceptions)
+define their permitted scope.
+
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings

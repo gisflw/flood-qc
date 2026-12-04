@@ -49,6 +49,10 @@ reuses the verified canonical version. SHA256 values identify actual files.
 Revised source data creates a new version and leaves prior versions available. Selection
 of a product and cycle uses the newest registered matching version.
 
+Independent file imports assign local revisions. Portable input selections carry
+their existing revision IDs and bytes, including when matching data is already
+registered under another ID in the receiving workspace.
+
 Canonical files are flat, with no per-file directory or metadata document.
 Acquired provider payloads are temporary. Typed child rows retain each data or
 index source's identity, actual checksum, byte length, requested bounds, forecast

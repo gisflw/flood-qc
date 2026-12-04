@@ -213,7 +213,14 @@ fn canonical_snapshot_contains_native_and_inline_selection() {
     let imported = receiver
         .register_canonical(&dir.path().join(&asset.native_artifact), &metadata)
         .unwrap();
-    assert_eq!(imported.asset_id, asset.asset_id);
+    assert_ne!(imported.asset_id, asset.asset_id);
+    assert_eq!(
+        receiver
+            .register_canonical(&dir.path().join(&asset.native_artifact), &metadata)
+            .unwrap()
+            .asset_id,
+        imported.asset_id
+    );
     assert_ne!(imported.native_artifact, occupied.native_artifact);
     assert_eq!(
         receiver.load_native(&occupied.asset_id).unwrap().1.values,
@@ -226,7 +233,7 @@ fn canonical_snapshot_contains_native_and_inline_selection() {
     let imported_first = receiver
         .register_canonical(&dir.path().join(&first.native_artifact), &metadata)
         .unwrap();
-    assert_eq!(imported_first.asset_id, first.asset_id);
+    assert_ne!(imported_first.asset_id, first.asset_id);
     assert_ne!(imported_first.native_artifact, first.native_artifact);
     assert_eq!(
         receiver

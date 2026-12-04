@@ -406,6 +406,21 @@ struct AssetRecord {
     valid_to: String,
 }
 
+impl AssetRecord {
+    fn same_source_as(&self, other: &Self) -> bool {
+        self.source_format == other.source_format
+            && self.logical_identity == other.logical_identity
+            && self.source_files == other.source_files
+            && self.normalization == other.normalization
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Registration {
+    Source,
+    Selection,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ForecastInstall {
@@ -692,7 +707,7 @@ impl ForecastCatalog {
         source: &Path,
         series: &GridSeries,
         canonical: bool,
-        _force: bool,
+        registration: Registration,
     ) -> Result<ForecastAsset, StoreError> {
         if !self.writable {
             return Err(invalid("forecast catalog is read-only"));
@@ -717,19 +732,29 @@ impl ForecastCatalog {
                 .map_err(|error| invalid(error.to_string()))?;
         }
         let ids = relational::ids(&database)?;
-        for id in &ids {
-            let prior = self.record(id)?;
-            if prior.source_format == record.source_format
-                && prior.logical_identity == record.logical_identity
-                && prior.source_files == record.source_files
-                && prior.normalization == record.normalization
-            {
-                record.asset_id = prior.asset_id;
-                record.source_id = prior.source_id;
-                break;
+        if registration == Registration::Source {
+            for id in &ids {
+                let prior = self.record(id)?;
+                if prior.same_source_as(&record) {
+                    record.asset_id = prior.asset_id;
+                    record.source_id = prior.source_id;
+                    break;
+                }
             }
         }
         if ids.contains(&record.asset_id) {
+            let prior = self.record(&record.asset_id)?;
+            if prior.source_id != record.source_id
+                || !prior.same_source_as(&record)
+                || registration == Registration::Selection
+                    && (prior.native_sha256 != record.native_sha256
+                        || prior.native_byte_length != record.native_byte_length
+                        || prior.registered_at != record.registered_at)
+            {
+                return Err(StoreError::Integrity(
+                    "retained forecast identity is bound to different source facts".into(),
+                ));
+            }
             let (asset, previous) = self.load_native_unlocked(&record.asset_id)?;
             if previous.timeline != series.timeline
                 || !same_physical_grid(&previous.grid, &series.grid)
@@ -756,7 +781,15 @@ impl ForecastCatalog {
         }
         File::open(&native)?.sync_all()?;
         super::file_catalog::publication_boundary("forecast_staged");
-        (record.native_sha256, record.native_byte_length) = digest(&native)?;
+        let native_identity = digest(&native)?;
+        if registration == Registration::Selection
+            && native_identity != (record.native_sha256.clone(), record.native_byte_length)
+        {
+            return Err(StoreError::Integrity(
+                "retained forecast bytes changed during import".into(),
+            ));
+        }
+        (record.native_sha256, record.native_byte_length) = native_identity;
         if canonical
             && record.source_format == "netcdf"
             && (record.native_sha256.clone(), record.native_byte_length)
@@ -860,7 +893,7 @@ impl ForecastCatalog {
         &mut self,
         source: &Path,
         metadata: &CanonicalForecastMetadata,
-        force: bool,
+        _force: bool,
     ) -> Result<ForecastAsset, StoreError> {
         let (sha, len) = digest(source)?;
         let series = read_grid_series(source)?;
@@ -911,7 +944,7 @@ impl ForecastCatalog {
             valid_from: start,
             valid_to: end,
         };
-        self.commit(record, source, &series, true, force)
+        self.commit(record, source, &series, true, Registration::Source)
     }
     pub fn register_native(
         &mut self,
@@ -956,7 +989,7 @@ impl ForecastCatalog {
         &mut self,
         source: &ForecastSource,
         native: &GridSeries,
-        force: bool,
+        _force: bool,
     ) -> Result<ForecastAsset, StoreError> {
         check_source(source, native)?;
         let (start, end) = bounds(native);
@@ -991,7 +1024,7 @@ impl ForecastCatalog {
             valid_from: start,
             valid_to: end,
         };
-        self.commit(record, Path::new(""), native, false, force)
+        self.commit(record, Path::new(""), native, false, Registration::Source)
     }
     /// Return the declared native content identity without reading the grid.
     /// Loading the native grid independently verifies these values against its bytes.
@@ -1156,7 +1189,7 @@ impl ForecastCatalog {
                 &origin.workspace.join(asset.native_artifact),
                 &native,
                 true,
-                false,
+                Registration::Selection,
             )?;
         }
         Ok(())
@@ -1236,16 +1269,12 @@ mod tests {
     use super::*;
     use crate::store::{IntervalAxis, Provenance, RegularGridSpec, TimeInterval};
 
-    #[test]
-    fn canonical_asset_survives_original_removal_and_detects_grid_corruption() {
-        fs::create_dir_all("runs").unwrap();
-        let workspace = tempfile::tempdir_in("runs").unwrap();
-        let workspace = workspace.path();
+    fn sample() -> GridSeries {
         let start = chrono::NaiveDate::from_ymd_opt(2026, 1, 1)
             .unwrap()
             .and_hms_opt(0, 0, 0)
             .unwrap();
-        let grid = GridSeries {
+        GridSeries {
             timeline: IntervalAxis {
                 time_zone: "UTC".into(),
                 bounds: vec![TimeInterval {
@@ -1266,7 +1295,69 @@ mod tests {
                 source_ids: vec!["fixture".into()],
                 processing: serde_json::json!({}),
             },
+        }
+    }
+
+    #[test]
+    fn selected_import_preserves_ids_when_matching_data_has_independent_local_ids() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("input.nc");
+        let grid = sample();
+        write_grid_series(&source, &grid).unwrap();
+        let metadata = CanonicalForecastMetadata {
+            provider: "fixture".into(),
+            model: "model".into(),
+            product: "rain".into(),
+            cycle_utc: "2026-01-01T00:00:00Z".parse().unwrap(),
         };
+        let origin = directory.path().join("origin");
+        let receiver = directory.path().join("receiver");
+        fs::create_dir(&origin).unwrap();
+        fs::create_dir(&receiver).unwrap();
+        let mut origin = ForecastCatalog::open(
+            &origin,
+            Path::new("assets/registry.sqlite"),
+            Path::new("assets/objects/forecast"),
+        )
+        .unwrap();
+        let mut receiver = ForecastCatalog::open(
+            &receiver,
+            Path::new("assets/registry.sqlite"),
+            Path::new("assets/objects/forecast"),
+        )
+        .unwrap();
+        let selected = origin.register_canonical(&source, &metadata).unwrap();
+        let local = receiver.register_canonical(&source, &metadata).unwrap();
+        assert_ne!(selected.asset_id, local.asset_id);
+        let ids = std::slice::from_ref(&selected.asset_id);
+        receiver.import_selected(&origin, ids).unwrap();
+        let (imported, values) = receiver.load_native(&selected.asset_id).unwrap();
+        assert_eq!(imported.source_id, selected.source_id);
+        assert_eq!(values, grid);
+        assert_eq!(
+            receiver.native_identity(&selected.asset_id).unwrap(),
+            origin.native_identity(&selected.asset_id).unwrap()
+        );
+        assert_eq!(receiver.load_native(&local.asset_id).unwrap().1, grid);
+        assert_ne!(imported.native_artifact, local.native_artifact);
+        receiver.import_selected(&origin, ids).unwrap();
+        assert_eq!(receiver.asset_choices().unwrap().len(), 2);
+        assert_eq!(
+            receiver
+                .load_native(&selected.asset_id)
+                .unwrap()
+                .0
+                .native_artifact,
+            imported.native_artifact
+        );
+    }
+
+    #[test]
+    fn canonical_asset_survives_original_removal_and_detects_grid_corruption() {
+        fs::create_dir_all("runs").unwrap();
+        let workspace = tempfile::tempdir_in("runs").unwrap();
+        let workspace = workspace.path();
+        let grid = sample();
         let input = workspace.join("input.nc");
         write_grid_series(&input, &grid).unwrap();
         let metadata = CanonicalForecastMetadata {
