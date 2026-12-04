@@ -5,6 +5,13 @@ and forecasts, and runs the external MGB numerical engine in isolation. The CLI
 and optional native desktop interface use the shared Rust library for workspace
 runs, previews, and analysis of the active run and explicitly saved runs.
 
+Provider acquisition uses the pinned Chua Rust library. Ops handles canonical
+registration, QC, corrections and model workflows downstream. The numerical
+engine uses the MGB Core river protocol and requires reviewed modern model
+inputs; the earlier regional executable and input layout are unsupported. See
+the [workspace setup](docs/contracts/workspace.md) and
+[engine contract](docs/contracts/operations.md#engine-and-canonical-results).
+
 ## Development
 
 Install Rust with rustup; `rust-toolchain.toml` selects Rust 1.99.1 with rustfmt

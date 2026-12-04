@@ -82,10 +82,12 @@ The workspace user supplies the model input folder, not individual model
 filenames or a filename mapping. Engine definitions belong to the tool at the
 API level, outside the workspace configuration and the user's setup duties.
 
-Prepare for more than one MGB engine version, including the engine preserved in
-the regional reference. Names may differ between versions without changing workspace
-setup. Differences in engine behavior are deferred; their detailed handling is
-outside this plan.
+Keep engine-specific names and behavior behind tool-owned definitions rather
+than workspace filename maps. The
+[Chua and MGB Core increment](../changes/chua-and-river-engine-integration.md)
+replaces regional engine support with the committed river-extension protocol.
+The preserved regional engine remains scientific reference evidence, not an
+execution fallback. Other engine versions require their own qualification.
 
 Use one authoritative geometry input consistently. Multiple names required by an
 engine must not become independently maintained geometry sources.

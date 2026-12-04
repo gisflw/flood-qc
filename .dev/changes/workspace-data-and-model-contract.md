@@ -9,6 +9,13 @@ the application's own implementation. Legacy sources and frozen cases provide
 references and scientific evidence, not a requirement to reproduce their design.
 The external MGB executable remains the numerical engine.
 
+This specification retains the workspace foundation and its outstanding
+station-file follow-up. The
+[Chua and MGB Core increment](chua-and-river-engine-integration.md) owns the
+current acquisition and engine replacement status and acceptance. The regional
+engine and provider qualifications below describe their recorded implementation;
+they do not qualify those replacements.
+
 ## Delivery status
 
 All seven deliverables are implemented in the working tree. The completed paths
