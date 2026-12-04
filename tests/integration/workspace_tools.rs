@@ -149,7 +149,7 @@ fn workspace_edit_csv_preserves_order_and_invalid_edits_roll_back() {
     );
     std::fs::write(
         &input,
-        format!("{header}ana:123,rain,point,2026-07-20T00:00:00,,-1,invalid\n"),
+        format!("{header}ana:123,rain,point,2026-07-20T00:00:00,2026-07-20T01:00:00,0,invalid\n"),
     )
     .unwrap();
     assert!(mgb_ops::app::import_workspace_edits(root, &input).is_err());

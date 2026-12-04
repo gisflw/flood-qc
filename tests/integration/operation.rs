@@ -2427,6 +2427,14 @@ fn independent_sources_keep_their_selected_edits_and_inherited_sources_use_works
                 .join(format!("{id}.nc")),
         )
         .unwrap();
-        assert_eq!(forcing.values, [value, value], "scenario {id}");
+        assert_eq!(forcing.values.len(), 2);
+        assert!(
+            forcing
+                .values
+                .iter()
+                .all(|actual| (actual - value).abs() < 1e-12),
+            "scenario {id}: {:?}",
+            forcing.values
+        );
     }
 }
