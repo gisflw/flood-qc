@@ -907,7 +907,7 @@ impl ForecastCatalog {
                     request_end: None,
                 },
                 lead_hours: None,
-                intervals: vec![],
+                intervals: Vec::new(),
                 kind: super::ForecastFileKind::Data,
                 request_bbox: None,
             }],

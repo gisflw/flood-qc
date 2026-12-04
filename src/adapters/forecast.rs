@@ -56,6 +56,16 @@ pub struct NormalizedForecast {
     _source_artifacts: Vec<chua::acquisition::SourceArtifact>,
 }
 
+#[derive(Serialize)]
+struct ForecastProcessing<'a> {
+    normalization: &'a NormalizationRequest,
+    clipped_negative_count: usize,
+    clipped_negative_total_mm: f64,
+    selected_message_count: usize,
+    ignored_message_count: usize,
+    duplicate_message_count: usize,
+}
+
 pub fn normalize_saved_forecast(
     path: &Path,
     request: &NormalizationRequest,
@@ -402,7 +412,15 @@ pub(crate) fn normalize_native_forecast(
         valid,
         provenance: Provenance {
             source_ids: vec![source_id],
-            processing: serde_json::json!({"normalization":settings,"clipped_negative_count":clipped_negative_count,"clipped_negative_total_mm":clipped_negative_total_mm,"selected_message_count":messages.iter().filter(|m|m.selected).count(),"ignored_message_count":messages.iter().filter(|m|!m.selected).count(),"duplicate_message_count":duplicate_count}),
+            processing: serde_json::to_value(ForecastProcessing {
+                normalization: request,
+                clipped_negative_count,
+                clipped_negative_total_mm,
+                selected_message_count: messages.iter().filter(|m| m.selected).count(),
+                ignored_message_count: messages.iter().filter(|m| !m.selected).count(),
+                duplicate_message_count: duplicate_count,
+            })
+            .map_err(|error| invalid(&error.to_string()))?,
         },
     };
     native.validate().map_err(|e| invalid(&e.to_string()))?;

@@ -3,12 +3,23 @@ use crate::store::{
 };
 use chrono::{DateTime, Duration, Utc};
 use chrono_tz::Tz;
+use serde::Serialize;
 use std::collections::BTreeSet;
 
 pub(crate) struct NormalizedImerg {
     pub(crate) series: GridSeries,
     pub(crate) sources: Vec<DatasetSource>,
     _source_artifacts: Vec<chua::acquisition::SourceArtifact>,
+}
+
+#[derive(Serialize)]
+struct ImergProcessing {
+    product: &'static str,
+    operation_timezone: &'static str,
+    half_hour_rate_units: &'static str,
+    hour_depth: &'static str,
+    missing: &'static str,
+    granule_sha256: Vec<(String, String)>,
 }
 
 pub(crate) fn normalize_native_imerg(
@@ -157,7 +168,15 @@ pub(crate) fn normalize_native_imerg(
         values: values.into_iter().map(|v| v.unwrap_or(f64::NAN)).collect(),
         provenance: Provenance {
             source_ids,
-            processing: serde_json::json!({"product":"GPM_3IMERGHHE.07","operation_timezone":zone.name(),"half_hour_rate_units":"mm/hr","hour_depth":"sum of both half-hour rates multiplied by 0.5 hours","missing":"missing if either half hour is missing at the cell","granule_sha256":checksums}),
+            processing: serde_json::to_value(ImergProcessing {
+                product: "GPM_3IMERGHHE.07",
+                operation_timezone: zone.name(),
+                half_hour_rate_units: "mm/hr",
+                hour_depth: "sum of both half-hour rates multiplied by 0.5 hours",
+                missing: "missing if either half hour is missing at the cell",
+                granule_sha256: checksums,
+            })
+            .map_err(|error| error.to_string())?,
         },
     };
     series.validate().map_err(|e| e.to_string())?;
