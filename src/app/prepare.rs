@@ -154,6 +154,25 @@ fn resolved_from_document(document: &PreparationDocument) -> crate::store::Resol
     result
 }
 
+fn inherit_workspace_edits(
+    document: &mut PreparationDocument,
+    replacements: &Option<Vec<ObservationReplacement>>,
+) {
+    if !document
+        .scenarios
+        .iter()
+        .any(|scenario| scenario.inputs.is_some())
+    {
+        return;
+    }
+    for scenario in &mut document.scenarios {
+        let inputs = scenario.inputs.get_or_insert_default();
+        if inputs.observed.is_none() && inputs.replacements.is_none() {
+            inputs.replacements = replacements.clone();
+        }
+    }
+}
+
 pub fn prepare_typed(
     request: TypedPreparationRequest,
 ) -> Result<PreparationReport, OperationError> {
@@ -188,6 +207,7 @@ pub(super) fn capture_workspace(
         request.document.observed.replacement_ids =
             values.iter().map(|v| v.replacement_id.clone()).collect();
     }
+    inherit_workspace_edits(&mut request.document, &request.replacements);
     let bytes = toml::to_string(&request.document)
         .map_err(|e| source_error(&request.output, e))?
         .into_bytes();
@@ -298,6 +318,7 @@ fn prepare_typed_internal(
         request.document.observed.replacement_ids =
             values.iter().map(|v| v.replacement_id.clone()).collect();
     }
+    inherit_workspace_edits(&mut request.document, &request.replacements);
     let bytes = toml::to_string(&request.document)
         .map_err(|e| OperationError::InvalidRequest {
             field: "request".into(),
@@ -421,14 +442,7 @@ fn capture_sources(
         .iter()
         .any(|s| s.inputs.is_some())
     {
-        return capture_independent(
-            stage,
-            workspace,
-            accepted,
-            replacements,
-            request_path,
-            control,
-        );
+        return capture_independent(stage, workspace, accepted, request_path, control);
     }
     control.check()?;
     let (inputs, offsets, observation_revision, registry_id, origin, source_replacements) = if matches!(
@@ -807,7 +821,6 @@ fn capture_independent(
     stage: &Path,
     workspace: &Path,
     accepted: &ValidatedRequest,
-    replacements: Option<Vec<ObservationReplacement>>,
     request_path: &Path,
     control: &super::OperationControl,
 ) -> Result<CapturedSources, OperationError> {
@@ -857,10 +870,7 @@ fn capture_independent(
             &child_root,
             workspace,
             &child,
-            overrides
-                .replacements
-                .clone()
-                .or_else(|| replacements.clone()),
+            overrides.replacements.clone(),
             request_path,
             Some(vec![crate::store::ResolvedScenario {
                 forecast: chosen.asset_id.clone(),

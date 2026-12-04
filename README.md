@@ -110,10 +110,10 @@ and [execution](docs/contracts/operations.md#run-from-a-workspace).
 The [architecture flow](docs/architecture.md#operational-data-flow) explains
 which module owns each stage.
 
-Set the routine run window and providers in the workspace’s `config.toml`.
+Set the routine run window and rainfall selection in the workspace’s `config.toml`.
 Select an existing Chua collection as described in the [rainfall
 contract](docs/contracts/acquisition.md). Run All reads selected inputs,
-registers the selected data and settings, executes MGB and publishes the results.
+records selectors and edits, retains model inputs, executes MGB and publishes results.
 
 ```sh
 cargo run -- operation run-all --workspace "$workspace"

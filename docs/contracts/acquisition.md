@@ -66,7 +66,7 @@ desktop observation edit controls use that same file. Until the first explicit
 save, existing current-layout database edits remain readable; saving an empty
 file explicitly clears them. There is one active writer, and runtime rainfall
 overrides do not change edit lookup. The CSV columns and edit
-semantics are defined in [observations](observations.md#manual-replacements).
+semantics are defined in [observations](observations.md#selection-reviews-and-preparation).
 Station IDs are `provider:station-code`, and series IDs are the Chua dataset IDs.
 The admitted run records the edit values. Typed/scenario inputs can also supply
 inline replacements; recipe replay uses its recorded instructions.

@@ -2319,3 +2319,109 @@ fn river_sites_capture_initial_and_closing_instants_and_replay_without_sources()
         time("2026-01-01T03:00:00")
     );
 }
+
+#[test]
+fn independent_sources_keep_their_selected_edits_and_inherited_sources_use_workspace_edits() {
+    use mgb_ops::store::{
+        ObservationReplacement, ReplacementKind, ScenarioDocument, ScenarioInputs,
+    };
+    fs::create_dir_all("runs").unwrap();
+    let temp = tempfile::tempdir_in("runs").unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut batch = fixture(&root);
+    let instruction = |id: &str, value| ObservationReplacement {
+        replacement_id: id.into(),
+        station_id: "s".into(),
+        variable: "rain".into(),
+        kind: ReplacementKind::Period,
+        start_at: time("2026-01-01T01:00:00"),
+        end_at: None,
+        value: Some(value),
+        reason: id.into(),
+    };
+    batch.replacements = vec![instruction("other-source", 2.)];
+    let other = root.join("other-observations");
+    ObservationStore::create(&other, "UTC")
+        .unwrap()
+        .write_batch(&batch)
+        .unwrap();
+    let mut document: mgb_ops::PreparationDocument =
+        toml::from_str(&fs::read_to_string(root.join("request.toml")).unwrap()).unwrap();
+    document.forecast_first_end = None;
+    document.forecast_last_end = None;
+    let mut observed = document.observed.clone();
+    observed.path = other;
+    observed.replacement_ids = vec!["other-source".into()];
+    document.scenarios = [
+        (
+            "inherited",
+            ScenarioInputs {
+                qc: Some(document.qc.clone()),
+                ..Default::default()
+            },
+        ),
+        (
+            "selected",
+            ScenarioInputs {
+                observed: Some(observed.clone()),
+                ..Default::default()
+            },
+        ),
+        (
+            "empty",
+            ScenarioInputs {
+                observed: Some(observed.clone()),
+                replacements: Some(vec![]),
+                ..Default::default()
+            },
+        ),
+        (
+            "inline",
+            ScenarioInputs {
+                observed: Some(observed),
+                replacements: Some(vec![instruction("inline", 3.)]),
+                ..Default::default()
+            },
+        ),
+    ]
+    .into_iter()
+    .map(|(id, inputs)| ScenarioDocument {
+        id: id.into(),
+        asset_id: None,
+        base: None,
+        edits: vec![],
+        inputs: Some(inputs),
+    })
+    .collect();
+    document.scenarios.insert(
+        0,
+        ScenarioDocument {
+            id: "plain".into(),
+            asset_id: None,
+            base: None,
+            edits: vec![],
+            inputs: None,
+        },
+    );
+    let report = mgb_ops::app::prepare_typed(mgb_ops::TypedPreparationRequest {
+        workspace: root.clone(),
+        invocation_dir: root.clone(),
+        output: root.join("prepared"),
+        document,
+        replacements: Some(vec![instruction("workspace", 0.25)]),
+    })
+    .unwrap();
+    for (id, value) in [
+        ("plain", 0.25),
+        ("inherited", 0.25),
+        ("selected", 2.),
+        ("empty", 1.),
+        ("inline", 3.),
+    ] {
+        let forcing = mgb_ops::store::read_basin_forcing(
+            &report.prepared.join("forcing").join(format!("{id}.nc")),
+        )
+        .unwrap();
+        assert_eq!(forcing.values, [value, value], "scenario {id}");
+    }
+}

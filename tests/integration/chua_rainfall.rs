@@ -75,6 +75,21 @@ fn native_station_shapes_align_offset_and_local_labels_and_keep_missing_zero() {
         batch.block.times = times.into_iter().map(str::to_owned).collect();
         let mut collection = Collection::create(&root).unwrap();
         collection.append(&batch.dataset, &batch.block).unwrap();
+        let outside = if matches!(batch.dataset.time_basis, TimeBasis::OffsetTimestamps) {
+            "2025-01-01T02:00:00Z"
+        } else {
+            "2024-12-31T23:00:00"
+        };
+        collection
+            .append(
+                &batch.dataset,
+                &chua::store::Block {
+                    times: vec![outside.into()],
+                    axes: vec![],
+                    values: vec![Some(-999.)],
+                },
+            )
+            .unwrap();
         let inputs = mgb_ops::store::read_chua_station_rainfall(
             &root,
             &[batch.dataset.id.clone()],
@@ -217,6 +232,29 @@ nearest_stations = 1
             .precipitation
     };
     assert_eq!(read(), [0., 2.]);
+    assert_eq!(
+        collection
+            .read(&batch.dataset.id, &chua::store::Selection::default())
+            .unwrap()
+            .values,
+        [Some(0.), Some(60.)]
+    );
+    let exported = mgb_ops::app::export_run(
+        Path::new(report["execution"]["run_root"].as_str().unwrap()),
+        None,
+        &root.join("bundle"),
+    );
+    assert!(exported.unwrap_err().contains("portable export"));
+    assert!(!root.join("bundle").exists());
+    let edits = mgb_ops::app::workspace_observation_edits(&root).unwrap();
+    mgb_ops::app::save_workspace_observation_edits(&root, vec![]).unwrap();
+    let unfilled =
+        OperationalRun::open_workspace(root.clone(), "2025-01-01T01:00:00Z".parse().unwrap())
+            .unwrap()
+            .run_all_report(&replacement(&root));
+    assert!(unfilled.error.is_some());
+    assert_eq!(read(), [0., 2.]);
+    mgb_ops::app::save_workspace_observation_edits(&root, edits).unwrap();
     let observations =
         mgb_ops::ObservationStore::open_read_only(&root.join("assets/registry.sqlite")).unwrap();
     assert!(observations.station_locations().unwrap().is_empty());
@@ -272,9 +310,27 @@ nearest_stations = 1
             collection: collection_root,
             datasets: vec![batch.dataset.id],
         }),
+        scenarios: Some(vec![
+            mgb_ops::app::RunScenario::parse("zero").unwrap(),
+            mgb_ops::app::RunScenario {
+                id: "other".into(),
+                base: mgb_ops::app::ScenarioBase::Zero,
+                edits: vec![],
+                inputs: Some(mgb_ops::store::ScenarioInputs {
+                    qc: Some(mgb_ops::PrecipitationQcPolicy::default()),
+                    ..Default::default()
+                }),
+            },
+        ]),
         ..Default::default()
     });
     let result = operation.run_all_report(&replacement(&root));
     assert!(result.error.is_none(), "{:?}", result.error);
     assert_eq!(read(), [4., 2.]);
+    assert_eq!(
+        mgb_ops::store::read_result_series(&root.join("cache/other/simulation.nc"))
+            .unwrap()
+            .precipitation,
+        [4., 2.]
+    );
 }
