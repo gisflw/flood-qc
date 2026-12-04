@@ -7,7 +7,7 @@ use syn::parse::Parser;
 use syn::visit::{self, Visit};
 use syn::{Attribute, Item, ItemUse, Path as SynPath, UseTree};
 
-const OWNERS: &[&str] = &["store", "adapters", "analysis", "model", "app"];
+const OWNERS: &[&str] = &["store", "analysis", "model", "app"];
 
 struct Gate {
     owner: String,
@@ -118,8 +118,7 @@ impl Gate {
             let allowed = target == self.owner
                 || self.owner == "interface"
                 || self.owner == "app"
-                || (target == "store"
-                    && ["model", "analysis", "adapters"].contains(&self.owner.as_str()));
+                || (target == "store" && ["model", "analysis"].contains(&self.owner.as_str()));
             if !allowed || (glob && target != self.owner) {
                 self.error(format!("forbidden edge {} -> {target}", self.owner));
             }
@@ -683,11 +682,9 @@ fn owned_sources_obey_graph() {
 #[test]
 fn graph_fixtures() {
     for (owner, target) in [
-        ("adapters", "store"),
         ("analysis", "store"),
         ("model", "store"),
         ("app", "store"),
-        ("app", "adapters"),
         ("app", "analysis"),
         ("app", "model"),
     ] {
@@ -696,40 +693,38 @@ fn graph_fixtures() {
     for (owner, target) in [
         ("store", "model"),
         ("model", "analysis"),
-        ("analysis", "adapters"),
-        ("adapters", "analysis"),
-        ("model", "adapters"),
-        ("adapters", "model"),
+        ("analysis", "model"),
+        ("model", "analysis"),
         ("model", "app"),
         ("app", "interface"),
     ] {
         assert!(!check(owner, &format!("use crate::{target}::Thing;")).is_empty());
     }
     for source in [
-        "#[crate::model::serde(default)] struct S;",
+        "#[crate::analysis::serde(default)] struct S;",
         "use crate::store::Thing; pub use self::Thing as Alias;",
-        "use crate::store::Thing; pub use crate::adapters::Thing as Alias;",
+        "use crate::store::Thing; pub use crate::analysis::Thing as Alias;",
         "#[doc = include_str!(\"outside.rs\")] struct S;",
         "use crate::store as inner; pub use self::inner::Thing;",
-        "mod model { use crate::model::Thing; } pub use self::model::Thing;",
+        "mod model { use crate::analysis::Thing; } pub use self::model::Thing;",
         "fn x() { println!(\"!\", include_str!(\"outside\")); }",
-        "use crate::{model::Thing as Alias};",
-        "mod x { use super::super::model::Thing; }",
+        "use crate::{analysis::Thing as Alias};",
+        "mod x { use super::super::analysis::Thing; }",
         "#[cfg(test)] mod x { use crate::app::Thing; }",
-        "use crate::model::*;",
+        "use crate::analysis::*;",
         "extern crate self as alias;",
         "include!(\"file.rs\");",
-        "custom_macro!(crate::model::x);",
+        "custom_macro!(crate::analysis::x);",
         "format!(\"{}\", include_str!(\"outside\"));",
-        "mod x { use self::super::super::model::Thing; }",
-        "#[serde(default = \"crate::model::default_value\")] struct S;",
+        "mod x { use self::super::super::analysis::Thing; }",
+        "#[serde(default = \"crate::analysis::default_value\")] struct S;",
         "pub use crate::store::Thing;",
-        "crate::model::println!(\"x\");",
-        "#[serde(with = \"model\")] struct S;",
-        "#[serde(skip_serializing_if = \"crate::model::hidden\")] struct S;",
+        "crate::analysis::println!(\"x\");",
+        "#[serde(with = \"analysis\")] struct S;",
+        "#[serde(skip_serializing_if = \"crate::analysis::hidden\")] struct S;",
         "#[path = \"outside.rs\"] use crate::store::Thing;",
     ] {
-        assert!(!check("adapters", source).is_empty(), "accepted {source}");
+        assert!(!check("model", source).is_empty(), "accepted {source}");
     }
     for source in [
         "mod inner { pub struct Thing; } pub use self::inner::Thing;",
@@ -740,9 +735,9 @@ fn graph_fixtures() {
         "mod x { use super::helper; }",
         "#[serde(default = \"crate::store::default_value\")] struct S;",
         "#[serde(skip_serializing_if = \"Option::is_none\")] struct S;",
-        "#[serde(default = \"crate::adapters::default_value\")] struct S;",
+        "#[serde(default = \"crate::model::default_value\")] struct S;",
     ] {
-        assert!(check("adapters", source).is_empty(), "rejected {source}");
+        assert!(check("model", source).is_empty(), "rejected {source}");
     }
     assert!(!root("#![doc(include = include_str!(\"outside.rs\"))] mod app;").is_empty());
     assert!(!root("#![doc = include_str!(\"outside.rs\")] mod app;").is_empty());

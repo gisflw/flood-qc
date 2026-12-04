@@ -1,6 +1,6 @@
 # Registered run inputs
 
-The workspace registers immutable versions of selected inputs and records their
+For imported canonical data, the workspace registers immutable versions of selected inputs and records their
 identities in a run manifest. Station metadata, corrections, offsets,
 flags, acquisition coverage and station-dataset references are stored in
 `assets/registry.sqlite` as revisions. Station samples reside in immutable
@@ -30,8 +30,21 @@ retain their original representations.
 Workspace TOML supplies routine defaults; the shared session owns current
 experiments and revision-checked job admission. Saving settings is explicit.
 A run records resolved settings and does not supply defaults to a later run.
-Historical rainfall explicitly selects stations or registered IMERG; see
-[acquisition](acquisition.md#registered-imerg).
+Historical rainfall selects Chua stations, imported canonical stations, or registered
+IMERG. [Collection inputs](acquisition.md) define the Chua selection and its limits.
+
+## Collection selection and replay
+
+Chua station rainfall stays in its existing collection. The run records absolute
+collection/dataset selectors, QC settings and ordered edit values. It has no Ops
+rainfall revision, raw sample registration or per-run rainfall snapshot. Recipe
+replay reopens the selection and reprocesses current collection values; retained
+recipes do not guarantee historical source identity. Retention still preserves
+necessary model files. Missing source data fails without replacing active results.
+
+Portable export of any recipe containing a Chua rainfall dependency is explicitly
+unsupported and fails. Ordinary `inputs execute` with a local run record remains
+available. Do not treat a collection selector as a self-contained bundle.
 
 ## Capture, export and replay
 

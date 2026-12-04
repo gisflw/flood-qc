@@ -11,6 +11,11 @@ These workflows are available in the shared Rust library, the CLI, and the optio
 
 ## Canonical data and review
 
+Provider acquisition and provider-payload normalization happen outside Ops.
+[Chua rainfall collections](acquisition.md) feed ordinary run preparation directly;
+the canonical import interfaces below remain available for independently prepared
+scientific inputs.
+
 - `mgb-ops workspace init --workspace /region` initializes the canonical assets. `observation import --assets /region/assets/registry.sqlite --input batch.json` accepts the serialized `ObservationBatch`. An identical row is a safe retry. Conflicting raw series or samples reject the batch. `observation inventory` accepts an array of `Station` records and updates metadata for existing provider and station identities.
 - Point and period edits target a station and variable. Selected instructions apply in order, with the last matching instruction winning. An explicit exclusion edit removes availability. Effective flow uses exact hourly labels and shows unchanged off-hour observations in series views.
 - `forecast import-canonical --workspace /region --source forecast.nc --provider ecmwf --model ifs --product fc --cycle 2026-07-20T00:00:00Z` registers a canonical native NetCDF grid in the workspace catalog. In desktop **Import**, enter the cycle as a local `YYYY-MM-DDTHH:MM:SS` value.

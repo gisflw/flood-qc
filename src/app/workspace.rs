@@ -54,7 +54,6 @@ impl std::fmt::Display for FindingStatus {
     }
 }
 
-use crate::store::ForecastProvider;
 use crate::store::PrecipitationQcPolicy;
 use serde::{Deserialize, Serialize, Serializer};
 use std::fs::{self, File};
@@ -113,8 +112,6 @@ pub struct WorkspaceConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<WorkspaceRun>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acquisition: Option<WorkspaceAcquisition>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precipitation_interpolation: Option<super::InterpolationDocument>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precipitation_exclude: Option<PrecipitationQcPolicy>,
@@ -169,31 +166,6 @@ impl Default for WorkspaceRun {
             forecast_days: 5,
             timestep_hours: 1,
             historical_rainfall: Default::default(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct WorkspaceAcquisition {
-    pub observation_providers: Vec<String>,
-    pub forecast_providers: Vec<ForecastProvider>,
-    pub request_days: u32,
-    pub fetch_window_days: u32,
-    pub timeout_seconds: u64,
-    pub lookback_cycles: u32,
-    pub buffer_fraction: f64,
-}
-impl Default for WorkspaceAcquisition {
-    fn default() -> Self {
-        Self {
-            observation_providers: Vec::new(),
-            forecast_providers: Vec::new(),
-            request_days: 90,
-            fetch_window_days: 30,
-            timeout_seconds: 15,
-            lookback_cycles: 4,
-            buffer_fraction: 2.0,
         }
     }
 }
@@ -270,16 +242,6 @@ mini_layers = "source/geometry.gpkg"
 # Defaults
 # input_dir = "model/input"
 # omp_threads = 4
-
-[acquisition]
-# Defaults
-# observation_providers = []
-# forecast_providers = []
-# request_days = 90
-# fetch_window_days = 30
-# timeout_seconds = 15
-# lookback_cycles = 4
-# buffer_fraction = 2.0
 
 [precipitation_interpolation]
 # Defaults
@@ -740,7 +702,6 @@ pub(super) fn operational_document(
     }
     let engine = config.engine.clone().unwrap_or_default();
     let spatial = config.spatial.clone().unwrap_or_default();
-    let acquisition = config.acquisition.clone().unwrap_or_default();
     let database = observation_assets(workspace);
     let input_dir = PathBuf::from(engine.input_dir.unwrap_or_else(|| "model/input".into()));
     let local = reference.naive_local();
@@ -754,10 +715,15 @@ pub(super) fn operational_document(
         .checked_add_signed(chrono::Duration::days(run.forecast_days.into()))
         .ok_or("forecast end is out of range")?;
     let label = |value: chrono::NaiveDateTime| value.format("%Y-%m-%dT%H:%M:%S").to_string();
-    let mut providers = acquisition.observation_providers;
+    let mut providers = Vec::new();
     let mut levels = Vec::new();
     let mut replacements = Vec::new();
-    if resolve_sources {
+    if resolve_sources
+        && !matches!(
+            run.historical_rainfall,
+            crate::store::HistoricalRainfall::ChuaStations { .. }
+        )
+    {
         let observations =
             crate::store::ObservationStore::open_read_only(&database).map_err(|e| e.to_string())?;
         let stations = observations

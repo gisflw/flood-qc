@@ -96,7 +96,6 @@ pub fn capture_run_inputs(
 ) -> Result<InputSetManifest, OperationError> {
     let workspace = operation.workspace();
     let _lock = super::operation::lock_workspace(workspace)?;
-    operation.acquire_locked(control)?;
     let reference = super::request::timestamp("reference_time", operation.reference())
         .map_err(|e| fail(workspace, e))?;
     let id = crate::store::allocate_run_id(workspace, reference, operation.time_zone())
@@ -259,128 +258,133 @@ fn bind_recipe(
             .map_err(|e| fail(inputs, e))?,
     )
     .map_err(|e| fail(inputs, e))?;
-    let own = super::observation_assets(workspace);
-    let own_id = crate::store::ObservationStore::open_read_only(&own)
-        .and_then(|s| s.registry_id())
-        .map_err(|e| fail(&own, e))?;
-    if recipe.observation_registry_id.as_deref() != Some(own_id.as_str()) {
-        let snapshot = inputs.join("sources/observations.sqlite");
-        let source = if snapshot.is_file() {
-            snapshot
-        } else {
-            recipe.document.observed.path.clone()
-        };
-        let revision = recipe
-            .document
-            .observed
-            .revision
-            .ok_or_else(|| fail(inputs, "missing pinned observation revision"))?;
-        let store = crate::store::ObservationStore::open_revision(&source, revision)
-            .map_err(|e| fail(&source, e))?;
-        let origin = store.registry_id().map_err(|e| fail(&source, e))?;
-        if recipe.observation_registry_id.as_deref() != Some(origin.as_str()) {
-            return Err(fail(&source, "portable observation identity disagrees"));
-        }
-        let timeline = super::request::axis(
-            super::request::timestamp(
-                "historical_first_end",
-                &recipe.document.historical_first_end,
-            )
-            .map_err(|e| fail(inputs, e))?,
-            super::request::timestamp(
-                "closing_time",
-                recipe
-                    .document
-                    .forecast_last_end
-                    .as_deref()
-                    .unwrap_or(&recipe.document.historical_last_end),
-            )
-            .map_err(|e| fail(inputs, e))?,
-            &recipe.document.time_zone,
-            "historical",
-        )
-        .map_err(|e| fail(inputs, e))?;
-        let selection = crate::store::ObservationSelection {
-            provider_codes: Vec::new(),
-            station_ids: recipe
-                .selected_stations
-                .iter()
-                .map(|s| s.station_id.clone())
-                .collect(),
-        };
-        let (mut data, offsets) = if selection.station_ids.is_empty() {
-            (crate::store::ObservationInputs::default(), Vec::new())
-        } else {
-            store
-                .read_selection_with_stations(
-                    &selection,
-                    &timeline,
-                    &[],
-                    &recipe.selected_station_ids,
+    if !matches!(
+        recipe.document.observed.historical_rainfall,
+        crate::store::HistoricalRainfall::ChuaStations { .. }
+    ) {
+        let own = super::observation_assets(workspace);
+        let own_id = crate::store::ObservationStore::open_read_only(&own)
+            .and_then(|s| s.registry_id())
+            .map_err(|e| fail(&own, e))?;
+        if recipe.observation_registry_id.as_deref() != Some(own_id.as_str()) {
+            let snapshot = inputs.join("sources/observations.sqlite");
+            let source = if snapshot.is_file() {
+                snapshot
+            } else {
+                recipe.document.observed.path.clone()
+            };
+            let revision = recipe
+                .document
+                .observed
+                .revision
+                .ok_or_else(|| fail(inputs, "missing pinned observation revision"))?;
+            let store = crate::store::ObservationStore::open_revision(&source, revision)
+                .map_err(|e| fail(&source, e))?;
+            let origin = store.registry_id().map_err(|e| fail(&source, e))?;
+            if recipe.observation_registry_id.as_deref() != Some(origin.as_str()) {
+                return Err(fail(&source, "portable observation identity disagrees"));
+            }
+            let timeline = super::request::axis(
+                super::request::timestamp(
+                    "historical_first_end",
+                    &recipe.document.historical_first_end,
                 )
+                .map_err(|e| fail(inputs, e))?,
+                super::request::timestamp(
+                    "closing_time",
+                    recipe
+                        .document
+                        .forecast_last_end
+                        .as_deref()
+                        .unwrap_or(&recipe.document.historical_last_end),
+                )
+                .map_err(|e| fail(inputs, e))?,
+                &recipe.document.time_zone,
+                "historical",
+            )
+            .map_err(|e| fail(inputs, e))?;
+            let selection = crate::store::ObservationSelection {
+                provider_codes: Vec::new(),
+                station_ids: recipe
+                    .selected_stations
+                    .iter()
+                    .map(|s| s.station_id.clone())
+                    .collect(),
+            };
+            let (mut data, offsets) = if selection.station_ids.is_empty() {
+                (crate::store::ObservationInputs::default(), Vec::new())
+            } else {
+                store
+                    .read_selection_with_stations(
+                        &selection,
+                        &timeline,
+                        &[],
+                        &recipe.selected_station_ids,
+                    )
+                    .map_err(|e| fail(&source, e))?
+            };
+            data.series.retain(|s| recipe.selected_series.contains(s));
+            data.samples
+                .retain(|s| data.series.iter().any(|v| v.series_id == s.series_id));
+            if data.stations != recipe.selected_stations || offsets != recipe.offsets {
+                return Err(fail(
+                    &source,
+                    "portable station selection disagrees with recipe",
+                ));
+            }
+            let series = recipe
+                .selected_series
+                .iter()
+                .filter(|s| s.variable == "rain")
+                .map(|s| s.series_id.clone())
+                .collect::<Vec<_>>();
+            let flags = store
+                .read_precipitation_flags(&series, &timeline)
+                .map_err(|e| fail(&source, e))?;
+            let provenance = store
+                .acquisition_provenance()
                 .map_err(|e| fail(&source, e))?
-        };
-        data.series.retain(|s| recipe.selected_series.contains(s));
-        data.samples
-            .retain(|s| data.series.iter().any(|v| v.series_id == s.series_id));
-        if data.stations != recipe.selected_stations || offsets != recipe.offsets {
-            return Err(fail(
-                &source,
-                "portable station selection disagrees with recipe",
-            ));
+                .into_iter()
+                .filter(|s| selection.station_ids.contains(&s.station_id))
+                .collect::<Vec<_>>();
+            let mut target =
+                crate::store::ObservationStore::open_writable(&own).map_err(|e| fail(&own, e))?;
+            let revision = target
+                .register_canonical_batch(
+                    &crate::store::ObservationBatch {
+                        stations: data.stations,
+                        series: data.series,
+                        samples: data.samples.clone(),
+                        offsets,
+                        replacements: Vec::new(),
+                    },
+                    &provenance,
+                )
+                .map_err(|e| fail(&own, e))?;
+            let (_, revision) = target
+                .replace_precipitation_flags_for_revision(
+                    revision,
+                    &series,
+                    &timeline,
+                    &flags,
+                    &data.samples,
+                )
+                .map_err(|e| fail(&own, e))?;
+            if recipe.observed_origin.is_none() {
+                recipe.observed_origin = Some(crate::store::ObservationOrigin {
+                    registry_id: origin,
+                    revision: recipe
+                        .document
+                        .observed
+                        .revision
+                        .ok_or_else(|| fail(inputs, "missing revision"))?,
+                });
+            }
+            recipe.document.observed.revision = Some(revision);
+            recipe.observation_registry_id = Some(own_id);
         }
-        let series = recipe
-            .selected_series
-            .iter()
-            .filter(|s| s.variable == "rain")
-            .map(|s| s.series_id.clone())
-            .collect::<Vec<_>>();
-        let flags = store
-            .read_precipitation_flags(&series, &timeline)
-            .map_err(|e| fail(&source, e))?;
-        let provenance = store
-            .acquisition_provenance()
-            .map_err(|e| fail(&source, e))?
-            .into_iter()
-            .filter(|s| selection.station_ids.contains(&s.station_id))
-            .collect::<Vec<_>>();
-        let mut target =
-            crate::store::ObservationStore::open_writable(&own).map_err(|e| fail(&own, e))?;
-        let revision = target
-            .register_canonical_batch(
-                &crate::store::ObservationBatch {
-                    stations: data.stations,
-                    series: data.series,
-                    samples: data.samples.clone(),
-                    offsets,
-                    replacements: Vec::new(),
-                },
-                &provenance,
-            )
-            .map_err(|e| fail(&own, e))?;
-        let (_, revision) = target
-            .replace_precipitation_flags_for_revision(
-                revision,
-                &series,
-                &timeline,
-                &flags,
-                &data.samples,
-            )
-            .map_err(|e| fail(&own, e))?;
-        if recipe.observed_origin.is_none() {
-            recipe.observed_origin = Some(crate::store::ObservationOrigin {
-                registry_id: origin,
-                revision: recipe
-                    .document
-                    .observed
-                    .revision
-                    .ok_or_else(|| fail(inputs, "missing revision"))?,
-            });
-        }
-        recipe.document.observed.revision = Some(revision);
-        recipe.observation_registry_id = Some(own_id);
+        recipe.document.observed.path = own;
     }
-    recipe.document.observed.path = own;
     let mut document = recipe.document.clone();
     document.forecasts.catalog = inputs.join("sources/forecasts/registry.sqlite");
     document.engine.executable = engine.into();

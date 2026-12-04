@@ -2,8 +2,8 @@ use super::{layout::Form, text};
 use chrono::{TimeZone, Timelike};
 use eframe::egui;
 use mgb_ops::app::{
-    AcquisitionReport, ForecastAdjustment, ForecastPreview, OperationalRun, OperationalRunReport,
-    RunScenario, RunSetupRevision, ScenarioBase, Session, WorkspaceConfig, WorkspaceJob,
+    ForecastAdjustment, ForecastPreview, OperationalRun, OperationalRunReport, RunScenario,
+    RunSetupRevision, ScenarioBase, Session, WorkspaceConfig, WorkspaceJob,
 };
 use mgb_ops::store::HistoricalRainfall;
 use std::{
@@ -107,7 +107,6 @@ pub struct Runners {
     pub cleanup_failed: bool,
     pub saved: bool,
     progress: Option<mgb_ops::app::OperationProgress>,
-    acquisition: Option<Box<AcquisitionReport>>,
     window: Option<[String; 4]>,
     assets: Vec<String>,
     imerg_assets: Option<Vec<String>>,
@@ -118,6 +117,9 @@ pub struct Runners {
     pending_replacement: Option<(Action, String)>,
     replacement: Option<mgb_ops::store::CacheReplacement>,
     captured_input: Option<String>,
+    chua_selection: Option<(PathBuf, Vec<String>)>,
+    chua_path: String,
+    chua_datasets: String,
 }
 
 impl Runners {
@@ -177,12 +179,6 @@ impl Runners {
         match self.status.as_str() {
             "Working" => text(pt, "Working", "Em andamento"),
             "Completed" => text(pt, "Completed", "Concluído"),
-            "Acquisition cancelled" => text(pt, "Acquisition cancelled", "Aquisição cancelada"),
-            "Acquisition completed with findings" => text(
-                pt,
-                "Acquisition completed with findings",
-                "Aquisição concluída com ocorrências",
-            ),
             message => message.into(),
         }
     }
@@ -262,15 +258,6 @@ impl Runners {
         self.cleanup_failed = false;
         self.progress = None;
         self.logs.clear();
-        if matches!(
-            action,
-            Action::Run
-                | Action::Workflow(
-                    super::workflows::Task::Acquire(..) | super::workflows::Task::ImportAnaCsv(..)
-                )
-        ) {
-            self.acquisition = None;
-        }
         let worker = thread::spawn(move || {
             let workspace = session.workspace();
             let result = (|| -> Result<Outcome, String> {
@@ -333,7 +320,7 @@ impl Runners {
                         workspace,
                     )?)),
                     Action::RegisterImerg(source) => {
-                        let ids = mgb_ops::app::register_imerg_acquisition(workspace, &[source])?;
+                        let ids = vec![mgb_ops::app::register_workspace_imerg(workspace, &source)?];
                         let choices = mgb_ops::app::imerg_choices(workspace)?;
                         Ok(Outcome::ImergRegistered { ids, choices })
                     }
@@ -479,22 +466,8 @@ impl Runners {
                 self.preview_step = 0;
                 None
             }
-            Ok(Outcome::Workflow(super::workflows::Output::Acquisition(report))) => {
-                self.window = None;
-                self.status = if report.cancelled {
-                    "Acquisition cancelled"
-                } else if report.is_complete() {
-                    "Completed"
-                } else {
-                    "Acquisition completed with findings"
-                }
-                .into();
-                self.acquisition = Some(report);
-                None
-            }
             Ok(Outcome::Run(report)) => {
                 self.window = None;
-                self.acquisition = report.acquisition.map(Box::new);
                 if let Some(error) = report.error {
                     self.status = error.to_string();
                     self.cleanup_failed = self.status.to_lowercase().contains("cleanup");
@@ -643,7 +616,7 @@ impl Runners {
             if ui
                 .add(
                     egui::DragValue::new(&mut days)
-                        .range(1..=u32::MAX)
+                        .range(0..=u32::MAX)
                         .prefix(text(pt, "Forecast days ", "Dias previstos ")),
                 )
                 .changed()
@@ -681,6 +654,60 @@ impl Runners {
                 parameters.historical_rainfall = Some(rainfall.clone());
             }
         });
+        if ui
+            .selectable_label(
+                matches!(rainfall, HistoricalRainfall::ChuaStations { .. }),
+                "Chua",
+            )
+            .clicked()
+            && !matches!(rainfall, HistoricalRainfall::ChuaStations { .. })
+        {
+            rainfall = HistoricalRainfall::ChuaStations {
+                collection: PathBuf::new(),
+                datasets: Vec::new(),
+            };
+            parameters.historical_rainfall = Some(rainfall.clone());
+        }
+        if let HistoricalRainfall::ChuaStations {
+            collection,
+            datasets,
+        } = &mut rainfall
+        {
+            let selection = Some((collection.clone(), datasets.clone()));
+            if self.chua_selection != selection {
+                self.chua_path = collection.to_string_lossy().into_owned();
+                self.chua_datasets = datasets.join("\n");
+                self.chua_selection = selection;
+            }
+            ui.label(text(pt, "Collection directory", "Diretório da coleção"));
+            ui.text_edit_singleline(&mut self.chua_path);
+            ui.label(text(
+                pt,
+                "Rainfall dataset IDs (one per line)",
+                "IDs dos dados de chuva (um por linha)",
+            ));
+            ui.text_edit_multiline(&mut self.chua_datasets);
+            ui.label(text(pt, "Hourly mm totals; labels are interval ends. Replay reads current collection values.", "Totais horários em mm; rótulos indicam o fim do intervalo. Reprocessamento lê os valores atuais da coleção."));
+            if ui
+                .button(text(
+                    pt,
+                    "Apply rainfall selection",
+                    "Aplicar seleção de chuva",
+                ))
+                .clicked()
+            {
+                *collection = self.chua_path.trim().into();
+                *datasets = self
+                    .chua_datasets
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                self.chua_selection = Some((collection.clone(), datasets.clone()));
+                parameters.historical_rainfall = Some(rainfall.clone());
+            }
+        }
         let mut imerg_changed = false;
         let mut imerg_action = None;
         if let HistoricalRainfall::Imerg { object_ids } = &mut rainfall {
@@ -1014,7 +1041,6 @@ impl Runners {
             .or_else(|| self.progress.clone())
         {
             ui.label(match progress.stage {
-                mgb_ops::app::OperationStage::Acquisition => text(pt, "Acquisition", "Aquisição"),
                 mgb_ops::app::OperationStage::Preparation => text(pt, "Preparation", "Preparação"),
                 mgb_ops::app::OperationStage::Scenarios => text(pt, "Scenarios", "Cenários"),
                 mgb_ops::app::OperationStage::Finalization => {
@@ -1043,9 +1069,6 @@ impl Runners {
             active.cancel();
         }
         ui.label(self.localized_status(pt));
-        if let Some(report) = &self.acquisition {
-            show_acquisition(ui, pt, report);
-        }
         super::section(ui, text(pt, "Logs", "Registros"), |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.add(egui::Label::new(egui::RichText::new(&self.logs).monospace()).wrap());
@@ -1054,70 +1077,6 @@ impl Runners {
     }
 }
 
-fn show_acquisition(ui: &mut egui::Ui, pt: bool, report: &AcquisitionReport) {
-    if let Some(ana) = &report.ana {
-        if let Some(error) = &ana.error {
-            ui.label(error);
-        }
-        for station in &ana.stations {
-            let status = if station.error.is_some() {
-                text(pt, "Failed", "Falhou")
-            } else if station.normalized_rows == 0 {
-                text(pt, "No new data", "Sem dados novos")
-            } else {
-                format!(
-                    "{} · {}",
-                    station.changed_samples,
-                    text(pt, "samples changed", "amostras alteradas")
-                )
-            };
-            ui.collapsing(format!("ANA {} · {status}", station.station_code), |ui| {
-                if let Some(error) = &station.error {
-                    ui.label(error);
-                }
-                if station.canonical_revision.is_some() {
-                    ui.label(text(
-                        pt,
-                        "Observations are available for review and simulation.",
-                        "As observações estão disponíveis para revisão e simulação.",
-                    ));
-                }
-            });
-        }
-    }
-    for forecast in &report.forecasts {
-        let provider = match forecast.provider {
-            mgb_ops::store::ForecastProvider::Ecmwf => "ECMWF",
-            mgb_ops::store::ForecastProvider::Noaa => "NOAA",
-        };
-        ui.collapsing(
-            format!(
-                "{provider} · {}",
-                if forecast.error.is_some() {
-                    text(pt, "Failed", "Falhou")
-                } else if forecast.reused {
-                    text(pt, "Reused", "Reutilizado")
-                } else {
-                    text(pt, "Registered", "Registrado")
-                }
-            ),
-            |ui| {
-                if let Some(error) = &forecast.error {
-                    ui.label(error);
-                }
-                if let Some(cycle) = forecast.valid_from {
-                    ui.label(cycle.format("%Y-%m-%d %H:%M").to_string());
-                }
-                if let Some(id) = &forecast.asset_id {
-                    ui.label(id);
-                }
-                for path in [&forecast.native_artifact].into_iter().flatten() {
-                    ui.label(path.display().to_string());
-                }
-            },
-        );
-    }
-}
 fn read_logs(root: &Path, depth: usize, out: &mut String) {
     if depth > 3 {
         return;

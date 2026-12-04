@@ -1,15 +1,14 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::acquisition::AcquisitionDocument;
 use super::operation::{lock_workspace, lock_workspace_job, run_captured_locked};
 use super::prepare::{TypedPreparationRequest, prepare_workspace};
 use super::{
-    AcquisitionReport, CalibrationDocument, ExecutionReport, ForcingDocument, HotStartDocument,
-    OperationControl, OperationError, PreparationDocument, RoutingMode, ScenarioDocument,
+    CalibrationDocument, ExecutionReport, ForcingDocument, HotStartDocument, OperationControl,
+    OperationError, PreparationDocument, RoutingMode, ScenarioDocument,
 };
 use crate::store::{ForecastAssetChoice, ForecastCatalog};
 
@@ -20,7 +19,7 @@ pub struct RunParameters {
     pub lookback_days: Option<u32>,
     pub forecast_days: Option<u32>,
     pub historical_rainfall: Option<crate::store::HistoricalRainfall>,
-    /// None selects zero and the latest usable raw cycle of each product.
+    /// None selects the zero-future-rainfall scenario.
     pub scenarios: Option<Vec<RunScenario>>,
     pub forcing: Option<ForcingDocument>,
     pub calibration: Option<CalibrationDocument>,
@@ -104,7 +103,9 @@ impl RunScenario {
         }
         match &self.base {
             ScenarioBase::Forecast { forecast } => {
-                Selector::parse(forecast)?;
+                if !super::series::valid_id(forecast) {
+                    return Err("Select a canonical forecast asset ID".into());
+                }
             }
             ScenarioBase::Scenario { id } if id.is_empty() => {
                 return Err("Empty base scenario ID".into());
@@ -118,75 +119,12 @@ impl RunScenario {
     }
 }
 
-struct Selector<'a> {
-    provider: &'a str,
-    product: Option<(&'a str, &'a str)>,
-    cycle: Option<String>,
-}
-
-impl<'a> Selector<'a> {
-    fn parse(value: &'a str) -> Result<Self, String> {
-        let (product, cycle) = value
-            .split_once('@')
-            .map_or((value, None), |(name, cycle)| (name, Some(cycle)));
-        let parts: Vec<_> = product.split('/').collect();
-        if parts.iter().any(|part| {
-            part.is_empty()
-                || !part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte))
-        }) {
-            return Err("Use provider[/model/product][@UTC-cycle]".into());
-        }
-        let (provider, product) = match parts.as_slice() {
-            [provider] => (*provider, None),
-            [provider, model, product] => (*provider, Some((*model, *product))),
-            _ => return Err("Use provider[/model/product][@UTC-cycle]".into()),
-        };
-        let cycle = cycle
-            .map(|cycle| {
-                DateTime::parse_from_rfc3339(cycle)
-                    .map(|time| time.to_utc().to_rfc3339_opts(SecondsFormat::Secs, true))
-                    .map_err(|error| format!("Invalid forecast cycle: {error}"))
-            })
-            .transpose()?;
-        Ok(Self {
-            provider,
-            product,
-            cycle,
-        })
-    }
-
-    fn matches(&self, asset: &ForecastAssetChoice) -> bool {
-        asset.provider == self.provider
-            && self
-                .product
-                .is_none_or(|(model, product)| asset.model == model && asset.product == product)
-            && self
-                .cycle
-                .as_ref()
-                .is_none_or(|cycle| *cycle == asset.cycle_utc)
-    }
-}
-
-fn product_key(asset: &ForecastAssetChoice) -> (&str, &str, &str) {
-    (&asset.provider, &asset.model, &asset.product)
-}
-
-fn forecast_label(asset: &ForecastAssetChoice) -> String {
-    format!(
-        "{}/{}/{}@{}",
-        asset.provider, asset.model, asset.product, asset.cycle_utc
-    )
-}
-
 pub struct ForecastPreview {
     pub raw: Vec<crate::store::GridFrame>,
     pub corrected: Vec<crate::store::GridFrame>,
 }
 #[derive(Debug, Serialize)]
 pub struct OperationalRunReport {
-    pub acquisition: Option<AcquisitionReport>,
     pub execution: Option<ExecutionReport>,
     pub error: Option<OperationError>,
 }
@@ -418,35 +356,13 @@ impl OperationalRun {
             .covering_assets(&catalog, &document)?
             .iter()
             .filter(|asset| catalog.check_native_available(&asset.asset_id).is_ok())
-            .map(forecast_label)
+            .map(|asset| asset.asset_id.clone())
             .filter(|label| seen.insert(label.clone()))
             .collect())
     }
 
     pub fn default_scenarios(&self) -> Result<Vec<RunScenario>, String> {
-        let mut chosen = vec![RunScenario::parse("zero")?];
-        let mut seen = HashSet::new();
-        for label in self.available_forecasts()? {
-            let (product, _) = label
-                .split_once('@')
-                .expect("forecast labels contain a cycle");
-            if seen.insert(product.to_owned()) {
-                let mut scenario = RunScenario::parse(&label)?;
-                scenario.id = product
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                            c
-                        } else {
-                            '-'
-                        }
-                    })
-                    .take(64)
-                    .collect();
-                chosen.push(scenario);
-            }
-        }
-        Ok(chosen)
+        Ok(vec![RunScenario::parse("zero")?])
     }
 
     pub fn scenarios(&self) -> Result<Vec<RunScenario>, String> {
@@ -465,21 +381,15 @@ impl OperationalRun {
         assets: &'a [ForecastAssetChoice],
         catalog: &ForecastCatalog,
     ) -> Result<&'a ForecastAssetChoice, String> {
-        let selector = Selector::parse(forecast)?;
-        let mut candidates = assets.iter().filter(|asset| {
-            selector.matches(asset) && catalog.check_native_available(&asset.asset_id).is_ok()
-        });
-        let asset = candidates
-            .next()
-            .ok_or_else(|| format!("{forecast}: no usable cycle covers the operation window"))?;
-        for other in candidates {
-            if product_key(asset) != product_key(other) {
-                return Err(format!(
-                    "{forecast}: ambiguous forecast; select a provider, model, product and cycle"
-                ));
-            }
-        }
-        Ok(asset)
+        assets
+            .iter()
+            .find(|asset| {
+                asset.asset_id == forecast
+                    && catalog.check_native_available(&asset.asset_id).is_ok()
+            })
+            .ok_or_else(|| {
+                format!("{forecast}: no usable canonical forecast covers the operation window")
+            })
     }
 
     fn resolve(&self) -> Result<(PreparationDocument, ResolvedScenarios), String> {
@@ -512,7 +422,7 @@ impl OperationalRun {
                     let asset = self.find_asset(forecast, &assets, catalog.as_ref().unwrap())?;
                     (
                         Some(asset.asset_id.clone()),
-                        Some(forecast_label(asset)),
+                        Some(asset.asset_id.clone()),
                         None,
                     )
                 }
@@ -538,16 +448,6 @@ impl OperationalRun {
             });
         }
         Ok((self.document(documents, true)?, resolved))
-    }
-
-    pub fn acquires_inputs(&self) -> bool {
-        self.settings
-            .acquisition
-            .as_ref()
-            .is_some_and(|acquisition| {
-                !acquisition.observation_providers.is_empty()
-                    || !acquisition.forecast_providers.is_empty()
-            })
     }
 
     pub fn check_parameters(&self) -> Result<(), String> {
@@ -577,17 +477,15 @@ impl OperationalRun {
         if let Err(error) = self.check_parameters() {
             return vec![error];
         }
-        let result = if self.acquires_inputs() {
-            AcquisitionDocument::from_workspace(&self.settings)
-                .and_then(|_| self.document(Vec::new(), false).map(|_| ()))
-        } else {
-            self.resolve().and_then(|(document, _)| {
+        self.resolve()
+            .and_then(|(document, _)| {
                 super::request::validate_document(document, Vec::new())
                     .map(|_| ())
                     .map_err(|e| e.to_string())
             })
-        };
-        result.err().into_iter().collect()
+            .err()
+            .into_iter()
+            .collect()
     }
 
     fn cached_preview_grid(
@@ -759,7 +657,9 @@ impl OperationalRun {
                 invocation_dir,
                 output,
                 document,
-                replacements: None,
+                replacements: Some(
+                    super::edits::run_replacements(&self.workspace).map_err(invalid)?,
+                ),
             },
             scenarios,
             control,
@@ -773,13 +673,22 @@ impl OperationalRun {
         control: &OperationControl,
     ) -> Result<super::PreparationReport, OperationError> {
         let (document, scenarios) = self.resolve().map_err(invalid)?;
+        super::workspace::initialize_assets(
+            &self.workspace,
+            self.time_zone()
+                .parse()
+                .map_err(|e: chrono_tz::ParseError| invalid(e.to_string()))?,
+        )
+        .map_err(invalid)?;
         super::prepare::capture_workspace(
             TypedPreparationRequest {
                 workspace: self.workspace.clone(),
                 invocation_dir,
                 output,
                 document,
-                replacements: None,
+                replacements: Some(
+                    super::edits::run_replacements(&self.workspace).map_err(invalid)?,
+                ),
             },
             scenarios,
             control,
@@ -787,63 +696,32 @@ impl OperationalRun {
     }
 
     pub fn run_all_report(&self, control: &OperationControl) -> OperationalRunReport {
-        let mut acquisition = None;
         match self
             .at_admission(Utc::now())
             .map_err(invalid)
             .and_then(|operation| {
                 lock_workspace(&operation.workspace)
-                    .and_then(|lock| operation.run_locked(control, &lock, &mut acquisition))
+                    .and_then(|lock| operation.run_locked(control, &lock))
             }) {
             Ok(execution) => OperationalRunReport {
-                acquisition,
                 execution: Some(execution),
                 error: None,
             },
             Err(error) => OperationalRunReport {
-                acquisition,
                 execution: None,
                 error: Some(error),
             },
         }
     }
 
-    pub(super) fn acquire_locked(
-        &self,
-        control: &OperationControl,
-    ) -> Result<Option<AcquisitionReport>, OperationError> {
-        control.check()?;
-        self.check_parameters().map_err(invalid)?;
-        if !self.acquires_inputs() {
-            return Ok(None);
-        }
-        let acquisition = AcquisitionDocument::from_workspace(&self.settings).map_err(invalid)?;
-        let reference = super::workspace::reference(
-            self.settings.run.as_ref().unwrap(),
-            Some(self.reference()),
-            self.opened_at,
-        )
-        .map_err(invalid)?;
-        super::workspace::initialize_assets(&self.workspace, reference.timezone())
-            .map_err(invalid)?;
-        let acquired = acquisition
-            .acquire_locked(&self.workspace, reference, None, control)
-            .map_err(invalid)?;
-        control.check()?;
-        if let Some(message) = acquired.ana.as_ref().and_then(|ana| ana.error.as_ref()) {
-            return Err(invalid(message.clone()));
-        }
-        Ok(Some(acquired))
-    }
-
     pub(super) fn run_locked(
         &self,
         control: &OperationControl,
         lock: &std::fs::File,
-        report: &mut Option<AcquisitionReport>,
     ) -> Result<ExecutionReport, OperationError> {
         control.validate_replacement(&self.workspace)?;
-        *report = self.acquire_locked(control)?;
+        control.check()?;
+        self.check_parameters().map_err(invalid)?;
         let engine = self
             .document(Vec::new(), false)
             .map_err(invalid)?

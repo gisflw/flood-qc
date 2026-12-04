@@ -1,5 +1,5 @@
-use crate::adapters::{normalize_station_code, read_reference_csvs};
 use crate::store::{LevelReference, ObservationStore};
+use crate::store::{normalize_station_code, read_reference_csvs};
 use serde::Serialize;
 use std::{
     collections::{BTreeSet, HashMap},

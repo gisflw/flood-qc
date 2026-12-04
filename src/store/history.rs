@@ -179,6 +179,12 @@ fn validate_observations(workspace: &Path, recipe: &super::ExecutionRecipe) -> R
     if recipe.observation_registry_id.is_none() && !recipe.scenario_inputs.is_empty() {
         return Ok(());
     }
+    if matches!(
+        recipe.document.observed.historical_rainfall,
+        super::HistoricalRainfall::ChuaStations { .. }
+    ) {
+        return Ok(());
+    }
     let observations = super::ObservationStore::open_revision(
         &workspace.join("assets/registry.sqlite"),
         recipe

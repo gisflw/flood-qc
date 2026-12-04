@@ -1,5 +1,12 @@
 # Canonical observations and observed forcing
 
+This document describes imported canonical observation storage and analysis. The
+[Chua rainfall route](acquisition.md#chua-station-rainfall) reads source collections
+directly and bypasses canonical rainfall registration, revisions and snapshots.
+Workspace edits are saved in `observation-edits.toml` for all rainfall choices; explicit
+registered requests may select database replacement IDs. Run recipes retain
+ordered edit values and replay evaluates QC again against current source values.
+
 Workspaces index observations and station metadata in `assets/registry.sqlite`.
 Immutable station samples reside in adjacent `assets/objects/observed/*.nc` files.
 Standalone observation APIs accept an explicit registry database and use
@@ -68,7 +75,7 @@ otherwise specified.
 | Station offset | `station_id`, `mini_id` (positive i64), `offset_m` (finite f64) |
 | Level reference | `station_id`, `kind`, optional `date`, `level_cm` (finite f64 retaining source precision) |
 | Inventory variable | `station_id`, `variable` |
-| ANA coverage | `station_id`, requested `rain`, `flow`, `level`, `day`; partial coverage also records `through_utc`; see [request selection](acquisition.md#inventory-and-request-selection) |
+| ANA coverage | `station_id`, requested `rain`, `flow`, `level`, `day`; partial coverage also records `through_utc`; see historical request provenance |
 | Precipitation flag | `series_id`, `observed_at`, `reason` |
 
 | Variable | Canonical value | Interval |
@@ -167,8 +174,8 @@ It returns selected inputs, offsets and preparation values. It does not launch
 MGB or finalize a reusable preparation directory. Integrated preparation and
 execution are separate capabilities.
 
-Linux behavior is tested. The [ANA acquisition contract](acquisition.md#ana-observations)
-defines provider conversion and raw-series revisions. Windows and hydrological
+Linux behavior is tested. Provider acquisition belongs outside Ops;
+[Chua rainfall selection](acquisition.md) reads collections directly. Windows and hydrological
 validity remain unverified.
 
 ## Station reference levels

@@ -3,7 +3,7 @@ use std::path::Path;
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 
-use crate::store::{ObservationReplacement, ObservationStore, ReplacementKind};
+use crate::store::{ObservationReplacement, ReplacementKind};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,10 +72,7 @@ pub fn save_workspace_observation_edits(
     let workspace = workspace
         .canonicalize()
         .map_err(|error| error.to_string())?;
-    let path = super::observation_assets(&workspace);
-    let _lock =
-        super::operation::lock_workspace_job(&workspace).map_err(|error| error.to_string())?;
-    let mut store = ObservationStore::open_writable(&path).map_err(|error| error.to_string())?;
+    let _lock = super::operation::lock_workspace_job(&workspace).map_err(|e| e.to_string())?;
     let rows: Vec<_> = rows
         .into_iter()
         .enumerate()
@@ -91,21 +88,15 @@ pub fn save_workspace_observation_edits(
         })
         .collect();
     let count = rows.len();
-    store
-        .replace_replacements(rows)
-        .map_err(|error| error.to_string())?;
+    for row in &rows {
+        crate::store::validate_replacement(row).map_err(|e| e.to_string())?;
+    }
+    crate::store::write_draft(&workspace.join("observation-edits.toml"), &Edits { rows })?;
     Ok(count)
 }
 
 pub fn workspace_observation_edits(workspace: &Path) -> Result<Vec<ObservationEdit>, String> {
-    let path = super::observation_assets(workspace);
-    let store = ObservationStore::open_read_only(&path).map_err(|error| error.to_string())?;
-    let ids = store
-        .replacement_choices()
-        .map_err(|error| error.to_string())?;
-    let rows = store
-        .load_replacements(&ids)
-        .map_err(|error| error.to_string())?
+    let rows = run_replacements(workspace)?
         .into_iter()
         .map(|row| ObservationEdit {
             station_id: row.station_id,
@@ -126,4 +117,26 @@ pub fn export_workspace_edits(workspace: &Path, output: &Path) -> Result<usize, 
         OBSERVATION_HEADERS,
         workspace_observation_edits(workspace)?,
     )
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Edits {
+    rows: Vec<ObservationReplacement>,
+}
+
+pub(super) fn run_replacements(workspace: &Path) -> Result<Vec<ObservationReplacement>, String> {
+    let path = workspace.join("observation-edits.toml");
+    if path.exists() {
+        return crate::store::read_draft(&path).map(|edits: Edits| edits.rows);
+    }
+    // Existing current-layout workspace edits remain readable until the operator
+    // explicitly saves the file, including an empty instruction list.
+    let path = super::observation_assets(workspace);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let store = crate::store::ObservationStore::open_read_only(&path).map_err(|e| e.to_string())?;
+    let ids = store.replacement_choices().map_err(|e| e.to_string())?;
+    store.load_replacements(&ids).map_err(|e| e.to_string())
 }

@@ -1118,6 +1118,12 @@ fn snapshot_observations(
     if recipe.observation_registry_id.is_none() && !recipe.scenario_inputs.is_empty() {
         return Ok(());
     }
+    if matches!(
+        recipe.document.observed.historical_rainfall,
+        super::HistoricalRainfall::ChuaStations { .. }
+    ) {
+        return Err("portable export of Chua rainfall selections is not supported; recipe replay requires the original collection".into());
+    }
     let target = destination.join("sources/observations.sqlite");
     fs::create_dir_all(target.parent().ok_or("missing snapshot parent")?)
         .map_err(|e| e.to_string())?;

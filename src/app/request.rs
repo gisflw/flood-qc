@@ -473,6 +473,35 @@ pub(super) fn validate_document(
             "select at least one provider or station",
         ));
     }
+    if let HistoricalRainfall::ChuaStations {
+        collection,
+        datasets,
+    } = &document.observed.historical_rainfall
+    {
+        identifiers("observed.historical_rainfall.datasets", datasets)?;
+        if collection.as_os_str().is_empty() || datasets.is_empty() {
+            return Err(invalid(
+                "observed.historical_rainfall",
+                "select a Chua collection and rainfall datasets",
+            ));
+        }
+        if !document.observed.provider_codes.is_empty()
+            || !document.observed.station_ids.is_empty()
+            || !document.observed.series_ids.is_empty()
+            || !document.observed.replacement_ids.is_empty()
+            || document.observed.revision.is_some()
+            || !document.levels.station_ids.is_empty()
+            || document
+                .forcing
+                .as_ref()
+                .is_some_and(|f| !f.mappings.is_empty())
+        {
+            return Err(invalid(
+                "observed",
+                "Chua station rainfall uses dataset selectors and run edits; hydraulic observation/reference selections are not supported in this slice",
+            ));
+        }
+    }
     if let HistoricalRainfall::Imerg { object_ids } = &document.observed.historical_rainfall {
         identifiers("observed.historical_rainfall.object_ids", object_ids)?;
         if object_ids.iter().any(|id| {
@@ -598,12 +627,23 @@ pub(super) fn resolve_request(
         return validate_document(representative, accepted.request_bytes);
     }
     let document = &mut accepted.document;
-    resolve_file(
-        workspace,
-        "observed.path",
-        &mut document.observed.path,
-        false,
-    )?;
+    if let HistoricalRainfall::ChuaStations { collection, .. } =
+        &mut document.observed.historical_rainfall
+    {
+        resolve_file(
+            workspace,
+            "observed.historical_rainfall.collection",
+            collection,
+            true,
+        )?;
+    } else {
+        resolve_file(
+            workspace,
+            "observed.path",
+            &mut document.observed.path,
+            false,
+        )?;
+    }
     resolve_file(
         workspace,
         "geometry.mini_gtp",

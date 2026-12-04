@@ -347,8 +347,6 @@ pub struct AutomationStageStatus {
     pub artifacts: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub acquisition_findings: Vec<String>,
     pub error: Option<String>,
 }
 
@@ -468,7 +466,6 @@ fn execute_step(
     step_dir: &Path,
     control: &OperationControl,
     lock: &File,
-    acquisition: &mut Option<super::AcquisitionReport>,
 ) -> Result<StepOutput, OperationError> {
     let configured = if let Some(decision) = step.replacement {
         control
@@ -508,9 +505,7 @@ fn execute_step(
         AutomationStepKind::Prepare => run()?
             .prepare_locked(workspace.into(), step_dir.join("prepared"), control)
             .map(|report| StepOutput::Preparation(report.prepared)),
-        AutomationStepKind::RunAll => run()?
-            .run_locked(control, lock, acquisition)
-            .map(StepOutput::Run),
+        AutomationStepKind::RunAll => run()?.run_locked(control, lock).map(StepOutput::Run),
         AutomationStepKind::Execute => execute_locked(
             workspace,
             step.prepared
@@ -539,7 +534,6 @@ fn begin_stage(
         state: AutomationState::Running,
         artifacts: Vec::new(),
         run_id: None,
-        acquisition_findings: Vec::new(),
         error: None,
     });
     write_automation_document(path, status)
@@ -783,28 +777,8 @@ impl Runner<'_> {
                 );
             }
             let control = self.control.begin();
-            let mut acquisition = None;
-            let result = execute_step(
-                self.workspace,
-                step,
-                reference,
-                &step_dir,
-                &control,
-                lock,
-                &mut acquisition,
-            );
+            let result = execute_step(self.workspace, step, reference, &step_dir, &control, lock);
             self.control.end();
-            if let Some(acquisition) = acquisition
-                && let Some(stage) = status.stages.last_mut()
-            {
-                stage
-                    .acquisition_findings
-                    .extend(acquisition.forecasts.into_iter().filter_map(|forecast| {
-                        forecast
-                            .error
-                            .map(|error| format!("{:?}: {error}", forecast.provider))
-                    }));
-            }
             let artifact = match result {
                 Ok(StepOutput::Preparation(prepared)) => {
                     finish_stage(
@@ -1114,7 +1088,6 @@ kind = "prepare"
                 state: AutomationState::Running,
                 artifacts: Vec::new(),
                 run_id: None,
-                acquisition_findings: Vec::new(),
                 error: None,
             }],
             error: None,

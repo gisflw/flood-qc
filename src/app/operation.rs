@@ -21,7 +21,6 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationStage {
-    Acquisition,
     Preparation,
     Scenarios,
     Finalization,
@@ -53,7 +52,6 @@ pub enum OperationLogStream {
 #[derive(Debug)]
 pub enum OperationEvent {
     Stage(OperationStage),
-    Download(super::acquisition::DownloadEvent),
     Selection {
         reference_time: String,
         time_zone: String,
@@ -87,7 +85,6 @@ pub struct OperationControl {
     progress: Arc<Mutex<Option<OperationProgress>>>,
     committed: Arc<Mutex<bool>>,
     observer: Option<Observer>,
-    force_acquisition: bool,
     replacement: Option<crate::store::CacheReplacement>,
 }
 
@@ -112,13 +109,6 @@ impl OperationControl {
         self
     }
 
-    pub fn with_force_acquisition(mut self, force: bool) -> Self {
-        self.force_acquisition = force;
-        self
-    }
-    pub(super) fn force_acquisition(&self) -> bool {
-        self.force_acquisition
-    }
     pub fn cancel(&self) {
         let committed = self.committed.lock().unwrap_or_else(|e| e.into_inner());
         if !*committed {
@@ -170,16 +160,6 @@ impl OperationControl {
             self.emit(|| OperationEvent::Stage(stage));
         }
     }
-    pub(super) fn acquisition_progress(&self, detail: String, completed: usize, total: usize) {
-        *self.progress.lock().unwrap_or_else(|e| e.into_inner()) = Some(OperationProgress {
-            stage: OperationStage::Acquisition,
-            scenario: None,
-            fraction: (total > 0).then(|| completed as f64 / total as f64),
-            detail: Some(detail),
-            attempt: None,
-            scenarios: Vec::new(),
-        });
-    }
     fn scenario_state(&self, id: &str, state: &str) {
         {
             let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
@@ -207,10 +187,6 @@ impl OperationControl {
         if let Some(observer) = &self.observer {
             (observer.0)(event());
         }
-    }
-
-    pub(super) fn download(&self, event: impl FnOnce() -> super::acquisition::DownloadEvent) {
-        self.emit(|| OperationEvent::Download(event()));
     }
 
     pub(super) fn selection(&self, document: &crate::store::PreparationDocument) {
@@ -560,6 +536,18 @@ fn validate_recipe(
         {
             return Err(format!("scenario {} forcing mismatch", scenario.id));
         }
+    }
+    if matches!(
+        document.observed.historical_rainfall,
+        super::HistoricalRainfall::ChuaStations { .. }
+    ) {
+        if recipe.observation_registry_id.is_some() || document.observed.revision.is_some() {
+            return Err("Chua rainfall must not select an Ops observation revision".into());
+        }
+        for replacement in &recipe.replacement_values {
+            crate::store::validate_replacement(replacement).map_err(|e| e.to_string())?;
+        }
+        return Ok(document);
     }
     let mut historical = first.timeline.clone();
     historical.bounds.truncate(recipe.historical_count);

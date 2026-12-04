@@ -154,6 +154,25 @@ fn resolved_from_document(document: &PreparationDocument) -> crate::store::Resol
     result
 }
 
+fn inherit_workspace_edits(
+    document: &mut PreparationDocument,
+    replacements: &Option<Vec<ObservationReplacement>>,
+) {
+    if !document
+        .scenarios
+        .iter()
+        .any(|scenario| scenario.inputs.is_some())
+    {
+        return;
+    }
+    for scenario in &mut document.scenarios {
+        let inputs = scenario.inputs.get_or_insert_default();
+        if inputs.observed.is_none() && inputs.replacements.is_none() {
+            inputs.replacements = replacements.clone();
+        }
+    }
+}
+
 pub fn prepare_typed(
     request: TypedPreparationRequest,
 ) -> Result<PreparationReport, OperationError> {
@@ -179,10 +198,16 @@ pub(super) fn capture_workspace(
             "resolved scenario membership differs",
         ));
     }
-    if let Some(values) = &request.replacements {
+    if let Some(values) = &request.replacements
+        && !matches!(
+            request.document.observed.historical_rainfall,
+            super::HistoricalRainfall::ChuaStations { .. }
+        )
+    {
         request.document.observed.replacement_ids =
             values.iter().map(|v| v.replacement_id.clone()).collect();
     }
+    inherit_workspace_edits(&mut request.document, &request.replacements);
     let bytes = toml::to_string(&request.document)
         .map_err(|e| source_error(&request.output, e))?
         .into_bytes();
@@ -284,10 +309,16 @@ fn prepare_typed_internal(
             message: "resolved scenario membership differs".into(),
         });
     }
-    if let Some(values) = &request.replacements {
+    if let Some(values) = &request.replacements
+        && !matches!(
+            request.document.observed.historical_rainfall,
+            super::HistoricalRainfall::ChuaStations { .. }
+        )
+    {
         request.document.observed.replacement_ids =
             values.iter().map(|v| v.replacement_id.clone()).collect();
     }
+    inherit_workspace_edits(&mut request.document, &request.replacements);
     let bytes = toml::to_string(&request.document)
         .map_err(|e| OperationError::InvalidRequest {
             field: "request".into(),
@@ -414,213 +445,230 @@ fn capture_sources(
         return capture_independent(stage, workspace, accepted, request_path, control);
     }
     control.check()?;
-    let selection = ObservationSelection {
-        provider_codes: doc.observed.provider_codes.clone(),
-        station_ids: doc.observed.station_ids.clone(),
-    };
-    let mut observation_revision = match doc.observed.revision {
-        Some(revision) => revision,
-        None => ObservationStore::open_read_only(&doc.observed.path)
-            .and_then(|db| db.revision())
-            .map_err(|e| source_error(&doc.observed.path, e))?,
-    };
-    let store = ObservationStore::open_revision(&doc.observed.path, observation_revision)
-        .map_err(|e| source_error(&doc.observed.path, e))?;
-    let extra_stations = super::additional::extra_stations(&store, doc)
-        .map_err(|e| source_error(&doc.observed.path, e))?;
-    let (mut inputs, offsets) = if selection.provider_codes.is_empty()
-        && selection.station_ids.is_empty()
-        && extra_stations.is_empty()
-        && matches!(
-            doc.observed.historical_rainfall,
-            super::HistoricalRainfall::Imerg { .. }
-        ) {
-        (ObservationInputs::default(), Vec::new())
+    let (inputs, offsets, observation_revision, registry_id, origin, source_replacements) = if matches!(
+        doc.observed.historical_rainfall,
+        super::HistoricalRainfall::ChuaStations { .. }
+    ) {
+        let mut inputs = read_chua_rainfall(accepted)?;
+        inputs.replacements = replacements.clone().unwrap_or_default();
+        (inputs, Vec::new(), None, None, None, Vec::new())
     } else {
-        store
-            .read_selection_with_stations(
-                &selection,
-                &super::additional::observation_axis(accepted),
-                if replacements.is_some() {
-                    &[]
-                } else {
-                    &doc.observed.replacement_ids
-                },
-                &extra_stations,
-            )
-            .map_err(|e| source_error(&doc.observed.path, e))?
-    };
-    let source_replacements = inputs.replacements.clone();
-    if let Some(values) = replacements {
-        inputs.replacements = values;
-    }
-    let selected = select_observation_series(
-        &inputs
-            .series
-            .iter()
-            .filter(|series| {
-                inputs.stations.iter().any(|station| {
-                    station.station_id == series.station_id
-                        && (selection.provider_codes.contains(&station.provider_code)
-                            || selection.station_ids.contains(&station.station_id))
-                })
-            })
-            .cloned()
-            .collect::<Vec<_>>(),
-        &doc.observed.series_ids,
-    )
-    .map_err(|e| source_error(&doc.observed.path, e))?;
-    if selected.is_empty()
-        && matches!(
-            doc.observed.historical_rainfall,
-            super::HistoricalRainfall::Stations
-        )
-    {
-        return Err(source_error(
-            &doc.observed.path,
-            "selection has no rainfall series",
-        ));
-    }
-    inputs.series.retain(|series| {
-        series.variable != "rain"
-            || selected
-                .iter()
-                .any(|chosen| chosen.series_id == series.series_id)
-    });
-    inputs.samples.retain(|sample| {
-        inputs
-            .series
-            .iter()
-            .any(|series| series.series_id == sample.series_id)
-    });
-    if let Some(forcing) = &doc.forcing {
-        for (source, name) in [
-            (&forcing.reservoir_schedules, "reservoir-schedules.toml"),
-            (&forcing.wind_observations, "wind-observations.toml"),
-        ] {
-            if let Some(source) = source {
-                let target = stage.join("sources").join(name);
-                copy_staged_tree(source, &target).map_err(|e| source_error(source, e))?;
-            }
-        }
-    }
-    let selected_ids: Vec<_> = selected.iter().map(|s| s.series_id.clone()).collect();
-    let mut precipitation_flags = store
-        .read_precipitation_flags(&selected_ids, &accepted.historical)
-        .map_err(|e| source_error(&doc.observed.path, e))?;
-    let workspace_selection = doc.observed.path == super::observation_assets(workspace);
-    if workspace_selection
-        && doc.observed.revision.is_none()
-        && matches!(
-            doc.observed.historical_rainfall,
-            super::HistoricalRainfall::Stations
-        )
-    {
-        precipitation_flags.clear();
-        let raw: Vec<_> = inputs
-            .samples
-            .iter()
-            .filter_map(|sample| {
-                let series = selected.iter().find(|s| s.series_id == sample.series_id)?;
-                let value = match sample.value {
-                    Some(crate::store::ObservationValue::RainMm(value)) => Some(value),
-                    _ => None,
-                };
-                Some(crate::analysis::SelectedObservation {
-                    station_id: series.station_id.clone(),
-                    series_id: series.series_id.clone(),
-                    observed_at: sample.observed_at,
-                    longitude: None,
-                    latitude: None,
-                    value,
-                })
-            })
-            .collect();
-        let found = crate::analysis::detect_suspect_precipitation(&raw, &accepted.qc)
+        let selection = ObservationSelection {
+            provider_codes: doc.observed.provider_codes.clone(),
+            station_ids: doc.observed.station_ids.clone(),
+        };
+        let mut observation_revision = match doc.observed.revision {
+            Some(revision) => revision,
+            None => ObservationStore::open_read_only(&doc.observed.path)
+                .and_then(|db| db.revision())
+                .map_err(|e| source_error(&doc.observed.path, e))?,
+        };
+        let store = ObservationStore::open_revision(&doc.observed.path, observation_revision)
             .map_err(|e| source_error(&doc.observed.path, e))?;
-        for finding in found {
-            if let Some(series) = selected.iter().find(|s| s.station_id == finding.station_id) {
-                precipitation_flags.push((
-                    series.series_id.clone(),
-                    finding.observed_at,
-                    finding.match_type,
-                ));
+        let extra_stations = super::additional::extra_stations(&store, doc)
+            .map_err(|e| source_error(&doc.observed.path, e))?;
+        let (mut inputs, offsets) = if selection.provider_codes.is_empty()
+            && selection.station_ids.is_empty()
+            && extra_stations.is_empty()
+            && matches!(
+                doc.observed.historical_rainfall,
+                super::HistoricalRainfall::Imerg { .. }
+            ) {
+            (ObservationInputs::default(), Vec::new())
+        } else {
+            store
+                .read_selection_with_stations(
+                    &selection,
+                    &super::additional::observation_axis(accepted),
+                    if replacements.is_some() {
+                        &[]
+                    } else {
+                        &doc.observed.replacement_ids
+                    },
+                    &extra_stations,
+                )
+                .map_err(|e| source_error(&doc.observed.path, e))?
+        };
+        let source_replacements = inputs.replacements.clone();
+        if let Some(values) = replacements {
+            inputs.replacements = values;
+        }
+        let selected = select_observation_series(
+            &inputs
+                .series
+                .iter()
+                .filter(|series| {
+                    inputs.stations.iter().any(|station| {
+                        station.station_id == series.station_id
+                            && (selection.provider_codes.contains(&station.provider_code)
+                                || selection.station_ids.contains(&station.station_id))
+                    })
+                })
+                .cloned()
+                .collect::<Vec<_>>(),
+            &doc.observed.series_ids,
+        )
+        .map_err(|e| source_error(&doc.observed.path, e))?;
+        if selected.is_empty()
+            && matches!(
+                doc.observed.historical_rainfall,
+                super::HistoricalRainfall::Stations
+            )
+        {
+            return Err(source_error(
+                &doc.observed.path,
+                "selection has no rainfall series",
+            ));
+        }
+        inputs.series.retain(|series| {
+            series.variable != "rain"
+                || selected
+                    .iter()
+                    .any(|chosen| chosen.series_id == series.series_id)
+        });
+        inputs.samples.retain(|sample| {
+            inputs
+                .series
+                .iter()
+                .any(|series| series.series_id == sample.series_id)
+        });
+        if let Some(forcing) = &doc.forcing {
+            for (source, name) in [
+                (&forcing.reservoir_schedules, "reservoir-schedules.toml"),
+                (&forcing.wind_observations, "wind-observations.toml"),
+            ] {
+                if let Some(source) = source {
+                    let target = stage.join("sources").join(name);
+                    copy_staged_tree(source, &target).map_err(|e| source_error(source, e))?;
+                }
             }
         }
         let selected_ids: Vec<_> = selected.iter().map(|s| s.series_id.clone()).collect();
-        let (excluded, revision) = ObservationStore::open_writable(&doc.observed.path)
-            .and_then(|mut db| {
-                db.replace_precipitation_flags_for_revision(
-                    observation_revision,
-                    &selected_ids,
-                    &accepted.historical,
-                    &precipitation_flags,
-                    &inputs.samples,
-                )
-            })
+        let mut precipitation_flags = store
+            .read_precipitation_flags(&selected_ids, &accepted.historical)
             .map_err(|e| source_error(&doc.observed.path, e))?;
-        inputs.excluded_rain = excluded;
-        observation_revision = revision;
-    }
-    for offset in &offsets {
-        if !geometry.mini_ids.contains(&offset.mini_id) {
-            return Err(source_error(
-                &doc.observed.path,
-                "offset references unknown basin",
-            ));
-        }
-    }
-    let origin = (!workspace_selection).then(|| crate::store::ObservationOrigin {
-        registry_id: store
-            .registry_id()
-            .expect("registry identity was validated"),
-        revision: observation_revision,
-    });
-    let mut registry_id = store
-        .registry_id()
-        .map_err(|error| source_error(&doc.observed.path, error))?;
-    if !workspace_selection {
-        super::workspace::initialize_assets(
-            workspace,
-            accepted
-                .document
-                .time_zone
-                .parse()
-                .map_err(|error| source_error(stage, error))?,
-        )
-        .map_err(|error| source_error(workspace, error))?;
-        let target = super::observation_assets(workspace);
-        let mut registered = ObservationStore::open_writable(&target)
-            .map_err(|error| source_error(&target, error))?;
-        observation_revision = registered
-            .register_canonical_batch(
-                &crate::store::ObservationBatch {
-                    stations: inputs.stations.clone(),
-                    series: inputs.series.clone(),
-                    samples: inputs.samples.clone(),
-                    replacements: Vec::new(),
-                    offsets: offsets.clone(),
-                },
-                &[],
+        let workspace_selection = doc.observed.path == super::observation_assets(workspace);
+        if workspace_selection
+            && doc.observed.revision.is_none()
+            && matches!(
+                doc.observed.historical_rainfall,
+                super::HistoricalRainfall::Stations
             )
-            .map_err(|error| source_error(&target, error))?;
-        if !precipitation_flags.is_empty() {
-            let (excluded, revision) = registered
-                .replace_precipitation_flags_for_revision(
-                    observation_revision,
-                    &selected_ids,
-                    &accepted.historical,
-                    &precipitation_flags,
-                    &inputs.samples,
-                )
-                .map_err(|error| source_error(&target, error))?;
+        {
+            precipitation_flags.clear();
+            let raw: Vec<_> = inputs
+                .samples
+                .iter()
+                .filter_map(|sample| {
+                    let series = selected.iter().find(|s| s.series_id == sample.series_id)?;
+                    let value = match sample.value {
+                        Some(crate::store::ObservationValue::RainMm(value)) => Some(value),
+                        _ => None,
+                    };
+                    Some(crate::analysis::SelectedObservation {
+                        station_id: series.station_id.clone(),
+                        series_id: series.series_id.clone(),
+                        observed_at: sample.observed_at,
+                        longitude: None,
+                        latitude: None,
+                        value,
+                    })
+                })
+                .collect();
+            let found = crate::analysis::detect_suspect_precipitation(&raw, &accepted.qc)
+                .map_err(|e| source_error(&doc.observed.path, e))?;
+            for finding in found {
+                if let Some(series) = selected.iter().find(|s| s.station_id == finding.station_id) {
+                    precipitation_flags.push((
+                        series.series_id.clone(),
+                        finding.observed_at,
+                        finding.match_type,
+                    ));
+                }
+            }
+            let selected_ids: Vec<_> = selected.iter().map(|s| s.series_id.clone()).collect();
+            let (excluded, revision) = ObservationStore::open_writable(&doc.observed.path)
+                .and_then(|mut db| {
+                    db.replace_precipitation_flags_for_revision(
+                        observation_revision,
+                        &selected_ids,
+                        &accepted.historical,
+                        &precipitation_flags,
+                        &inputs.samples,
+                    )
+                })
+                .map_err(|e| source_error(&doc.observed.path, e))?;
             inputs.excluded_rain = excluded;
             observation_revision = revision;
         }
-        registry_id = registered
+        for offset in &offsets {
+            if !geometry.mini_ids.contains(&offset.mini_id) {
+                return Err(source_error(
+                    &doc.observed.path,
+                    "offset references unknown basin",
+                ));
+            }
+        }
+        let origin = (!workspace_selection).then(|| crate::store::ObservationOrigin {
+            registry_id: store
+                .registry_id()
+                .expect("registry identity was validated"),
+            revision: observation_revision,
+        });
+        let mut registry_id = store
             .registry_id()
-            .map_err(|error| source_error(&target, error))?;
-    }
+            .map_err(|error| source_error(&doc.observed.path, error))?;
+        if !workspace_selection {
+            super::workspace::initialize_assets(
+                workspace,
+                accepted
+                    .document
+                    .time_zone
+                    .parse()
+                    .map_err(|error| source_error(stage, error))?,
+            )
+            .map_err(|error| source_error(workspace, error))?;
+            let target = super::observation_assets(workspace);
+            let mut registered = ObservationStore::open_writable(&target)
+                .map_err(|error| source_error(&target, error))?;
+            observation_revision = registered
+                .register_canonical_batch(
+                    &crate::store::ObservationBatch {
+                        stations: inputs.stations.clone(),
+                        series: inputs.series.clone(),
+                        samples: inputs.samples.clone(),
+                        replacements: Vec::new(),
+                        offsets: offsets.clone(),
+                    },
+                    &[],
+                )
+                .map_err(|error| source_error(&target, error))?;
+            if !precipitation_flags.is_empty() {
+                let (excluded, revision) = registered
+                    .replace_precipitation_flags_for_revision(
+                        observation_revision,
+                        &selected_ids,
+                        &accepted.historical,
+                        &precipitation_flags,
+                        &inputs.samples,
+                    )
+                    .map_err(|error| source_error(&target, error))?;
+                inputs.excluded_rain = excluded;
+                observation_revision = revision;
+            }
+            registry_id = registered
+                .registry_id()
+                .map_err(|error| source_error(&target, error))?;
+        }
+        (
+            inputs,
+            offsets,
+            Some(observation_revision),
+            Some(registry_id),
+            origin,
+            source_replacements,
+        )
+    };
     control.check()?;
     let selections: Vec<_> = doc
         .scenarios
@@ -730,7 +778,7 @@ fn capture_sources(
     }
     let imerg = capture_imerg(workspace, stage, accepted)?;
     let mut document = doc.clone();
-    document.observed.revision = Some(observation_revision);
+    document.observed.revision = observation_revision;
     document.observed.path = super::observation_assets(workspace);
     let (engine_sha256, engine_size) =
         digest_file(&doc.engine.executable).map_err(|e| source_error(&doc.engine.executable, e))?;
@@ -742,7 +790,7 @@ fn capture_sources(
     };
     let recipe = ExecutionRecipe {
         scenario_inputs: std::collections::BTreeMap::new(),
-        observation_registry_id: Some(registry_id),
+        observation_registry_id: registry_id,
         engine_identity: engine_reference,
         registered_inputs: Vec::new(),
         observed_origin: origin,
@@ -1165,7 +1213,7 @@ pub(super) fn materialize_input_root(
     workspace: &Path,
     root: &Path,
     document: PreparationDocument,
-    recipe: ExecutionRecipe,
+    mut recipe: ExecutionRecipe,
     control: &super::OperationControl,
 ) -> Result<PreparationReport, OperationError> {
     let bytes = toml::to_string(&document)
@@ -1193,45 +1241,53 @@ pub(super) fn materialize_input_root(
     let doc = &accepted.document;
     let geometry = crate::model::read_basin_geometry(&doc.geometry.mini_gtp)
         .map_err(|e| source_error(&doc.geometry.mini_gtp, e))?;
-    let store = match doc.observed.revision {
-        Some(revision) => ObservationStore::open_revision(&doc.observed.path, revision),
-        None => ObservationStore::open_read_only(&doc.observed.path),
-    }
-    .map_err(|e| source_error(&doc.observed.path, e))?;
-    if let Some(identity) = &recipe.observation_registry_id
-        && store
-            .registry_id()
-            .map_err(|e| source_error(&doc.observed.path, e))?
-            != *identity
-    {
-        return Err(source_error(
-            &doc.observed.path,
-            "observation registry identity differs from pinned inputs",
-        ));
-    }
-    let selection = ObservationSelection {
-        provider_codes: doc.observed.provider_codes.clone(),
-        station_ids: doc.observed.station_ids.clone(),
-    };
-    let extra_stations = super::additional::extra_stations(&store, doc)
-        .map_err(|e| source_error(&doc.observed.path, e))?;
-    let (mut inputs, _) = if selection.provider_codes.is_empty()
-        && selection.station_ids.is_empty()
-        && extra_stations.is_empty()
-        && matches!(
-            doc.observed.historical_rainfall,
-            super::HistoricalRainfall::Imerg { .. }
-        ) {
-        (ObservationInputs::default(), Vec::new())
+    let mut inputs = if matches!(
+        doc.observed.historical_rainfall,
+        super::HistoricalRainfall::ChuaStations { .. }
+    ) {
+        read_chua_rainfall(&accepted)?
     } else {
-        store
-            .read_selection_with_stations(
-                &selection,
-                &super::additional::observation_axis(&accepted),
-                &[],
-                &extra_stations,
-            )
-            .map_err(|e| source_error(&doc.observed.path, e))?
+        let store = match doc.observed.revision {
+            Some(revision) => ObservationStore::open_revision(&doc.observed.path, revision),
+            None => ObservationStore::open_read_only(&doc.observed.path),
+        }
+        .map_err(|e| source_error(&doc.observed.path, e))?;
+        if let Some(identity) = &recipe.observation_registry_id
+            && store
+                .registry_id()
+                .map_err(|e| source_error(&doc.observed.path, e))?
+                != *identity
+        {
+            return Err(source_error(
+                &doc.observed.path,
+                "observation registry identity differs from pinned inputs",
+            ));
+        }
+        let selection = ObservationSelection {
+            provider_codes: doc.observed.provider_codes.clone(),
+            station_ids: doc.observed.station_ids.clone(),
+        };
+        let extra_stations = super::additional::extra_stations(&store, doc)
+            .map_err(|e| source_error(&doc.observed.path, e))?;
+        let (inputs, _) = if selection.provider_codes.is_empty()
+            && selection.station_ids.is_empty()
+            && extra_stations.is_empty()
+            && matches!(
+                doc.observed.historical_rainfall,
+                super::HistoricalRainfall::Imerg { .. }
+            ) {
+            (ObservationInputs::default(), Vec::new())
+        } else {
+            store
+                .read_selection_with_stations(
+                    &selection,
+                    &super::additional::observation_axis(&accepted),
+                    &[],
+                    &extra_stations,
+                )
+                .map_err(|e| source_error(&doc.observed.path, e))?
+        };
+        inputs
     };
     inputs.replacements = recipe.replacement_values.clone();
     let selected = recipe.selected_series.clone();
@@ -1260,6 +1316,13 @@ pub(super) fn materialize_input_root(
                 );
             }
         }
+    }
+    if matches!(
+        doc.observed.historical_rainfall,
+        super::HistoricalRainfall::ChuaStations { .. }
+    ) {
+        recipe.selected_series = inputs.series.clone();
+        recipe.selected_stations = inputs.stations.clone();
     }
     let captured = CapturedSources {
         children: Vec::new(),
@@ -1482,4 +1545,55 @@ fn read_imerg_members(
         crate::analysis::forecast_working_grid(&native, &accepted.historical, &accepted.grid)
             .map_err(|e| source_error(root, e))?;
     Ok(Some(working))
+}
+
+fn read_chua_rainfall(accepted: &ValidatedRequest) -> Result<ObservationInputs, OperationError> {
+    let super::HistoricalRainfall::ChuaStations {
+        collection,
+        datasets,
+    } = &accepted.document.observed.historical_rainfall
+    else {
+        return Err(source_error(
+            Path::new("rainfall"),
+            "expected a Chua station selection",
+        ));
+    };
+    let mut inputs =
+        crate::store::read_chua_station_rainfall(collection, datasets, &accepted.historical)
+            .map_err(|e| source_error(collection, e))?;
+    let raw = inputs
+        .samples
+        .iter()
+        .filter_map(|sample| {
+            let series = inputs
+                .series
+                .iter()
+                .find(|s| s.series_id == sample.series_id)?;
+            Some(crate::analysis::SelectedObservation {
+                station_id: series.station_id.clone(),
+                series_id: series.series_id.clone(),
+                observed_at: sample.observed_at,
+                longitude: None,
+                latitude: None,
+                value: match sample.value {
+                    Some(crate::store::ObservationValue::RainMm(v)) => Some(v),
+                    _ => None,
+                },
+            })
+        })
+        .collect::<Vec<_>>();
+    for finding in crate::analysis::detect_suspect_precipitation(&raw, &accepted.qc)
+        .map_err(|e| source_error(collection, e))?
+    {
+        if let Some(series) = inputs
+            .series
+            .iter()
+            .find(|s| s.station_id == finding.station_id)
+        {
+            inputs
+                .excluded_rain
+                .insert((series.series_id.clone(), finding.observed_at));
+        }
+    }
+    Ok(inputs)
 }

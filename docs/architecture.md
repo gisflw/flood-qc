@@ -3,19 +3,19 @@
 Use one Rust Cargo package with a shared library, thin CLI and optional native
 desktop interface. Desktop dependencies are enabled only by the `desktop` feature.
 The external MGB Core executable remains the numerical engine. Add owners only when
-behavior exists; app, store, adapters, analysis and model own the implemented
+behavior exists; app, store, analysis and model own the implemented
 inspection, saved-forcing and execution capabilities.
 
 ## Product direction
 
-The intended application targets Linux and Windows. Core operations remain
+The intended application targets Linux and Windows. Provider acquisition is outside Ops. Core operations remain
 available through the CLI and shared library workflows.
 Operational capabilities belong in Rust. This application has its own ownership
 and execution design; regional Python and VB.NET sources inform scientific and
 operational requirements without prescribing its structure. Regional data and
 settings remain in independently selected workspaces.
 
-The intended scope includes acquisition, QC/corrections, forcing preparation,
+The intended scope includes external data selection, QC/corrections, forcing preparation,
 scenario execution and hot starts, geometry/calibration editors, analysis,
 bulletins, completed-run sharing, scheduling, and email. ONS meteorological
 forecast products are excluded; ONS hydraulic observations and reservoir schedules
@@ -31,46 +31,40 @@ product commitments; the [workspace](contracts/workspace.md),
 | Owner | Responsibility | Allowed internal dependencies |
 | --- | --- | --- |
 | `store` | Canonical data, schemas, metadata, persistence, queries, provenance, file lifecycle | None |
-| `adapters` | Chua acquisition integration and native-to-canonical mapping; return data without deciding persistence | `store` |
 | `analysis` | QC, corrections, transformations, forcing, diagnostics, metrics, report content/rendering | `store` |
 | `model` | Engine prerequisites, input serialization, execution, state mechanics, staged decoding, fixed station-reference conversion | `store` |
-| `app` | Workflows, private configuration/path resolution, selection, preparation/scenario coordination, failures, run outcomes | All four core owners |
+| `app` | Workflows, private configuration/path resolution, selection, preparation/scenario coordination, failures, run outcomes | All three core owners |
 | CLI and desktop | Arguments/project selection, invocation-directory capture, presentation and interactive state | Intended public library APIs |
 
 ```mermaid
 flowchart TD
     accTitle: Module dependencies and the external engine
-    accDescr: CLI and desktop enter through public library APIs. App calls adapters, analysis, model and store. Adapters, analysis and model depend on store. Model invokes the external MGB executable.
+    accDescr: CLI and desktop enter through public library APIs. App calls analysis, model and store. Analysis and model depend on store. Model invokes the external MGB executable.
     interfaces["CLI and desktop"] --> facade["Public library APIs"]
     facade --> app["app"]
-    app --> adapters["adapters"]
     app --> analysis["analysis"]
     app --> model["model"]
     app --> store["store"]
-    adapters --> store
-    adapters -. uses .-> chua["Chua library: provider acquisition and native data"]
-    app -. controls .-> chua
+    store -. reads .-> chua["Existing Chua collection"]
     analysis --> store
     model --> store
     model -. invokes .-> engine["External MGB executable"]
 ```
 
-These boundaries keep scientific processing independent of acquisition, registry
-lookups, and execution coordination. Canonical values work without database
-connections or filesystem state. Adapters, analysis, and model do not depend on
-each other. App supplies selected data to analysis for canonical forcing, then to
-model for serialization, execution, and staged decoding. App also coordinates
-analysis for downstream diagnostics and rendering.
+These boundaries keep scientific processing independent of collection access,
+registry lookups and execution coordination. Store reads selected Chua station
+rainfall into explicit in-memory values; analysis applies QC, edits and forcing;
+model serializes inputs and executes. App coordinates selection and downstream
+analysis. The root facade and interfaces expose the shared application workflows.
 
-Chua owns provider transport, parsing and reusable temporal operations. Adapters
-translate its explicit native values and source receipts into the application's
-declared canonical schemas. Ops owns immutable registration, QC, corrections and
-run selections downstream of that boundary. A mutable Chua collection is not an
-alternative authority for the inputs frozen by a retained run. Acquisition and
-saved-provider imports use the same dependency rather than maintaining another
-provider implementation in Ops. App owns the lifetime of transient source
-artifacts through canonical publication or abort. Store retains typed source
-facts, without Chua handles or temporary paths.
+Chua owns its collection, provider acquisition and source interpretation. Ops
+opens an existing collection read-only and records collection/dataset selectors
+for its station-rainfall route. It neither registers those rainfall values in its
+observation store nor freezes their source revisions. Ordinary recipe replay
+reads current collection values and reprocesses them. Portable exports remain a
+separate capability and reject collection-dependent recipes until independent
+export is implemented. Canonical observation and forecast imports retain their
+existing immutable storage behavior.
 
 Keep storage implementations private in store, rendering private in analysis,
 and interactive state in interfaces. Configuration/path helpers stay private in
@@ -87,13 +81,13 @@ first used. Do not equate missing values with zero or silently discard timezones
 ```mermaid
 flowchart TD
     accTitle: Operational data flow and responsibility boundaries
-    accDescr: App coordinates adapters, store, analysis and model. Sources become canonical assets and frozen inputs, analysis prepares forcing, model runs MGB and decodes results, and app requests publication through store.
-    sources[Providers and saved source files] --> chua[Chua: acquire and decode native data]
-    chua --> intake[adapters: map native values and source receipts]
-    intake --> assets[store: reusable canonical assets]
+    accDescr: App coordinates store, analysis and model. Selected collection data becomes in-memory inputs, analysis prepares forcing, model runs MGB and decodes results, and app requests publication through store.
+    chua[Existing Chua rainfall collection] --> selected[store: read selected station rainfall]
+    assets[store: reusable canonical/model assets]
     defaults[TOML defaults and session experiments] --> select[app: resolve selection and effective settings]
     assets --> select
-    select --> frozen[store: freeze and index selected input values]
+    selected --> select
+    select --> frozen[app/store: record selectors, edits and retained model inputs]
     baseline[Reviewed model and calibration inputs] --> frozen
     frozen --> forcing[analysis: QC, edits and canonical forcing]
     forcing --> model[model: serialize inputs and execute]
@@ -146,7 +140,7 @@ form. See the [assistant contract](contracts/assistant.md).
 
 ## Operational data decisions
 
-Canonical station samples occupy immutable NetCDF files. Typed relational tables
+Imported canonical station samples occupy immutable NetCDF files. Typed relational tables
 in SQLite own their catalog, scientific revisions, metadata and acquisition
 coverage. Metadata updates preserve changed entities without rewriting sample
 files or retaining serialized documents. Shared file objects also retain
@@ -205,8 +199,7 @@ The [repository rules and exceptions](contracts/rules-exceptions.md#rust-safety-
 own Rust safety and dependency policy. Store's private NetCDF adapter maps the
 supported scientific schemas, dimension scales and typed metadata onto
 `rust-hdf5`, which supplies typed reads and compressed window writes in Rust.
-The same dependency supplies incremental mask I/O. Chua owns raw provider
-decoding; Terrio supplies the spatial integration. The scoped exception for
+The same dependency supplies incremental mask I/O. Chua supplies read-only collection access; Terrio supplies the spatial integration. The scoped exception for
 Chua's native dependency closure is owned by the repository rules and does not
 change the application's canonical scientific-array I/O boundary.
 The [dependency qualification rules](contracts/rules-exceptions.md#rust-safety-and-dependency-policy)
@@ -248,12 +241,16 @@ weakening the ownership rules to accommodate a bypass.
 
 Saved preparation and execution follow these rules:
 
-- At startup, app freezes actual selected observations, forecasts, corrections,
+- For imported canonical inputs, app freezes selected observations, forecasts, corrections,
   settings, calibration, geometry, initial state, and station offsets, and records
   executable identity.
   Store retains values or immutable versions, not merely selectors, mutable paths,
   or hashes without retained data.
-- Later acquisition or editing creates new registered versions without changing
+- Chua station-rainfall recipes retain selectors and ordered edits; replay reads the
+  collection again and can produce changed results. No source revision or rainfall
+  snapshot is retained. The shared catalog may retain model inputs without any
+  rainfall records. Missing collections fail clearly.
+- Later canonical imports or editing create new registered versions without changing
   prior references. Portable exports independently retain the selected inputs and
   regenerate forcing with a matching installed engine.
 - Model stages canonical outputs. App owns execution status, overlap/failure policy,

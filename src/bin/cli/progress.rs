@@ -1,6 +1,6 @@
 use mgb_ops::app::{
-    AcquisitionReport, DownloadEvent, ExecutionReport, OperationControl, OperationError,
-    OperationEvent, OperationLogStream, OperationStage, OperationalRunReport, PreparationReport,
+    ExecutionReport, OperationControl, OperationError, OperationEvent, OperationLogStream,
+    OperationStage, OperationalRunReport, PreparationReport,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -141,82 +141,6 @@ impl Console<'_> {
         }
     }
 
-    fn download(&mut self, event: DownloadEvent) {
-        let now = chrono::Local::now();
-        let time = now.format("%Y-%m-%d %H:%M:%S");
-        match event {
-            DownloadEvent::Started(reference) => {
-                self.line(format_args!("Acquiring inputs for {reference}"));
-            }
-            DownloadEvent::AnaWindow {
-                station,
-                start,
-                end,
-                rows,
-                loading,
-            } => {
-                let status = if loading { "loading" } else { "requesting" };
-                self.show_activity(
-                    format!("{time} | ANA {station} | {start}, {end} | rows {rows}"),
-                    status,
-                );
-            }
-            DownloadEvent::AnaFinished {
-                station,
-                dates,
-                rows,
-                changed_samples,
-                error,
-                cancelled,
-            } => {
-                let status = match (cancelled, error.is_some(), rows) {
-                    (true, _, _) => "interrupted",
-                    (_, true, _) => "failed",
-                    (_, _, 0) => "no data",
-                    _ => "complete",
-                };
-                let window =
-                    dates.map_or_else(|| "-".to_owned(), |(start, end)| format!("{start}, {end}"));
-                let reason = error.map_or_else(String::new, |error| format!(" | {error}"));
-                self.line(format_args!("{time} | ANA {station} | {status} | update {window} | rows {rows} | changed {changed_samples}{reason}"));
-            }
-            DownloadEvent::AnaFailed(error) => self.line(format_args!("ANA failed: {error}")),
-            DownloadEvent::ForecastCycle { provider, cycle } => {
-                let provider = format!("{provider:?}").to_ascii_uppercase();
-                self.line(format_args!("{time} | {provider} | checking {cycle}"));
-            }
-            DownloadEvent::ForecastLead {
-                provider,
-                cycle,
-                lead,
-                index,
-                total,
-            } => {
-                let provider = format!("{provider:?}").to_ascii_uppercase();
-                self.show_activity(
-                    format!("{provider} | {cycle} | +{lead} h ({index}/{total})"),
-                    "downloading",
-                );
-            }
-            DownloadEvent::ForecastFinished(outcome) => {
-                let provider = format!("{:?}", outcome.provider).to_ascii_uppercase();
-                if let Some(error) = outcome.error {
-                    self.line(format_args!("{time} | {provider} | failed: {error}"));
-                } else if let Some(asset) = outcome.asset_id {
-                    let action = if outcome.reused {
-                        "reused"
-                    } else {
-                        "registered"
-                    };
-                    self.line(format_args!("{time} | {provider} | {action} {asset}"));
-                    for path in [outcome.native_artifact].into_iter().flatten() {
-                        self.line(format_args!("  {}", path.display()));
-                    }
-                }
-            }
-        }
-    }
-
     fn log_line(&mut self, key: &LogKey, bytes: &[u8]) {
         let stream = key.1;
         let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
@@ -278,14 +202,12 @@ impl Console<'_> {
             ConsoleEvent::Milestone(event) => match event {
                 OperationEvent::Stage(stage) => {
                     let message = match stage {
-                        OperationStage::Acquisition => "Acquiring inputs",
                         OperationStage::Preparation => "Preparing operation",
                         OperationStage::Scenarios => "Running MGB scenarios",
                         OperationStage::Finalization => "Finalizing run",
                     };
                     self.line(format_args!("{message}"));
                 }
-                OperationEvent::Download(event) => self.download(event),
                 OperationEvent::Selection {
                     reference_time,
                     time_zone,
@@ -351,18 +273,6 @@ pub(super) fn run<T: Summary + Send>(
     Progress::new()?.run(stdout, json_stdout, action)
 }
 
-pub(super) fn acquire(
-    stdout: &mut io::StdoutLock<'_>,
-    json_stdout: bool,
-    action: impl FnOnce(&OperationControl) -> Result<AcquisitionReport, String> + Send,
-) -> io::Result<Result<AcquisitionReport, String>> {
-    Progress::new()?.observe(stdout, json_stdout, action, |console, result| {
-        if let Ok(report) = result {
-            console.acquisition_summary(report);
-        }
-    })
-}
-
 pub(super) fn run_all(
     stdout: &mut io::StdoutLock<'_>,
     json_stdout: bool,
@@ -370,11 +280,6 @@ pub(super) fn run_all(
 ) -> io::Result<Result<OperationalRunReport, String>> {
     Progress::new()?.observe(stdout, json_stdout, action, |console, result| {
         if let Ok(report) = result {
-            if let Some(acquisition) = &report.acquisition
-                && acquisition.cancelled
-            {
-                console.line(format_args!("Acquisition cancelled"));
-            }
             if let Some(execution) = &report.execution {
                 execution.print(|line| console.line(line));
             }
@@ -390,17 +295,6 @@ pub(super) fn run_all(
 }
 
 impl Console<'_> {
-    fn acquisition_summary(&mut self, report: &AcquisitionReport) {
-        let summary = if report.cancelled {
-            "Acquisition cancelled"
-        } else if report.is_complete() {
-            "Acquisition complete"
-        } else {
-            "Acquisition finished with errors"
-        };
-        self.line(format_args!("{summary}"));
-    }
-
     fn operation_failure(&mut self, error: &OperationError) {
         if let OperationError::BatchFailed { report } = error {
             if let Some(error) = &report.error {
@@ -504,49 +398,5 @@ impl Progress {
             return Err(error);
         }
         Ok(result)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn terminal_spinner_refreshes_and_clears_before_station_summary() {
-        let mut buffer = Vec::new();
-        {
-            let mut console = Console {
-                out: &mut buffer,
-                error: None,
-                partial: BTreeMap::new(),
-                selection_shown: false,
-                terminal: true,
-                activity: None,
-            };
-            let date = chrono::NaiveDate::from_ymd_opt(2026, 7, 20).unwrap();
-            console.download(DownloadEvent::AnaWindow {
-                station: "123".into(),
-                start: date,
-                end: date,
-                rows: 3,
-                loading: false,
-            });
-            console.activity.as_mut().unwrap().drawn = Instant::now() - Duration::from_millis(100);
-            console.tick();
-            console.download(DownloadEvent::AnaFinished {
-                station: "123".into(),
-                dates: Some((date, date)),
-                rows: 3,
-                changed_samples: 2,
-                error: None,
-                cancelled: false,
-            });
-            assert!(console.activity.is_none());
-        }
-        let output = String::from_utf8(buffer).unwrap();
-        assert!(output.contains("rows 3\n⠋ requesting"));
-        assert!(output.contains("rows 3\n⠙ requesting"));
-        assert!(output.contains("\r\x1b[2K\x1b[1A\r\x1b[2K"));
-        assert!(output.ends_with("update 2026-07-20, 2026-07-20 | rows 3 | changed 2\n"));
     }
 }

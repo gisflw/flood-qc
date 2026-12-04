@@ -357,7 +357,7 @@ fn geometry_rejects_invalid_rings_wrong_layers_and_ids() {
 
 #[test]
 fn csv_rejects_duplicate_headers_and_invalid_unmatched_rows() {
-    use mgb_ops::adapters::read_reference_csvs;
+    use mgb_ops::store::read_reference_csvs;
     let d = tempfile::tempdir().unwrap();
     let t = d.path().join("thresholds.csv");
     let h = d.path().join("history.csv");
