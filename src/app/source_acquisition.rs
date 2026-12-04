@@ -835,14 +835,56 @@ mod tests {
             observed_at: at,
             value: Some(ObservationValue::RainMm(2.))
         }));
-        assert_eq!(latest.acquisition_provenance().unwrap().len(), 2);
+        let provenance = latest.acquisition_provenance().unwrap();
+        assert_eq!(provenance.len(), 3);
+        assert_eq!(
+            provenance
+                .iter()
+                .filter(|record| record.sha256 == source.receipt.sha256)
+                .count(),
+            2
+        );
+        assert!(
+            provenance
+                .iter()
+                .any(|record| record.sha256 == revised.receipt.sha256)
+        );
+        let reviewed = latest_input
+            .samples
+            .iter()
+            .map(|sample| crate::analysis::SelectedObservation {
+                station_id: "inmet:A801".into(),
+                series_id: sample.series_id.clone(),
+                observed_at: sample.observed_at,
+                longitude: None,
+                latitude: None,
+                value: match sample.value {
+                    Some(ObservationValue::RainMm(value)) => Some(value),
+                    _ => None,
+                },
+            })
+            .collect::<Vec<_>>();
+        let findings = crate::analysis::detect_suspect_precipitation(
+            &reviewed,
+            &crate::store::PrecipitationQcPolicy {
+                high_threshold_mm: 0.5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].value, 1.);
+        let flags = findings
+            .into_iter()
+            .map(|finding| (id.clone(), finding.observed_at, finding.match_type))
+            .collect::<Vec<_>>();
         let mut next_review = ObservationStore::open_writable(&root).unwrap();
         next_review
             .replace_precipitation_flags_for_revision(
                 next_review.revision().unwrap(),
                 std::slice::from_ref(&id),
                 &window,
-                &[(id.clone(), at, "recomputed-current-value".into())],
+                &flags,
                 &latest_input.samples,
             )
             .unwrap();
@@ -850,7 +892,7 @@ mod tests {
             next_review
                 .read_precipitation_flags(std::slice::from_ref(&id), &window)
                 .unwrap(),
-            [(id, at, "recomputed-current-value".into())]
+            flags
         );
         drop(next_review);
         control.cancel();
