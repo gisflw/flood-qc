@@ -1403,8 +1403,8 @@ impl Forms {
         ui.separator();
         ui.label(text(
             pt,
-            "Hot-start save time (local hour)",
-            "Hora de gravação do estado (hora local)",
+            "State capture time (after a scenario interval)",
+            "Hora de gravação do estado (após um intervalo do cenário)",
         ));
         let selection = parameters.hot_start.get_or_insert_default();
         let mut date = selection.save_at.clone().unwrap_or_default();
@@ -1438,12 +1438,19 @@ impl Forms {
                 Some(mgb_ops::store::RoutingMode::Inertial),
                 text(pt, "Inertial", "Inercial"),
             );
-            ui.selectable_value(
-                routing,
-                Some(mgb_ops::store::RoutingMode::MuskingumCunge),
-                "Muskingum–Cunge",
-            );
+            ui.add_enabled_ui(false, |ui| {
+                ui.selectable_value(
+                    routing,
+                    Some(mgb_ops::store::RoutingMode::MuskingumCunge),
+                    "Muskingum–Cunge",
+                );
+            });
         });
+        ui.label(text(
+            pt,
+            "Hydraulic levels require inertial routing.",
+            "Níveis hidráulicos exigem propagação inercial.",
+        ));
         ui.label(&self.selection_notice);
     }
 

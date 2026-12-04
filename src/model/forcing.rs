@@ -197,14 +197,15 @@ pub(super) fn validate_boundary_geometry(
                 .get(4)
                 .and_then(|s| s.parse::<usize>().ok())
                 .ok_or("invalid geometry subbasin")?;
-            let route = fields
+            fields
                 .get(13)
                 .and_then(|s| s.parse::<u32>().ok())
                 .filter(|n| *n <= 1)
                 .ok_or("invalid catchment routing method")?;
             Ok((
                 sub >= cfg.model.first_subbasin && sub <= cfg.model.last_subbasin,
-                cfg.routing.routing_mode == 1 && route == 1,
+                // The committed runner sets the routing method globally.
+                cfg.routing.routing_mode == 1,
             ))
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -312,13 +313,6 @@ pub(super) fn validate_series_coverage(
 ) -> Result<(), String> {
     let start = cfg.start()?;
     let end = cfg.end()? + chrono::Duration::hours(1);
-    let geometry = fs::read_to_string(input.join(&files.geometry)).map_err(|e| e.to_string())?;
-    let routes: Vec<_> = geometry
-        .lines()
-        .skip(1)
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.split_whitespace().nth(13) == Some("1"))
-        .collect();
     if cfg.routing.boundaries_enabled == 1 {
         for b in boundaries(&input.join(&files.boundaries))? {
             let Some(reference) = b.series else { continue };
@@ -328,8 +322,7 @@ pub(super) fn validate_series_coverage(
                     .join(format!("{reference}.txt")),
                 false,
             )?;
-            if (cfg.routing.routing_mode == 0
-                || !routes.get(b.catchment - 1).copied().unwrap_or(false))
+            if cfg.routing.routing_mode == 0
                 && !b.stage
                 && values.iter().flat_map(|(_, v)| v).any(|v| *v < 0.0)
             {
@@ -940,5 +933,47 @@ mod tests {
             fs::read(root.join("wind_direction/ops_wind_1.txt")).unwrap(),
             original
         );
+    }
+    #[test]
+    fn inertial_routing_ignores_legacy_cell_flags_for_signed_flow_stage_and_wind() {
+        use crate::store::{PreparedWind, WindMapping, WindMissingPolicy, WindVector};
+        let dir = input();
+        let root = dir.path();
+        let files = super::super::river();
+        let path = root.join("mini.gtp");
+        let mut mini = fs::read_to_string(&path).unwrap();
+        let row = mini.find('\n').unwrap() + 1;
+        mini.replace_range(row + 160..row + 165, "    0");
+        fs::write(path, mini).unwrap();
+        let mut data = forcing();
+        data.sites[0].samples[0].value = Some(-1.0);
+        write_additional_forcing(files, root, &data).unwrap();
+        data.sites[0].site.quantity = RiverQuantity::Stage;
+        data.sites[0].site.source = RiverSource::Observed {
+            series_id: "stage".into(),
+            stage_offset_m: Some(0.0),
+        };
+        data.wind = Vec::from([PreparedWind {
+            mapping: WindMapping {
+                catchments: Vec::from([1]),
+                series_id: "wind".into(),
+                river_azimuth_degrees: 0.0,
+                stress_coefficient: 0.00002,
+                missing_policy: WindMissingPolicy::Reject,
+            },
+            values: Vec::from(
+                [WindVector {
+                    speed_mps: 0.0,
+                    direction_degrees: 0.0,
+                }; 2],
+            ),
+        }]);
+        write_additional_forcing(files, root, &data).unwrap();
+        assert!(
+            fs::read_to_string(root.join("boundaries.txt"))
+                .unwrap()
+                .contains("gauge 1 prescription stage")
+        );
+        assert!(root.join("wind_parameters.txt").is_file());
     }
 }

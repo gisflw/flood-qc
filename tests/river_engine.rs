@@ -36,6 +36,22 @@ fn floats(path: &Path, count: usize) -> Vec<f64> {
         })
         .collect()
 }
+fn run_direct(executable: &Path, directory: &Path, log_name: &str) {
+    let log = fs::File::create(directory.join(log_name)).unwrap();
+    assert!(
+        Command::new(executable)
+            .current_dir(directory)
+            .env_clear()
+            .env("MGB_NONINTERACTIVE", "1")
+            .env("OMP_NUM_THREADS", "1")
+            .stdin(Stdio::null())
+            .stdout(log)
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    );
+}
 #[test]
 #[ignore = "set MGB_RIVER_ENGINE and MGB_RIVER_FIXTURE for the exact committed modern engine and extracted RS fixture"]
 fn committed_river_engine_runs_once_and_decodes_the_complete_physical_axis() {
@@ -53,6 +69,7 @@ fn committed_river_engine_runs_once_and_decodes_the_complete_physical_axis() {
     let root = dir.keep().canonicalize().unwrap();
     eprintln!("Ops river qualification: {}", root.display());
     let input = root.join("model/input");
+    fs::create_dir_all(input.parent().unwrap()).unwrap();
     mgb_ops::store::copy_tree(&fixture.join("input"), &input).unwrap();
     let configuration = input.join("config.nml");
     let text = fs::read_to_string(&configuration).unwrap();
@@ -224,20 +241,7 @@ id="zero"
             .collect::<Vec<_>>(),
     )
     .unwrap();
-    let log = fs::File::create(direct.join("stdout.log")).unwrap();
-    assert!(
-        Command::new(&executable)
-            .current_dir(&direct)
-            .env_clear()
-            .env("MGB_NONINTERACTIVE", "1")
-            .env("OMP_NUM_THREADS", "1")
-            .stdin(Stdio::null())
-            .stdout(log)
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    );
+    run_direct(&executable, &direct, "stdout.log");
     let count = 8649 * 6;
     assert_eq!(
         results.flow,
@@ -278,6 +282,24 @@ id="zero"
                 < 1e-9
         );
     }
+    // An independent shorter run closes at the actual physical capture time.
+    // Compare all retained payloads, not merely the filename or one state array.
+    let text = fs::read_to_string(&config).unwrap();
+    let text = set_namelist(&text, "simulation_end", "\"2026-02-20 02:00\"");
+    fs::write(&config, set_namelist(&text, "hotstart_write_mode", "1")).unwrap();
+    run_direct(&executable, &direct, "checkpoint-control.log");
+    for name in [
+        "runoff_state_2026022003.bin",
+        "inertial_state_2026022003.bin",
+        "connection_state_2026022003.txt",
+        "assimilation_state_2026022003.txt",
+    ] {
+        assert_eq!(
+            fs::read(report.run_root.join("zero").join(name)).unwrap(),
+            fs::read(direct.join("hotstart").join(name)).unwrap(),
+            "physical checkpoint payload: {name}"
+        );
+    }
     // Source folders may disappear; portable replay must resolve every nested extension reference.
     fs::remove_dir_all(root.join("model")).unwrap();
     fs::remove_file(root.join("observations")).unwrap();
@@ -292,7 +314,7 @@ id="zero"
     assert_eq!(repeated.raw_level_m, results.raw_level_m);
     let identity = mgb_ops::store::digest_file(&executable).unwrap();
     eprintln!(
-        "engine SHA256={}, catchments=8649, steps=6, direct flow/level/HAND exact; restart remains gated",
+        "engine SHA256={}, catchments=8649, steps=6, direct flow/level/HAND and all physical03 checkpoint payloads exact; portable replay exact; restart remains gated",
         identity.0
     );
 }

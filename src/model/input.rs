@@ -10,6 +10,15 @@ enum InputFailure {
     Invalid(String),
     Io(String),
 }
+
+pub(super) fn validate_execution_capabilities(
+    cfg: &super::configuration::Configuration,
+) -> Result<(), String> {
+    if cfg.routing.routing_mode == 0 {
+        return Err("Muskingum-Cunge execution is unavailable: the committed engine does not compute hydraulic elevations required by the Ops simulation product; select a reviewed inertial model".into());
+    }
+    Ok(())
+}
 impl From<&str> for InputFailure {
     fn from(message: &str) -> Self {
         Self::Invalid(message.into())
@@ -122,6 +131,7 @@ pub(super) fn validate_baseline_with_soil(
     if cfg.model.hotstart_read_mode != 0 {
         return Err("restart is disabled pending Ops continuous/split qualification; provide reviewed config.nml with hotstart_read_mode=0".into());
     }
+    validate_execution_capabilities(&cfg)?;
     let (basins, topology) = crate::store::read_mini_topology(geometry)?;
     if basins.mini_ids.len() != cfg.model.catchment_count
         || basins
@@ -279,6 +289,7 @@ fn write_metadata_inner(
     }
     let path = input.join(&files.controls);
     let mut cfg = super::configuration::Configuration::read(&path)?;
+    validate_execution_capabilities(&cfg)?;
     let original_start = cfg.start()?;
     let original_end = cfg.end()?;
     let first_start = first
@@ -554,6 +565,39 @@ mod protocol_tests {
         assert_eq!(
             fs::read(target.join("soil.par")).unwrap(),
             fs::read(chosen_soil).unwrap()
+        );
+    }
+    #[test]
+    fn muskingum_controls_parse_but_execution_rejects_uncomputed_hydraulic_levels() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::model::test_inputs::install(dir.path());
+        let files = super::super::river();
+        let path = dir.path().join("config.nml");
+        let mut cfg = super::super::configuration::Configuration::read(&path).unwrap();
+        cfg.routing.routing_mode = 0;
+        fs::write(&path, cfg.serialize()).unwrap();
+        super::super::configuration::Configuration::read(&path).unwrap();
+        let target = dir.path().join("never-staged");
+        let error = super::super::stage_baseline(
+            files,
+            dir.path(),
+            &dir.path().join("mini.gtp"),
+            None,
+            &target,
+        )
+        .unwrap_err();
+        assert!(error.contains("does not compute hydraulic elevations"));
+        assert!(!target.exists());
+        let basins = read_basin_geometry(&dir.path().join("mini.gtp")).unwrap();
+        assert!(
+            write_metadata(
+                files,
+                dir.path(),
+                "2026-07-10T01:00:00".parse().unwrap(),
+                1,
+                &basins
+            )
+            .is_err()
         );
     }
 }

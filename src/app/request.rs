@@ -383,10 +383,10 @@ pub(super) fn validate_document(
             .map(|s| timestamp("forecast_last_end", s))
             .transpose()?
             .unwrap_or(hlast);
-        if at < hfirst - chrono::Duration::hours(1) || at > final_end {
+        if at <= hfirst - chrono::Duration::hours(1) || at > final_end {
             return Err(invalid(
                 "hot_start.save_at",
-                "state save must fall on a scenario interval boundary",
+                "state capture must follow a scenario interval; the committed engine overwrites its initial checkpoint",
             ));
         }
     }
@@ -894,5 +894,15 @@ id = "zero"
         if dir.path().join("missing-forecast-assets").exists() {
             panic!("invalid requests created a catalog");
         }
+    }
+    #[test]
+    fn initial_state_capture_is_rejected_during_request_validation() {
+        let base = request_text();
+        let initial = format!("{base}\n[hot_start]\nsave_at=\"2026-07-09T23:00:00\"\n");
+        let error = parse_request(initial.into_bytes()).err().unwrap();
+        assert_eq!(error.field, "hot_start.save_at");
+        assert!(error.message.contains("overwrites its initial"));
+        let first_end = format!("{base}\n[hot_start]\nsave_at=\"2026-07-10T00:00:00\"\n");
+        assert!(parse_request(first_end.into_bytes()).is_ok());
     }
 }

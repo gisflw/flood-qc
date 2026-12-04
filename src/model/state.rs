@@ -12,6 +12,7 @@ pub(crate) fn configure_run(
 ) -> Result<(), String> {
     let path = input.join(&files.controls);
     let mut cfg = Configuration::read(&path)?;
+    super::input::validate_execution_capabilities(&cfg)?;
     cfg.routing.thread_count = threads;
     if let Some(route) = routing {
         let requested = match route {
@@ -22,16 +23,41 @@ pub(crate) fn configure_run(
             return Err("routing selection differs from reviewed config.nml; supply a model input folder reviewed for that routing method".into());
         }
     }
+    cfg.model.hotstart_write_mode = 0;
     if let Some(at) = save_at {
         let closing = cfg.end()? + chrono::Duration::hours(1);
-        if at < cfg.start()? || at > closing {
-            return Err("state save is outside the scenario boundaries".into());
+        if at <= cfg.start()? || at > closing {
+            return Err("state capture must follow a scenario interval; the committed engine overwrites the initial checkpoint".into());
         }
-        cfg.model.hotstart_write_mode = 3;
+        cfg.model.hotstart_write_mode = if at == closing { 1 } else { 3 };
     }
     cfg.validate()?;
     super::forcing::validate_series_coverage(files, input, &cfg)?;
     fs::write(path, cfg.serialize()).map_err(|e| e.to_string())
+}
+// Only native runtime files use this mapping. Retained bundles and their
+// validation always use the actual physical timestamp.
+fn native_checkpoint_time(cfg: &Configuration, at: NaiveDateTime) -> Result<NaiveDateTime, String> {
+    let closing = cfg.end()? + chrono::Duration::hours(1);
+    if at <= cfg.start()? || at > closing {
+        return Err(
+            "state capture must follow a scenario interval; the initial checkpoint is overwritten"
+                .into(),
+        );
+    }
+    if at == closing {
+        if cfg.model.hotstart_write_mode != 1 && cfg.model.hotstart_write_mode != 3 {
+            return Err("final state capture requires checkpoint write mode 1 or 3".into());
+        }
+        Ok(at)
+    } else {
+        if cfg.model.hotstart_write_mode != 3 {
+            return Err("intermediate state capture requires checkpoint write mode 3".into());
+        }
+        // The committed loop writes before refreshing its calendar fields.
+        // Payloads are current, but intermediate native filenames lag one interval.
+        Ok(at - chrono::Duration::hours(1))
+    }
 }
 fn names(directory: &Path, at: NaiveDateTime) -> Result<Vec<String>, ModelError> {
     let suffix = at.format("%Y%m%d%H").to_string();
@@ -54,13 +80,14 @@ pub(crate) fn validate_hot_start(
     at: NaiveDateTime,
     minis: usize,
 ) -> Result<(), ModelError> {
-    validate_state(files, directory, input, at, minis).map_err(ModelError::MalformedOutput)
+    validate_state(files, directory, input, at, at, minis).map_err(ModelError::MalformedOutput)
 }
 fn validate_state(
     files: &super::EngineDefinition,
     directory: &Path,
     input: &Path,
     at: NaiveDateTime,
+    filename_at: NaiveDateTime,
     minis: usize,
 ) -> Result<(), String> {
     use std::collections::{BTreeMap, HashSet};
@@ -108,7 +135,7 @@ fn validate_state(
         .checked_mul(150)
         .and_then(|v| base.checked_add(v))
         .ok_or("runoff state dimension overflow")?;
-    let suffix = at.format("%Y%m%d%H");
+    let suffix = filename_at.format("%Y%m%d%H");
     let runoff = fs::read(directory.join(format!("runoff_state_{suffix}.bin")))
         .map_err(|e| e.to_string())?;
     let words = runoff.len() / 4;
@@ -252,35 +279,39 @@ pub(crate) fn package_hot_start(
             .parent()
             .ok_or("state output needs runtime parent")?
             .join("input");
-        validate_hot_start(files, output, &input, at, minis)?;
         let cfg = Configuration::read(&input.join(&files.controls))?;
+        let closing = cfg.end()? + chrono::Duration::hours(1);
+        let filename_at = native_checkpoint_time(&cfg, at)?;
+        validate_state(files, output, &input, at, filename_at, minis)?;
         if cfg.model.hotstart_write_mode == 3 {
-            // Mode 3 supplies an independent size witness at every boundary.
-            // Reach counts come from Fortran; keep that numerical calculation there.
-            let selected =
-                fs::metadata(output.join(format!("runoff_state_{}.bin", at.format("%Y%m%d%H"))))
-                    .map_err(|e| e.to_string())?
-                    .len();
-            let mut date = cfg.start()?;
-            let closing = cfg.end()? + chrono::Duration::hours(1);
-            while date <= closing {
-                let path = output.join(format!("runoff_state_{}.bin", date.format("%Y%m%d%H")));
+            let selected = fs::metadata(output.join(format!(
+                "runoff_state_{}.bin",
+                filename_at.format("%Y%m%d%H")
+            )))
+            .map_err(|e| e.to_string())?
+            .len();
+            let mut physical = cfg.start()? + chrono::Duration::hours(1);
+            while physical <= closing {
+                let native = native_checkpoint_time(&cfg, physical)?;
+                let path = output.join(format!("runoff_state_{}.bin", native.format("%Y%m%d%H")));
                 if fs::metadata(&path)
                     .map_err(|e| format!("{}: {e}", path.display()))?
                     .len()
                     != selected
                 {
-                    return Err(
-                        "inconsistent runoff checkpoint dimensions across mode-3 boundaries".into(),
-                    );
+                    return Err("inconsistent runoff checkpoint dimensions across physical mode-3 boundaries".into());
                 }
-                date += chrono::Duration::hours(1);
+                physical += chrono::Duration::hours(1);
             }
         }
         fs::create_dir(destination).map_err(|e| e.to_string())?;
         created = true;
-        for name in names(output, at)? {
-            copy_tree(&output.join(&name), &destination.join(name))?;
+        for name in names(output, filename_at)? {
+            let retained = name.replace(
+                &filename_at.format("%Y%m%d%H").to_string(),
+                &at.format("%Y%m%d%H").to_string(),
+            );
+            copy_tree(&output.join(&name), &destination.join(retained))?;
         }
         sync_tree(destination)
     })();
@@ -293,6 +324,100 @@ pub(crate) fn package_hot_start(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_checkpoint_label_arithmetic_crosses_month_boundaries() {
+        let temp = tempfile::tempdir().unwrap();
+        crate::model::test_inputs::install(temp.path());
+        let path = temp.path().join("config.nml");
+        let mut cfg = Configuration::read(&path).unwrap();
+        cfg.model.simulation_start = "2026-01-31 22:00".into();
+        cfg.model.simulation_end = "2026-02-01 01:00".into();
+        cfg.model.hotstart_write_mode = 3;
+        let at = "2026-02-01T00:00:00".parse().unwrap();
+        let native = "2026-01-31T23:00:00".parse::<NaiveDateTime>().unwrap();
+        assert_eq!(native_checkpoint_time(&cfg, at).unwrap(), native);
+        let closing = "2026-02-01T02:00:00".parse().unwrap();
+        assert_eq!(native_checkpoint_time(&cfg, closing).unwrap(), closing);
+    }
+    #[test]
+    fn capture_rejects_initial_and_selects_explicit_native_write_modes() {
+        let temp = tempfile::tempdir().unwrap();
+        crate::model::test_inputs::install(temp.path());
+        let files = super::super::river();
+        let path = temp.path().join(&files.controls);
+        let original = fs::read(&path).unwrap();
+        let at = "2026-07-10T00:00:00".parse().unwrap();
+        let error = configure_run(files, temp.path(), 1, None, Some(at)).unwrap_err();
+        assert!(error.contains("overwrites the initial"));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let closing =
+            Configuration::read(&path).unwrap().end().unwrap() + chrono::Duration::hours(1);
+        configure_run(files, temp.path(), 1, None, Some(closing)).unwrap();
+        assert_eq!(
+            Configuration::read(&path)
+                .unwrap()
+                .model
+                .hotstart_write_mode,
+            1
+        );
+        configure_run(files, temp.path(), 1, None, None).unwrap();
+        assert_eq!(
+            Configuration::read(&path)
+                .unwrap()
+                .model
+                .hotstart_write_mode,
+            0
+        );
+    }
+    #[test]
+    fn intermediate_payloads_are_retained_under_their_physical_date() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input");
+        let output = temp.path().join("hotstart");
+        crate::model::test_inputs::install(&input);
+        fs::create_dir(&output).unwrap();
+        let files = super::super::river();
+        let path = input.join(&files.controls);
+        let mut cfg = Configuration::read(&path).unwrap();
+        cfg.model.simulation_end = "2026-07-10 02:00".into();
+        fs::write(&path, cfg.serialize()).unwrap();
+        let at = "2026-07-10T02:00:00".parse().unwrap();
+        configure_run(files, &input, 1, None, Some(at)).unwrap();
+        assert_eq!(
+            Configuration::read(&path)
+                .unwrap()
+                .model
+                .hotstart_write_mode,
+            3
+        );
+        for native in ["2026071000", "2026071001", "2026071003"] {
+            fs::write(
+                output.join(format!("runoff_state_{native}.bin")),
+                [2_f32; 10]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        }
+        fs::write(
+            output.join("inertial_state_2026071001.bin"),
+            [3_f64; 9]
+                .into_iter()
+                .flat_map(f64::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let package = temp.path().join("state");
+        package_hot_start(files, &output, &package, at, 1).unwrap();
+        let expected = fs::read(output.join("runoff_state_2026071001.bin")).unwrap();
+        assert_eq!(
+            fs::read(package.join("runoff_state_2026071002.bin")).unwrap(),
+            expected
+        );
+        assert!(!package.join("runoff_state_2026071001.bin").exists());
+        validate_hot_start(files, &package, &input, at, 1).unwrap();
+    }
     #[test]
     fn failed_state_capture_preserves_an_existing_destination() {
         let temp = tempfile::tempdir().unwrap();
@@ -317,9 +442,14 @@ mod tests {
         let input = temp.path().join("input");
         let output = temp.path().join("hotstart");
         crate::model::test_inputs::install(&input);
+        let configuration = input.join("config.nml");
+        let mut cfg = Configuration::read(&configuration).unwrap();
+        cfg.model.simulation_end = "2026-07-10 00:00".into();
+        cfg.model.hotstart_write_mode = 1;
+        fs::write(configuration, cfg.serialize()).unwrap();
         fs::create_dir(&output).unwrap();
         fs::write(
-            output.join("runoff_state_2026071000.bin"),
+            output.join("runoff_state_2026071001.bin"),
             [0_f32; 10]
                 .into_iter()
                 .flat_map(f32::to_le_bytes)
@@ -327,14 +457,17 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            output.join("inertial_state_2026071000.bin"),
+            output.join("inertial_state_2026071001.bin"),
             [0_f64; 9]
                 .into_iter()
                 .flat_map(f64::to_le_bytes)
                 .collect::<Vec<_>>(),
         )
         .unwrap();
-        assert!(package_hot_start(super::super::river(), &output, &destination, at, 1).is_err());
+        let closing = "2026-07-10T01:00:00".parse().unwrap();
+        assert!(
+            package_hot_start(super::super::river(), &output, &destination, closing, 1).is_err()
+        );
         assert_eq!(
             fs::read(destination.join("irreplaceable")).unwrap(),
             b"original"
@@ -352,6 +485,8 @@ mod tests {
         let config = input.join(&files.controls);
         let mut cfg = Configuration::read(&config).unwrap();
         cfg.routing.boundaries_enabled = 1;
+        cfg.model.simulation_end = "2026-07-10 00:00".into();
+        cfg.model.hotstart_write_mode = 1;
         fs::write(config, cfg.serialize()).unwrap();
         fs::write(
             input.join("boundaries.txt"),

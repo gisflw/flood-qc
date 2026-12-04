@@ -148,6 +148,13 @@ a reviewed model input folder; recipes record the definition ID. Capture freezes
 the configured scientific roles and every nested series reference. Geometry is
 one ordered `mini.gtp` source. Regional recipes and filename maps are unsupported.
 
+The committed runner selects routing globally from `routing_mode`; the retained
+`Hdr` geometry column does not select individual routing methods. Ops executes
+inertial models (`routing_mode=1`). Muskingum-Cunge controls parse as engine
+configuration, but execution is rejected because that engine path does not
+compute hydraulic elevations required by the canonical simulation product.
+No level values or alternate routing are substituted. See the [source qualification](../../references/regression/river-engine.md#routing-capability-limit).
+
 Each scenario runs once in an isolated directory with lowercase `input/`,
 `output/` and `hotstart/`. The process receives `MGB_NONINTERACTIVE=1` and an
 explicit OpenMP thread count. The engine ignores input/output directory environment
@@ -183,8 +190,16 @@ an outer-interval mean. `level.bin` is raw water-surface elevation in metres.
 `flooded_level.bin` is signed HAND-relative stage; it may be negative.
 [Inundation](inundation.md) compares it directly with HAND elevations.
 
-State capture uses mode 3 to write every boundary and the final closing instant,
-then selects the requested timestamp. A captured set includes paired
+State capture must follow a complete scenario interval. Initial-state capture is
+rejected before execution because mode 3 overwrites that checkpoint. Final
+closing capture uses mode 1. Intermediate capture uses mode 3 and resolves the
+committed engine's filename lag: an intermediate physical boundary `t` is written
+under the native label `t - 1 hour`, while the final closing filename is correct.
+Ops validates the selected native payloads and retains them under their actual
+physical timestamp. Retained-bundle validation never applies this mapping again.
+The [exact comparison](../../references/regression/river-engine.md#checkpoint-label-qualification)
+against an independent closing checkpoint establishes this serialization rule.
+A captured set includes paired
 `runoff_state_DATE.bin` and `inertial_state_DATE.bin`, the connection companion
 when lateral connections are enabled, and the assimilation companion when
 local assimilation targets exist. Outlet-only hydraulics need no assimilation
@@ -193,7 +208,8 @@ as one unit. Mode 2 schedules are not used because the committed engine does not
 honor them. Restart selection is explicitly rejected until Ops continuous/split
 qualification passes; direct engine restart tests establish separate evidence.
 Capture checks runoff dimensions against N/HRU and routing reach bounds and
-requires identical runoff sizes at every mode-3 boundary. It validates exact
+requires identical runoff sizes at every available physical mode-3 boundary,
+excluding the overwritten initial state. It validates exact
 inertial array dimensions and matching finite controller/connection records.
 
 Linux is the qualification platform. Graphics startup and Windows limitations
