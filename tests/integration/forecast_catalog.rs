@@ -21,8 +21,20 @@ fn revised_forecasts_keep_previous_versions() {
         model: "gfs".into(),
         product: "fc".into(),
         cycle_utc: Utc.with_ymd_and_hms(2026, 7, 20, 0, 0, 0).unwrap(),
-        sha256: hash,
-        byte_length: 6,
+        files: vec![mgb_ops::store::ForecastSourceFile {
+            source: mgb_ops::store::DatasetSource {
+                provider: "noaa".into(),
+                source_id: "fixture.grib2".into(),
+                sha256: hash,
+                byte_length: 6,
+                request_start: None,
+                request_end: None,
+            },
+            kind: mgb_ops::store::ForecastFileKind::Data,
+            request_bbox: None,
+            lead_hours: None,
+            intervals: vec![],
+        }],
         normalization_json: settings.clone(),
     };
     let start = NaiveDate::from_ymd_opt(2026, 7, 20)
@@ -59,7 +71,7 @@ fn revised_forecasts_keep_previous_versions() {
     )
     .unwrap();
     let mut bad_source = source.clone();
-    bad_source.byte_length = 7;
+    bad_source.files[0].source.byte_length = 7;
     assert!(c.register_native(&src, &bad_source, &native).is_err());
     assert!(c.asset_choices().unwrap().is_empty());
     let first = c.register_native(&src, &source, &native).unwrap();
@@ -73,10 +85,10 @@ fn revised_forecasts_keep_previous_versions() {
     assert!(c.register_native_force(&src, &source, &updated).is_err());
     std::fs::write(&src, b"revised source").unwrap();
     let mut revised = source.clone();
-    revised.sha256 = format!("{:x}", Sha256::digest(b"revised source"));
-    revised.byte_length = 14;
+    revised.files[0].source.sha256 = format!("{:x}", Sha256::digest(b"revised source"));
+    revised.files[0].source.byte_length = 14;
     let mut identity = Sha256::new();
-    identity.update(revised.sha256.as_bytes());
+    identity.update(revised.files[0].source.sha256.as_bytes());
     identity.update(serde_json::to_vec(&revised.normalization_json).unwrap());
     revised.source_id = format!("{:x}", identity.finalize());
     updated.provenance.source_ids = vec![revised.source_id.clone()];

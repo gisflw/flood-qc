@@ -1,13 +1,11 @@
-use std::io::Write;
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use chrono_tz::Tz;
 
 use crate::adapters::{
     NormalizationRequest, ProviderClient, ProviderError, cycle_hours, forecast_leads,
-    normalize_saved_forecast,
+    normalize_native_forecast,
 };
 use crate::store::{
     ForecastAsset, ForecastAssetChoice, ForecastCatalog, ForecastProvider, GridSeries,
@@ -101,7 +99,6 @@ impl Download<'_> {
         let provider = outcome.provider;
         let (code, model) = product(provider);
         let leads = forecast_leads(provider);
-        let mut noaa_last = None;
         let mut last_unavailable = String::new();
         for cycle in candidates(reference, provider, self.config.lookback_cycles) {
             self.control.check().map_err(|e| e.to_string())?;
@@ -138,10 +135,10 @@ impl Download<'_> {
                 self.record(outcome, cycle, asset, &grid, true);
                 return Ok(());
             }
-            match self.download(&request, &leads, &mut noaa_last) {
-                Ok(staged) => {
-                    let forecast = normalize_saved_forecast(staged.path(), &request)
-                        .map_err(|e| e.to_string())?;
+            match self.download(&request, &leads) {
+                Ok((sources, _scratch)) => {
+                    let forecast =
+                        normalize_native_forecast(sources, &request).map_err(|e| e.to_string())?;
                     if !complete_grid(&forecast.native, &request, self.config.model_bbox, &leads) {
                         return Err(format!(
                             "{code} {}: incomplete forecast schedule or spatial coverage",
@@ -149,21 +146,18 @@ impl Download<'_> {
                         ));
                     }
                     self.control.check().map_err(|e| e.to_string())?;
-                    let asset = if self.control.force_acquisition() {
-                        catalog.register_native_force(
-                            staged.path(),
+                    let asset = catalog
+                        .register_native_sources(
                             &forecast.source,
                             &forecast.native,
+                            self.control.force_acquisition(),
                         )
-                    } else {
-                        catalog.register_native(staged.path(), &forecast.source, &forecast.native)
-                    }
-                    .map_err(|e| e.to_string())?;
+                        .map_err(|e| e.to_string())?;
                     self.record(outcome, cycle, asset, &forecast.native, false);
                     return Ok(());
                 }
                 Err(ProviderError::Unavailable(message)) => last_unavailable = message,
-                Err(ProviderError::Invalid(message)) => return Err(message),
+                Err(error) => return Err(error.to_string()),
             }
         }
         Err(format!("{code} lookback exhausted: {last_unavailable}"))
@@ -173,25 +167,17 @@ impl Download<'_> {
         &self,
         request: &NormalizationRequest,
         leads: &[i64],
-        noaa_last: &mut Option<Instant>,
-    ) -> Result<tempfile::NamedTempFile, ProviderError> {
-        let local_error = |e: std::io::Error| ProviderError::Invalid(e.to_string());
-        let mut staged = tempfile::Builder::new()
-            .prefix(".download-")
-            .suffix(".grib2")
-            .tempfile_in(self.workspace.join(&self.config.artifact_root))
-            .map_err(local_error)?;
+    ) -> Result<(Vec<chua::acquisition::NativeSource>, tempfile::TempDir), ProviderError> {
         let provider = request.provider;
         let (code, _) = product(provider);
         let cycle_local = request.cycle_utc.with_timezone(&request.operation_timezone);
-        // Request the final lead first to detect an incomplete provider cycle quickly.
-        for (index, &lead) in leads.iter().rev().enumerate() {
+        let progress = |lead, index, total| {
             self.control.download(|| DownloadEvent::ForecastLead {
                 provider,
                 cycle: request.cycle_utc,
                 lead,
                 index: index + 1,
-                total: leads.len(),
+                total,
             });
             self.control.acquisition_progress(
                 format!(
@@ -200,26 +186,28 @@ impl Download<'_> {
                     cycle_local.format("%Y-%m-%d %H:%M")
                 ),
                 index,
-                leads.len(),
+                total,
             );
-            if provider == ForecastProvider::Noaa {
-                wait_for_noaa(*noaa_last, self.control)?;
-            }
+        };
+        let cancelled = || self.control.is_cancelled();
+        let downloads = self.workspace.join("downloads");
+        std::fs::create_dir_all(&downloads).map_err(|e| ProviderError::Local(e.to_string()))?;
+        let scratch = tempfile::Builder::new()
+            .prefix(".forecast-")
+            .tempdir_in(downloads)
+            .map_err(|e| ProviderError::Local(e.to_string()))?;
+        let result = self.client.forecast(
+            request,
+            leads.iter().rev().copied().collect(),
+            scratch.path(),
+            &cancelled,
+            &progress,
+        );
+        if result.is_ok() {
             self.control
-                .check()
-                .map_err(|e| ProviderError::Invalid(e.to_string()))?;
-            let bytes = self
-                .client
-                .forecast(provider, request.cycle_utc, lead, self.bbox);
-            if provider == ForecastProvider::Noaa {
-                *noaa_last = Some(Instant::now());
-            }
-            staged.write_all(&bytes?).map_err(local_error)?;
+                .acquisition_progress(code.to_uppercase(), leads.len(), leads.len());
         }
-        staged.as_file().sync_all().map_err(local_error)?;
-        self.control
-            .acquisition_progress(code.to_uppercase(), leads.len(), leads.len());
-        Ok(staged)
+        result.map(|sources| (sources, scratch))
     }
 
     fn record(
@@ -237,21 +225,6 @@ impl Download<'_> {
         outcome.valid_from = grid.timeline.bounds.first().map(|bound| bound.start);
         outcome.valid_to = grid.timeline.bounds.last().map(|bound| bound.end);
     }
-}
-
-fn wait_for_noaa(last: Option<Instant>, control: &OperationControl) -> Result<(), ProviderError> {
-    if let Some(last) = last {
-        let minimum_wait = Duration::from_secs(10);
-        while last.elapsed() < minimum_wait {
-            control
-                .check()
-                .map_err(|e| ProviderError::Invalid(e.to_string()))?;
-            std::thread::sleep(
-                Duration::from_millis(100).min(minimum_wait.saturating_sub(last.elapsed())),
-            );
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn acquire(
@@ -309,6 +282,7 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
+    use std::{io::Write, time::Duration};
 
     #[test]
     fn reuse_accepts_roundoff_in_requested_crop_but_not_a_changed_region() {

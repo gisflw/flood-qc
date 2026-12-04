@@ -35,8 +35,9 @@ pub use self::observations::{
     validate_replacement,
 };
 pub use self::values::{
-    BasinForcing, BasinGeometry, CorrectionCoverage, ForecastCorrection, ForecastPreparation,
-    ForecastProvider, ForecastSource, GridFrame, GridSeries, IdwSettings, IntervalAxis, Provenance,
+    BasinForcing, BasinGeometry, CorrectionCoverage, ForecastCorrection, ForecastFileKind,
+    ForecastPreparation, ForecastProvider, ForecastSource, ForecastSourceFile,
+    ForecastSourceInterval, GridFrame, GridSeries, IdwSettings, IntervalAxis, Provenance,
     RegularGridSpec, ResultSeries, StationResults, TimeInterval, ValueError,
 };
 

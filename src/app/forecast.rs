@@ -139,10 +139,7 @@ pub fn normalize_workspace_forecast(
         .ok_or_else(|| invalid("Set spatial.bounds".into()))?;
     let fraction = settings.acquisition.unwrap_or_default().buffer_fraction;
     let crop_bbox = super::acquisition::buffered_bbox(bounds, fraction).map_err(invalid)?;
-    let _lock = super::operation::lock_workspace_job(workspace)
-        .map_err(|error| invalid(error.to_string()))?;
-    super::workspace::initialize_assets(workspace, time_zone).map_err(invalid)?;
-    normalize_forecast_document(
+    let input = normalization_input(
         workspace,
         workspace,
         NormalizeForecastDocument {
@@ -156,7 +153,11 @@ pub fn normalize_workspace_forecast(
             catalog: super::workspace::FORECASTS_PATH.into(),
             artifact_root: super::workspace::FORECAST_OBJECTS_PATH.into(),
         },
-    )
+    )?;
+    let _job = super::operation::lock_workspace_job(&input.workspace)
+        .map_err(|error| invalid(error.to_string()))?;
+    super::workspace::initialize_assets(&input.workspace, time_zone).map_err(invalid)?;
+    normalize_document(input)
 }
 
 pub fn normalize_forecast(
@@ -183,6 +184,25 @@ pub fn normalize_forecast_document(
     workspace: &std::path::Path,
     config: NormalizeForecastDocument,
 ) -> Result<NormalizeForecastReport, NormalizeForecastError> {
+    let input = normalization_input(invocation_dir, workspace, config)?;
+    let _job = super::operation::lock_workspace_job(&input.workspace)
+        .map_err(|error| NormalizeForecastError::Configuration(error.to_string()))?;
+    normalize_document(input)
+}
+
+struct NormalizationInput {
+    workspace: PathBuf,
+    source: PathBuf,
+    catalog: PathBuf,
+    artifact_root: PathBuf,
+    request: NormalizationRequest,
+}
+
+fn normalization_input(
+    invocation_dir: &std::path::Path,
+    workspace: &std::path::Path,
+    config: NormalizeForecastDocument,
+) -> Result<NormalizationInput, NormalizeForecastError> {
     let invalid = NormalizeForecastError::Configuration;
     let workspace = super::absolute(invocation_dir, workspace);
     if !workspace.is_dir() {
@@ -210,9 +230,12 @@ pub fn normalize_forecast_document(
         .parse::<chrono_tz::Tz>()
         .map_err(|_| invalid("invalid operation_timezone".into()))?;
     let source = super::absolute(&workspace, &config.source);
-    let normalized = normalize_saved_forecast(
-        &source,
-        &NormalizationRequest {
+    Ok(NormalizationInput {
+        workspace,
+        source,
+        catalog: config.catalog,
+        artifact_root: config.artifact_root,
+        request: NormalizationRequest {
             provider: config.provider,
             model: config.model,
             product: config.product,
@@ -220,12 +243,31 @@ pub fn normalize_forecast_document(
             operation_timezone,
             crop_bbox: config.crop_bbox,
         },
-    )
-    .map_err(NormalizeForecastError::Normalization)?;
-    let mut catalog = ForecastCatalog::open(&workspace, &config.catalog, &config.artifact_root)
+    })
+}
+
+fn normalize_document(
+    input: NormalizationInput,
+) -> Result<NormalizeForecastReport, NormalizeForecastError> {
+    let invalid = NormalizeForecastError::Configuration;
+    let NormalizationInput {
+        workspace,
+        source,
+        catalog,
+        artifact_root,
+        request,
+    } = input;
+    std::fs::create_dir_all(workspace.join("downloads")).map_err(|e| invalid(e.to_string()))?;
+    let staging = tempfile::Builder::new()
+        .prefix(".normalize-")
+        .tempdir_in(workspace.join("downloads"))
+        .map_err(|e| invalid(e.to_string()))?;
+    let normalized = normalize_saved_forecast(&source, &request, staging.path())
+        .map_err(NormalizeForecastError::Normalization)?;
+    let mut catalog = ForecastCatalog::open(&workspace, &catalog, &artifact_root)
         .map_err(NormalizeForecastError::Persistence)?;
     let asset = catalog
-        .register_native(&source, &normalized.source, &normalized.native)
+        .register_native_sources(&normalized.source, &normalized.native, false)
         .map_err(NormalizeForecastError::Persistence)?;
     Ok(NormalizeForecastReport {
         source_id: asset.source_id,

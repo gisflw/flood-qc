@@ -1,4 +1,3 @@
-use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::store::{ForecastProvider, ForecastSource, GridSeries};
@@ -54,122 +53,69 @@ pub struct NormalizedForecast {
     pub messages: Vec<ForecastMessageEvidence>,
     pub clipped_negative_count: usize,
     pub clipped_negative_total_mm: f64,
+    _source_artifacts: Vec<chua::acquisition::SourceArtifact>,
 }
 
-// Terrio uses the first message's grid for all bands, including mismatched bands.
-fn validate_grid_sections<R: Read + Seek>(input: &mut R) -> Result<usize, NormalizationError> {
-    let fail = |s: &str| NormalizationError::Format(s.into());
-    let length = input.seek(SeekFrom::End(0))?;
-    input.seek(SeekFrom::Start(0))?;
-    let mut offset = 0u64;
-    let mut expected: Option<Vec<u8>> = None;
-    let mut messages = 0usize;
-    while offset < length {
-        if length - offset < 20 {
-            return Err(fail("truncated GRIB2 message"));
-        }
-        let mut header = [0u8; 16];
-        input.read_exact(&mut header)?;
-        if &header[..4] != b"GRIB" || header[7] != 2 {
-            return Err(fail("expected GRIB2 header"));
-        }
-        if header[6] != 0 {
-            return Err(NormalizationError::Metadata(
-                "expected meteorological discipline 0".into(),
-            ));
-        }
-        let size = u64::from_be_bytes(header[8..16].try_into().expect("header length"));
-        let end = offset
-            .checked_add(size)
-            .filter(|end| *end <= length && size >= 20)
-            .ok_or_else(|| fail("invalid GRIB2 message length"))?;
-        let trailer = end - 4;
-        let mut position = offset + 16;
-        let mut grid = None;
-        let mut field_count = 0usize;
-        let mut previous = 0u8;
-        let mut seen = 0u8;
-        while position < trailer {
-            if trailer - position < 5 {
-                return Err(fail("truncated GRIB2 section header"));
-            }
-            let mut section_header = [0u8; 5];
-            input.read_exact(&mut section_header)?;
-            let section_size = u64::from(u32::from_be_bytes(
-                section_header[..4]
-                    .try_into()
-                    .expect("section header length"),
-            ));
-            let section = section_header[4];
-            let next = position
-                .checked_add(section_size)
-                .filter(|n| section_size >= 5 && *n <= trailer)
-                .ok_or_else(|| fail("invalid GRIB2 section length"))?;
-            if !(1..=7).contains(&section) || section <= previous {
-                return Err(fail(
-                    "unsupported GRIB2 section ordering or multi-field message",
-                ));
-            }
-            previous = section;
-            seen |= 1 << section;
-            if section == 3 {
-                if !(14..=1_048_576).contains(&section_size) {
-                    return Err(fail("invalid grid section length"));
-                }
-                let mut bytes = Vec::with_capacity(section_size as usize);
-                bytes.extend_from_slice(&section_header);
-                bytes.resize(section_size as usize, 0);
-                input.read_exact(&mut bytes[5..])?;
-                if u16::from_be_bytes([bytes[12], bytes[13]]) != 0 {
-                    return Err(fail("unsupported grid template"));
-                }
-                grid = Some(bytes);
-            } else {
-                input.seek(SeekFrom::Start(next))?;
-            }
-            if section == 7 {
-                field_count += 1;
-            }
-            position = next;
-        }
-        let mut marker = [0u8; 4];
-        input.read_exact(&mut marker)?;
-        if &marker != b"7777"
-            || field_count != 1
-            || previous != 7
-            || (seen & 0b1111_1010) != 0b1111_1010
-        {
-            return Err(fail("invalid GRIB2 trailer or field"));
-        }
-        let grid = grid.ok_or_else(|| fail("missing grid section"))?;
-        if let Some(old) = &expected {
-            if old != &grid {
-                return Err(NormalizationError::GridMismatch(format!(
-                    "message {} grid differs",
-                    messages + 1
-                )));
-            }
-        } else {
-            expected = Some(grid);
-        }
-        offset = end;
-        messages += 1;
-    }
-    if messages == 0 {
-        return Err(fail("empty GRIB2 source"));
-    }
-    Ok(messages)
+#[derive(Serialize)]
+struct ForecastProcessing<'a> {
+    normalization: &'a NormalizationRequest,
+    clipped_negative_count: usize,
+    clipped_negative_total_mm: f64,
+    selected_message_count: usize,
+    ignored_message_count: usize,
+    duplicate_message_count: usize,
 }
 
 pub fn normalize_saved_forecast(
     path: &Path,
     request: &NormalizationRequest,
+    scratch: &Path,
 ) -> Result<NormalizedForecast, NormalizationError> {
-    use crate::store::{IntervalAxis, Provenance, RegularGridSpec, TimeInterval};
-    use sha2::{Digest, Sha256};
+    let source = match request.provider {
+        ForecastProvider::Ecmwf => chua::acquisition::Source::Ecmwf,
+        ForecastProvider::Noaa => chua::acquisition::Source::Noaa,
+    };
+    let range = chua::acquisition::DateRange::new(
+        request.cycle_utc.date_naive(),
+        request.cycle_utc.date_naive(),
+    )
+    .map_err(|e| NormalizationError::InvalidRequest(e.to_string()))?;
+    let mut native = chua::acquisition::Request::new(source, range);
+    native.bbox = Some(request.crop_bbox);
+    let mut sources = vec![];
+    chua::acquisition::import_native(
+        &native,
+        path,
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("user-grib2"),
+        scratch,
+        |source| {
+            sources.push(source);
+            Ok(())
+        },
+    )
+    .map_err(|e| {
+        if e.message.contains("grid") {
+            NormalizationError::GridMismatch(e.message)
+        } else {
+            NormalizationError::Format(e.message)
+        }
+    })?;
+    normalize_native_forecast(sources, request)
+}
+
+pub(crate) fn normalize_native_forecast(
+    sources: Vec<chua::acquisition::NativeSource>,
+    request: &NormalizationRequest,
+) -> Result<NormalizedForecast, NormalizationError> {
+    use crate::store::{
+        DatasetSource, ForecastSourceFile, ForecastSourceInterval, IntervalAxis, Provenance,
+        RegularGridSpec, TimeInterval,
+    };
+    use chua::analysis::{TemporalMethod, TemporalNormalizer, TemporalOptions};
     use std::collections::BTreeMap;
-    use terrio::{FloatReadOptions, Window, open_raster_lazy};
-    let invalid = |message: &str| NormalizationError::InvalidRequest(message.into());
+    let invalid = |s: &str| NormalizationError::Metadata(s.into());
     if request.product != "fc"
         || !matches!(
             (request.provider, request.model.as_str()),
@@ -189,314 +135,273 @@ pub fn normalize_saved_forecast(
         || south < -90.
         || north > 90.
     {
-        return Err(invalid("invalid crop bbox"));
+        return Err(NormalizationError::InvalidRequest(
+            "invalid crop bbox".into(),
+        ));
     }
-    let mut file = std::fs::File::open(path)?;
-    let count = validate_grid_sections(&mut file)?;
-    file.seek(SeekFrom::Start(0))?;
-    let mut hasher = Sha256::new();
-    let byte_length = std::io::copy(&mut file, &mut hasher)?;
-    let sha256 = format!("{:x}", hasher.finalize());
+    let provider = match request.provider {
+        ForecastProvider::Ecmwf => "ecmwf",
+        ForecastProvider::Noaa => "noaa",
+    };
+    let expected_units = match request.provider {
+        ForecastProvider::Ecmwf => "m",
+        ForecastProvider::Noaa => "kg m^-2",
+    };
+    let source_artifacts = sources
+        .iter()
+        .flat_map(|source| source.source_artifacts.iter().cloned())
+        .collect();
+    let mut files = vec![];
+    let mut cumulative = BTreeMap::new();
+    let mut messages = vec![];
+    let mut grid = None;
+    let mut duplicate_count = 0usize;
+    for source in sources {
+        for receipt in source
+            .supporting_receipts
+            .into_iter()
+            .chain(std::iter::once(source.receipt))
+        {
+            let expected_source = match request.provider {
+                ForecastProvider::Ecmwf => chua::acquisition::Source::Ecmwf,
+                ForecastProvider::Noaa => chua::acquisition::Source::Noaa,
+            };
+            if receipt.source != expected_source
+                || receipt
+                    .cycle
+                    .is_some_and(|cycle| cycle != request.cycle_utc)
+            {
+                return Err(invalid("inconsistent native forecast source receipt"));
+            }
+            files.push(ForecastSourceFile {
+                source: DatasetSource {
+                    provider: provider.into(),
+                    source_id: receipt.identity,
+                    sha256: receipt.sha256,
+                    byte_length: receipt.byte_length,
+                    request_start: Some(receipt.request_range.start.to_string()),
+                    request_end: Some(receipt.request_range.end.to_string()),
+                },
+                kind: match receipt.kind {
+                    chua::acquisition::SourceKind::Data => crate::store::ForecastFileKind::Data,
+                    chua::acquisition::SourceKind::Catalog => {
+                        crate::store::ForecastFileKind::Metadata
+                    }
+                },
+                request_bbox: receipt.request_bbox,
+                lead_hours: receipt.lead_hours,
+                intervals: receipt
+                    .intervals
+                    .into_iter()
+                    .map(|i| ForecastSourceInterval {
+                        start: i.start,
+                        end: i.end,
+                    })
+                    .collect(),
+            });
+        }
+        for mut batch in source.batches {
+            let dataset = &batch.dataset;
+            if dataset.provider != provider
+                || dataset.product != request.model
+                || dataset.variable != "rain"
+                || dataset.units != expected_units
+                || dataset.statistic != "accumulation"
+                || dataset.station.is_some()
+                || dataset.time_basis != chua::store::TimeBasis::OffsetTimestamps
+            {
+                return Err(invalid("inconsistent native forecast measurement metadata"));
+            }
+            let cycle = dataset
+                .attributes
+                .get("cycle")
+                .ok_or_else(|| invalid("missing native cycle"))?
+                .parse::<DateTime<Utc>>()
+                .map_err(|e| NormalizationError::Metadata(e.to_string()))?;
+            if cycle != request.cycle_utc {
+                return Err(NormalizationError::CycleMismatch(
+                    "native forecast cycle differs".into(),
+                ));
+            }
+            let origin = dataset
+                .attributes
+                .get("interval_start")
+                .ok_or_else(|| invalid("missing native accumulation origin"))?
+                .parse::<DateTime<Utc>>()
+                .map_err(|e| NormalizationError::Metadata(e.to_string()))?;
+            if origin < cycle || batch.block.times.len() != 1 {
+                return Err(invalid("invalid native accumulation interval"));
+            }
+            let end = batch.block.times[0]
+                .parse::<DateTime<Utc>>()
+                .map_err(|e| NormalizationError::Metadata(e.to_string()))?;
+            if end < origin {
+                return Err(invalid("reversed native accumulation interval"));
+            }
+            let start_seconds = (origin - cycle).num_seconds();
+            let end_seconds = (end - cycle).num_seconds();
+            let selected = origin == cycle;
+            messages.push(ForecastMessageEvidence {
+                band: messages.len() + 1,
+                start_lead_seconds: start_seconds,
+                end_lead_seconds: end_seconds,
+                product_template: 8,
+                units: dataset.units.clone(),
+                selected,
+                metadata: dataset
+                    .attributes
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            });
+            let (spec, values) = canonical_grid(&batch.dataset, &batch.block, request.crop_bbox)?;
+            if grid.as_ref().is_some_and(|old| old != &spec) {
+                return Err(NormalizationError::GridMismatch(
+                    "native forecast grids disagree".into(),
+                ));
+            }
+            grid.get_or_insert(spec);
+            if !selected {
+                continue;
+            }
+            batch.block.axes = vec![
+                chua::store::Axis {
+                    name: "latitude".into(),
+                    units: "degrees_north".into(),
+                    values: grid.as_ref().unwrap().latitudes.clone(),
+                },
+                chua::store::Axis {
+                    name: "longitude".into(),
+                    units: "degrees_east".into(),
+                    values: grid.as_ref().unwrap().longitudes.clone(),
+                },
+            ];
+            batch.block.values = values;
+            if let Some(prior) = cumulative.get(&end_seconds) {
+                let prior: &chua::acquisition::Batch = prior;
+                duplicate_count += 1;
+                // Meaning, native interval and physical grid were checked above.
+                // Provider dataset IDs are descriptive hints, not measurement identity.
+                if prior.block.values != batch.block.values {
+                    return Err(NormalizationError::ConflictingDuplicate(format!(
+                        "lead {end_seconds} seconds"
+                    )));
+                }
+            } else {
+                cumulative.insert(end_seconds, batch);
+            }
+        }
+    }
+    let grid: RegularGridSpec =
+        grid.ok_or_else(|| NormalizationError::Coverage("no forecast fields".into()))?;
+    if cumulative.is_empty() {
+        return Err(NormalizationError::Coverage(
+            "no start-zero cumulative fields".into(),
+        ));
+    }
     let settings = serde_json::to_value(request).map_err(|e| invalid(&e.to_string()))?;
-    let settings_bytes = serde_json::to_vec(&settings).map_err(|e| invalid(&e.to_string()))?;
-    let mut id = Sha256::new();
-    id.update(sha256.as_bytes());
-    id.update(&settings_bytes);
-    let source_id = format!("{:x}", id.finalize());
+    let mut random = [0u8; 32];
+    getrandom::fill(&mut random)
+        .map_err(|e| NormalizationError::Io(std::io::Error::other(e.to_string())))?;
+    let source_id = random
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
     let source = ForecastSource {
         source_id: source_id.clone(),
         provider: request.provider,
         model: request.model.clone(),
         product: request.product.clone(),
         cycle_utc: request.cycle_utc,
-        sha256,
-        byte_length,
+        files,
         normalization_json: settings.clone(),
     };
-    let mut raster = open_raster_lazy(
-        path.to_str()
-            .ok_or_else(|| invalid("source path is not UTF-8"))?,
-    )
-    .map_err(|e| NormalizationError::Format(e.to_string()))?;
-    if raster.band_count() != count {
-        return Err(NormalizationError::Metadata(
-            "band/message count mismatch".into(),
-        ));
-    }
-    let t = raster.geo_transform();
-    let resolution = t[1];
-    if !raster.crs().is_geographic()
-        || !t.iter().all(|v| v.is_finite())
-        || resolution <= 0.
-        || t[2] != 0.
-        || t[4] != 0.
-        || t[5] >= 0.
-        || (resolution + t[5]).abs() > resolution * 1e-9
-    {
-        return Err(NormalizationError::GridMismatch(
-            "expected square regular geographic grid".into(),
-        ));
-    }
-    let xs: Vec<usize> = (0..raster.width())
-        .filter(|&i| {
-            let x = t[0] + (i as f64 + 0.5) * resolution;
-            x + resolution / 2. >= west && x - resolution / 2. <= east
-        })
-        .collect();
-    let ys: Vec<usize> = (0..raster.height())
-        .filter(|&i| {
-            let y = t[3] + (i as f64 + 0.5) * t[5];
-            y + resolution / 2. >= south && y - resolution / 2. <= north
-        })
-        .collect();
-    if xs.is_empty() || ys.is_empty() {
-        return Err(NormalizationError::Coverage(
-            "crop does not intersect source".into(),
-        ));
-    }
-    let (x0, x1, y0, y1) = (xs[0], *xs.last().unwrap(), ys[0], *ys.last().unwrap());
-    let width = x1 - x0 + 1;
-    let height = y1 - y0 + 1;
-    let longitudes: Vec<f64> = xs
-        .iter()
-        .map(|i| t[0] + (*i as f64 + 0.5) * resolution)
-        .collect();
-    let latitudes: Vec<f64> = ys
-        .iter()
-        .rev()
-        .map(|i| t[3] + (*i as f64 + 0.5) * t[5])
-        .collect();
-    let grid = RegularGridSpec {
-        requested_bbox: request.crop_bbox,
-        resolution_degrees: resolution,
-        effective_bbox: [
-            longitudes[0] - resolution / 2.,
-            latitudes[0] - resolution / 2.,
-            longitudes[width - 1] + resolution / 2.,
-            latitudes[height - 1] + resolution / 2.,
-        ],
-        latitudes,
-        longitudes,
-    };
-    grid.validate()
-        .map_err(|e| NormalizationError::GridMismatch(e.to_string()))?;
-    let metadata = raster.band_metadata().to_vec();
-    let mut messages = Vec::new();
-    let mut duplicate_count = 0usize;
-    let mut cumulative: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
-    for (index, band) in metadata.iter().enumerate() {
-        let get = |key: &str| {
-            band.items
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.as_str())
-                .ok_or_else(|| {
-                    NormalizationError::Metadata(format!("band {} missing {key}", index + 1))
-                })
-        };
-        let number = |key: &str| -> Result<i64, NormalizationError> {
-            get(key)?.parse().map_err(|_| {
-                NormalizationError::Metadata(format!("band {} invalid {key}", index + 1))
-            })
-        };
-        let ref_time = number("GRIB_REF_TIME")?;
-        let valid_time = number("GRIB_VALID_TIME")?;
-        let start = number("GRIB_FORECAST_SECONDS")?;
-        let end = valid_time
-            .checked_sub(ref_time)
-            .ok_or_else(|| NormalizationError::Metadata("lead overflow".into()))?;
-        if ref_time != request.cycle_utc.timestamp() {
-            return Err(NormalizationError::CycleMismatch(format!(
-                "band {} cycle differs",
-                index + 1
-            )));
-        }
-        let pdt = number("GRIB_PDS_PDTN")?;
-        let assembled: Vec<i64> = get("GRIB_PDS_TEMPLATE_ASSEMBLED_VALUES")?
-            .split_whitespace()
-            .map(str::parse)
-            .collect::<Result<_, _>>()
-            .map_err(|_| NormalizationError::Metadata(format!("band {} invalid PDT", index + 1)))?;
-        if pdt != 8
-            || assembled.len() < 29
-            || assembled[7] != 1
-            || assembled[12] != 255
-            || assembled[21] != 1
-            || assembled[23] != 1
-            || assembled[25] != 1
-            || assembled[9] != 1
-            || start < 0
-            || end < start
-            || assembled[26].checked_mul(3600) != Some(end - start)
-        {
-            return Err(NormalizationError::Metadata(format!(
-                "band {} unsupported precipitation accumulation metadata",
-                index + 1
-            )));
-        }
-        let ids = get("GRIB_IDS")?;
-        let units = match request.provider {
-            ForecastProvider::Ecmwf
-                if ids.contains("CENTER=98(")
-                    && ids.split_whitespace().any(|field| field == "LOCAL_TABLE=1")
-                    && assembled[0] == 1
-                    && assembled[1] == 193 =>
-            {
-                "m"
-            }
-            ForecastProvider::Noaa
-                if ids.contains("CENTER=7(") && assembled[0] == 1 && assembled[1] == 8 =>
-            {
-                "kg m^-2"
-            }
-            _ => {
-                return Err(NormalizationError::Metadata(format!(
-                    "band {} unrecognized provider or precipitation parameter",
-                    index + 1
-                )));
-            }
-        };
-        let selected = start == 0;
-        messages.push(ForecastMessageEvidence {
-            band: index + 1,
-            start_lead_seconds: start,
-            end_lead_seconds: end,
-            product_template: 8,
-            units: units.into(),
-            selected,
-            metadata: band.items.clone(),
-        });
-        if !selected {
-            continue;
-        }
-        let data = raster
-            .read_window_f64(
-                Window::new(x0, y0, width, height),
-                &FloatReadOptions {
-                    bands: vec![index + 1],
-                    ..Default::default()
-                },
-            )
-            .map_err(|e| NormalizationError::Format(format!("band {}: {e}", index + 1)))?;
-        let mut values = Vec::with_capacity(data.len());
-        for row in data.chunks_exact(width).rev() {
-            for v in row {
-                if v.is_infinite() {
-                    return Err(NormalizationError::Metadata(format!(
-                        "band {} infinite value",
-                        index + 1
-                    )));
-                }
-                values.push(if request.provider == ForecastProvider::Ecmwf {
-                    *v * 1000.
-                } else {
-                    *v
-                });
-            }
-        }
-        if let Some(old) = cumulative.get(&end) {
-            duplicate_count += 1;
-            if old.len() != values.len()
-                || old
-                    .iter()
-                    .zip(&values)
-                    .any(|(a, b)| a != b && !(a.is_nan() && b.is_nan()))
-            {
-                return Err(NormalizationError::ConflictingDuplicate(format!(
-                    "lead {end} seconds"
-                )));
-            }
-        } else {
-            cumulative.insert(end, values);
-        }
-    }
-    if cumulative.is_empty() {
-        return Err(NormalizationError::Coverage("no cumulative fields".into()));
-    }
-    let cells = width
-        .checked_mul(height)
-        .ok_or_else(|| invalid("grid shape overflow"))?;
-    let mut previous = vec![0.; cells];
-    let mut previous_end = 0i64;
-    let mut values = Vec::new();
-    let mut valid = Vec::new();
-    let mut bounds = Vec::new();
-    let mut clipped_negative_count = 0;
+    let mut previous = None;
+    let mut previous_end = 0;
+    let mut values = vec![];
+    let mut valid = vec![];
+    let mut bounds = vec![];
+    let mut clipped_negative_count = 0usize;
     let mut clipped_negative_total_mm = 0.;
     for (end, current) in cumulative {
         if end == 0 {
-            previous = current;
+            previous = Some(current);
             continue;
         }
         if end <= previous_end {
-            return Err(NormalizationError::Coverage("non-increasing lead".into()));
+            return Err(invalid("non-increasing native forecast lead"));
         }
-        let start_time = request
-            .cycle_utc
-            .checked_add_signed(
-                chrono::Duration::try_seconds(previous_end)
-                    .ok_or_else(|| invalid("lead overflow"))?,
-            )
-            .ok_or_else(|| invalid("lead overflow"))?
-            .with_timezone(&request.operation_timezone)
-            .naive_local();
-        let end_time = request
-            .cycle_utc
-            .checked_add_signed(
-                chrono::Duration::try_seconds(end).ok_or_else(|| invalid("lead overflow"))?,
-            )
-            .ok_or_else(|| invalid("lead overflow"))?
-            .with_timezone(&request.operation_timezone)
-            .naive_local();
-        bounds.push(TimeInterval {
-            start: start_time,
-            end: end_time,
-        });
-        for (a, b) in current.iter().zip(&previous) {
-            let d = *a - *b;
-            if d.is_nan() {
-                values.push(f64::NAN);
-                valid.push(false);
-            } else if d.is_finite() {
-                if d < 0. {
+        let start = request.cycle_utc + chrono::Duration::seconds(previous_end);
+        let end_at = request.cycle_utc + chrono::Duration::seconds(end);
+        let mut options = TemporalOptions::new(
+            chua::analysis::TimeInterval {
+                start: start.fixed_offset(),
+                end: end_at.fixed_offset(),
+            },
+            TemporalMethod::Deaccumulate,
+        );
+        options.step = end_at - start;
+        options.output_units = Some("mm".into());
+        options.target_timezone = request
+            .operation_timezone
+            .name()
+            .parse()
+            .map_err(|e| invalid(&format!("{e}")))?;
+        let mut engine = TemporalNormalizer::new(&current.dataset, &current.block.axes, &options)
+            .map_err(|e| invalid(&e.to_string()))?;
+        let mut increments = vec![];
+        if let Some(prior) = &previous {
+            let prior: &chua::acquisition::Batch = prior;
+            engine
+                .push(&prior.dataset, &prior.block, |b| {
+                    increments.extend(b.values);
+                    Ok(())
+                })
+                .map_err(|e| invalid(&e.to_string()))?;
+        }
+        engine
+            .push(&current.dataset, &current.block, |b| {
+                increments.extend(b.values);
+                Ok(())
+            })
+            .map_err(|e| invalid(&e.to_string()))?;
+        engine
+            .finish(|b| {
+                increments.extend(b.values);
+                Ok(())
+            })
+            .map_err(|e| invalid(&e.to_string()))?;
+        for increment in increments {
+            valid.push(increment.is_some());
+            if let Some(v) = increment {
+                if v < 0. {
                     clipped_negative_count += 1;
-                    clipped_negative_total_mm -= d;
+                    clipped_negative_total_mm -= v;
                 }
-                values.push(d.max(0.));
-                valid.push(true);
+                values.push(v.max(0.));
             } else {
-                return Err(NormalizationError::Metadata(
-                    "infinite accumulated difference".into(),
-                ));
+                values.push(f64::NAN);
             }
         }
-        previous = current;
+        bounds.push(TimeInterval {
+            start: start
+                .with_timezone(&request.operation_timezone)
+                .naive_local(),
+            end: end_at
+                .with_timezone(&request.operation_timezone)
+                .naive_local(),
+        });
+        previous = Some(current);
         previous_end = end;
     }
     if !clipped_negative_total_mm.is_finite() {
-        return Err(NormalizationError::Metadata(
-            "clipped magnitude overflow".into(),
+        return Err(invalid("clipped magnitude overflow"));
+    }
+    if bounds.is_empty() {
+        return Err(NormalizationError::Coverage(
+            "no positive native forecast intervals".into(),
         ));
     }
-    let mut processing = serde_json::Map::new();
-    processing.insert("normalization".into(), settings);
-    processing.insert(
-        "clipped_negative_count".into(),
-        clipped_negative_count.into(),
-    );
-    processing.insert(
-        "clipped_negative_total_mm".into(),
-        clipped_negative_total_mm.into(),
-    );
-    processing.insert(
-        "selected_message_count".into(),
-        messages.iter().filter(|m| m.selected).count().into(),
-    );
-    processing.insert(
-        "ignored_message_count".into(),
-        messages.iter().filter(|m| !m.selected).count().into(),
-    );
-    processing.insert("duplicate_message_count".into(), duplicate_count.into());
     let native = GridSeries {
         timeline: IntervalAxis {
             time_zone: request.operation_timezone.name().into(),
@@ -507,60 +412,214 @@ pub fn normalize_saved_forecast(
         valid,
         provenance: Provenance {
             source_ids: vec![source_id],
-            processing: processing.into(),
+            processing: serde_json::to_value(ForecastProcessing {
+                normalization: request,
+                clipped_negative_count,
+                clipped_negative_total_mm,
+                selected_message_count: messages.iter().filter(|m| m.selected).count(),
+                ignored_message_count: messages.iter().filter(|m| !m.selected).count(),
+                duplicate_message_count: duplicate_count,
+            })
+            .map_err(|error| invalid(&error.to_string()))?,
         },
     };
-    native
-        .validate()
-        .map_err(|e| NormalizationError::InvalidRequest(e.to_string()))?;
+    native.validate().map_err(|e| invalid(&e.to_string()))?;
     Ok(NormalizedForecast {
         source,
         native,
         messages,
         clipped_negative_count,
         clipped_negative_total_mm,
+        _source_artifacts: source_artifacts,
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Cursor;
-    fn msg(grid: u8) -> Vec<u8> {
-        let mut body = Vec::new();
-        for id in [1u8, 3, 4, 5, 6, 7] {
-            let len = if id == 3 { 14u32 } else { 5u32 };
-            body.extend(len.to_be_bytes());
-            body.push(id);
-            if id == 3 {
-                body.extend([grid, 0, 0, 0, 0, 0, 0, 0, 0]);
-            }
-        }
-        let mut message = b"GRIB\0\0\0\x02".to_vec();
-        message.extend(((16 + body.len() + 4) as u64).to_be_bytes());
-        message.extend(body);
-        message.extend(b"7777");
-        message
+pub(super) fn canonical_grid(
+    dataset: &chua::store::Dataset,
+    block: &chua::store::Block,
+    bbox: [f64; 4],
+) -> Result<(crate::store::RegularGridSpec, Vec<Option<f64>>), NormalizationError> {
+    let fail = || {
+        NormalizationError::GridMismatch(
+            "expected native regular square latitude/longitude grid with declared spacing".into(),
+        )
+    };
+    let spacing = dataset
+        .geographic_spacing()
+        .map_err(|_| fail())?
+        .ok_or_else(fail)?;
+    let resolution = spacing.longitude_degrees;
+    if (resolution - spacing.latitude_degrees).abs() > 1e-9 {
+        return Err(fail());
     }
+    let [lat, lon] = block.axes.as_slice() else {
+        return Err(fail());
+    };
+    if lat.name != "latitude"
+        || lat.units != "degrees_north"
+        || lon.name != "longitude"
+        || lon.units != "degrees_east"
+        || lat.values.is_empty()
+        || lon.values.is_empty()
+        || block.values.len() != lat.values.len() * lon.values.len()
+    {
+        return Err(fail());
+    }
+    let signed_longitudes = lon
+        .values
+        .iter()
+        .map(|x| if *x > 180.0 { *x - 360.0 } else { *x })
+        .collect::<Vec<_>>();
+    let mut ys: Vec<usize> = (0..lat.values.len()).collect();
+    let mut xs: Vec<usize> = (0..lon.values.len()).collect();
+    ys.sort_by(|a, b| lat.values[*a].total_cmp(&lat.values[*b]));
+    xs.sort_by(|a, b| signed_longitudes[*a].total_cmp(&signed_longitudes[*b]));
+    let latitudes: Vec<_> = ys.iter().map(|i| lat.values[*i]).collect();
+    let longitudes: Vec<_> = xs.iter().map(|i| signed_longitudes[*i]).collect();
+    if latitudes
+        .windows(2)
+        .chain(longitudes.windows(2))
+        .any(|w| (w[1] - w[0] - resolution).abs() > 1e-9)
+    {
+        return Err(fail());
+    }
+    let grid = crate::store::RegularGridSpec {
+        requested_bbox: bbox,
+        resolution_degrees: resolution,
+        effective_bbox: [
+            longitudes[0] - resolution / 2.0,
+            latitudes[0] - resolution / 2.0,
+            longitudes[longitudes.len() - 1] + resolution / 2.0,
+            latitudes[latitudes.len() - 1] + resolution / 2.0,
+        ],
+        latitudes,
+        longitudes,
+    };
+    grid.validate().map_err(|_| fail())?;
+    let values = ys
+        .iter()
+        .flat_map(|y| {
+            xs.iter()
+                .map(move |x| block.values[y * lon.values.len() + x])
+        })
+        .collect();
+    Ok((grid, values))
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+    use chrono::TimeZone;
     #[test]
-    fn stable_grids_and_malformed_sources() {
-        let one = msg(1);
-        let mut same = one.clone();
-        same.extend(msg(1));
-        assert_eq!(validate_grid_sections(&mut Cursor::new(same)).unwrap(), 2);
-        let mut changed = one.clone();
-        changed.extend(msg(2));
-        let mismatch = matches!(
-            validate_grid_sections(&mut Cursor::new(changed)),
-            Err(NormalizationError::GridMismatch(_))
+    fn captured_gfs_leads_publish_separate_receipts_and_signed_coordinates() {
+        std::fs::create_dir_all("runs").unwrap();
+        let directory = tempfile::tempdir_in("runs").unwrap();
+        let cycle = Utc.with_ymd_and_hms(2026, 12, 4, 0, 0, 0).unwrap();
+        let bbox = [-55., -30., -54.5, -29.5];
+        let mut intake = chua::acquisition::Request::new(
+            chua::acquisition::Source::Noaa,
+            chua::acquisition::DateRange::new(cycle.date_naive(), cycle.date_naive()).unwrap(),
         );
-        assert!(mismatch);
-        assert!(validate_grid_sections(&mut Cursor::new(&one[..one.len() - 1])).is_err());
-        let mut bad = one.clone();
-        bad[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert!(validate_grid_sections(&mut Cursor::new(bad)).is_err());
-        let mut bad = one.clone();
-        bad[one.len() - 1] = 0;
-        assert!(validate_grid_sections(&mut Cursor::new(bad)).is_err());
+        intake.bbox = Some(bbox);
+        let mut sources = vec![];
+        for lead in ["006", "009"] {
+            let name = format!("noaa-20261204-00-f{lead}.grib2");
+            let path = Path::new("tests/fixtures/forecast").join(&name);
+            chua::acquisition::import_native(&intake, &path, &name, directory.path(), |source| {
+                assert_eq!(
+                    source.batches[0].block.axes[1].values,
+                    [-55., -54.75, -54.5]
+                );
+                sources.push(source);
+                Ok(())
+            })
+            .unwrap();
+        }
+        sources[0].batches[1].dataset.id = "another-descriptive-hint".into();
+        // Also qualify Ops canonical permutation independently of the decoder's
+        // current signed-coordinate default.
+        let batch = &sources[0].batches[0];
+        let signed = canonical_grid(&batch.dataset, &batch.block, bbox).unwrap();
+        let mut wrapped = batch.block.clone();
+        for x in &mut wrapped.axes[1].values {
+            *x += 360.;
+        }
+        assert_eq!(
+            canonical_grid(&batch.dataset, &wrapped, bbox).unwrap(),
+            signed
+        );
+        let request = NormalizationRequest {
+            provider: ForecastProvider::Noaa,
+            model: "gfs".into(),
+            product: "fc".into(),
+            cycle_utc: cycle,
+            operation_timezone: chrono_tz::UTC,
+            crop_bbox: bbox,
+        };
+        let normalized = normalize_native_forecast(sources, &request).unwrap();
+        assert_eq!(normalized.native.grid.longitudes, [-55., -54.75, -54.5]);
+        assert_eq!(normalized.native.grid.latitudes, [-30., -29.75, -29.5]);
+        assert_eq!(normalized.native.timeline.bounds.len(), 2);
+        assert_eq!(
+            normalized.native.timeline.bounds[0].end,
+            (cycle + chrono::Duration::hours(6)).naive_utc()
+        );
+        assert_eq!(
+            normalized.native.timeline.bounds[1].end,
+            (cycle + chrono::Duration::hours(9)).naive_utc()
+        );
+        assert!(normalized.native.valid.iter().all(|v| *v));
+        assert!(normalized.native.values.iter().all(|v| *v == 0.));
+        assert_eq!(
+            normalized.native.provenance.processing["duplicate_message_count"],
+            1
+        );
+        assert_eq!(
+            normalized.native.provenance.processing["ignored_message_count"],
+            1
+        );
+        let mut catalog = crate::store::ForecastCatalog::open(
+            directory.path(),
+            Path::new("assets/registry.sqlite"),
+            Path::new("assets/objects/forecast"),
+        )
+        .unwrap();
+        let asset = catalog
+            .register_native_sources(&normalized.source, &normalized.native, false)
+            .unwrap();
+        let files = catalog.source_files(&asset.asset_id).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(
+            files[0].source.sha256,
+            "d2ba65760820169de7def94972ac18c653784dd978fda7c9414c6a303d9bfd53"
+        );
+        assert_eq!(
+            files[1].source.sha256,
+            "c7449c6a80b8ab63ffce16643fdd4a987f6dd2b0dc429dd868bf93b1bfe567be"
+        );
+        assert!(files.iter().all(|file| file.source.byte_length == 406));
+        assert_eq!(files[0].intervals.len(), 1);
+        assert_eq!(files[0].intervals[0].start, cycle);
+        assert_eq!(
+            files[0].intervals[0].end,
+            cycle + chrono::Duration::hours(6)
+        );
+        assert_eq!(files[1].intervals.len(), 2);
+        assert!(
+            files[1]
+                .intervals
+                .iter()
+                .all(|interval| interval.end == cycle + chrono::Duration::hours(9))
+        );
+        drop(normalized);
+        assert!(
+            catalog
+                .load_native(&asset.asset_id)
+                .unwrap()
+                .1
+                .valid
+                .iter()
+                .all(|v| *v)
+        );
     }
 }

@@ -41,7 +41,6 @@ impl AnaVariable {
 enum Aggregation {
     Sum,
     Mean,
-    Last,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -169,61 +168,72 @@ fn local_time(value: &str) -> Result<NaiveDateTime, String> {
     Ok(time.with_second(0).unwrap().with_nanosecond(0).unwrap())
 }
 
+#[cfg(test)]
 pub(crate) fn parse_ana_xml(
     xml: &[u8],
     station_code: &str,
     variables: &BTreeSet<AnaVariable>,
 ) -> Result<Vec<AnaReading>, String> {
-    let text = std::str::from_utf8(xml).map_err(|e| e.to_string())?;
-    let document = roxmltree::Document::parse(text).map_err(|e| e.to_string())?;
-    let root = document.root_element();
+    let zone = Sao_Paulo.name().parse().map_err(|e| format!("{e}"))?;
+    let range = chua::acquisition::DateRange::new(chrono::NaiveDate::MIN, chrono::NaiveDate::MAX)
+        .map_err(|e| e.to_string())?;
+    let batches = chua::acquisition::providers::ana::telemetry_xml::parse_with_options(
+        xml,
+        station_code,
+        range,
+        Some(&zone),
+        true,
+        true,
+    )
+    .map_err(|e| e.to_string())?;
+    native_ana(&batches, station_code, variables)
+}
+pub(crate) fn native_ana(
+    batches: &[chua::acquisition::Batch],
+    station_code: &str,
+    variables: &BTreeSet<AnaVariable>,
+) -> Result<Vec<AnaReading>, String> {
     let mut rows = Vec::new();
-    let mut recognized = matches!(
-        root.tag_name().name(),
-        "DataTable" | "NewDataSet" | "DocumentElement"
-    );
-    for node in document.descendants().filter(|node| node.is_element()) {
-        match node.tag_name().name() {
-            "Fault" => return Err("ANA returned a SOAP fault".into()),
-            "DadosHidrometereologicos" => recognized = true,
-            _ => continue,
-        }
-        let field = |name| {
-            node.children()
-                .find(|child| child.has_tag_name(name))
-                .and_then(|child| child.text())
+    for variable in variables {
+        let selected = batches
+            .iter()
+            .filter(|b| b.dataset.variable == variable.code())
+            .cloned()
+            .collect::<Vec<_>>();
+        let unit = match variable {
+            AnaVariable::Rain => "mm",
+            AnaVariable::Level => "cm",
+            AnaVariable::Flow => "m3/s",
         };
-        if field("CodEstacao").and_then(|code| ana_station_code(code).ok()) != Some(station_code) {
-            continue;
-        }
-        let Some(time) = field("DataHora").and_then(|time| local_time(time).ok()) else {
-            continue;
-        };
-        for (name, variable) in [
-            ("Chuva", AnaVariable::Rain),
-            ("Nivel", AnaVariable::Level),
-            ("Vazao", AnaVariable::Flow),
-        ] {
-            if variables.contains(&variable)
-                && let Some(value) =
-                    field(name).and_then(|text| text.trim().replace(',', ".").parse::<f64>().ok())
-                && value.is_finite()
-            {
+        let values = super::chua::rows(
+            &selected,
+            "ana",
+            station_code,
+            "telemetry-xml",
+            variable.code(),
+            unit,
+        )?;
+        for (at, value) in values {
+            if let Some(value) = value {
                 rows.push(AnaReading {
-                    time,
-                    variable,
+                    time: at
+                        .with_timezone(&Sao_Paulo)
+                        .naive_local()
+                        .with_second(0)
+                        .unwrap()
+                        .with_nanosecond(0)
+                        .unwrap(),
+                    variable: *variable,
                     value,
                 });
             }
         }
     }
-    if !recognized {
-        return Err("ANA response has an unexpected XML root".into());
-    }
     rows.sort_by_key(|row| (row.time, row.variable));
     Ok(rows)
 }
 
+#[cfg(test)]
 pub(crate) fn ana_csv(code: &str, rows: &[AnaReading]) -> Result<Vec<u8>, String> {
     let mut writer = csv::Writer::from_writer(Vec::new());
     writer
@@ -295,8 +305,9 @@ pub(crate) fn aggregate_ana(
     zone: Tz,
     methods: AnaAggregation,
 ) -> Result<AnaHourly, String> {
+    use chua::analysis::{TemporalMethod, TemporalNormalizer, TemporalOptions};
     readings.sort_by_key(|row| row.time);
-    let mut buckets = BTreeMap::new();
+    let mut groups = BTreeMap::<AnaVariable, Vec<AnaReading>>::new();
     for row in readings {
         if !station.variables.contains(&row.variable) {
             return Err(format!(
@@ -305,54 +316,129 @@ pub(crate) fn aggregate_ana(
                 row.variable.code()
             ));
         }
-        let source_time = Sao_Paulo
-            .from_local_datetime(&row.time)
-            .single()
-            .ok_or_else(|| format!("ambiguous or nonexistent ANA source time {}", row.time))?;
-        let local = source_time.with_timezone(&zone).naive_local();
-        let end = if local.minute() == 0 {
-            local
-        } else {
-            local
-                .checked_add_signed(Duration::minutes(i64::from(60 - local.minute())))
-                .ok_or("ANA hourly bucket is outside the timestamp range")?
-        };
-        let (sum, count, last) = buckets
-            .entry((row.variable, end))
-            .or_insert((0.0, 0u64, 0.0));
-        *sum += row.value;
-        *count += 1;
-        *last = row.value;
+        groups.entry(row.variable).or_default().push(row);
     }
     let mut values = AnaHourly::new();
-    for ((variable, at), (sum, count, last)) in buckets {
+    for (variable, rows) in groups {
+        let points = rows
+            .into_iter()
+            .map(|row| {
+                Ok((
+                    Sao_Paulo
+                        .from_local_datetime(&row.time)
+                        .single()
+                        .ok_or_else(|| {
+                            format!("ambiguous or nonexistent ANA source time {}", row.time)
+                        })?
+                        .to_utc(),
+                    row.value,
+                ))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let start = super::chua::hour_end(points[0].0)? - Duration::hours(1);
+        let end = super::chua::hour_end(points.last().unwrap().0)?;
+        let present = points
+            .iter()
+            .map(|(at, _)| super::chua::hour_end(*at))
+            .collect::<Result<BTreeSet<_>, _>>()?;
         let method = match variable {
             AnaVariable::Rain => methods.rain,
             AnaVariable::Level => methods.level,
             AnaVariable::Flow => methods.flow,
         };
-        let value = match method {
-            Aggregation::Sum => sum,
-            Aggregation::Mean => sum / count as f64,
-            Aggregation::Last => last,
+        let method = match method {
+            Aggregation::Sum => TemporalMethod::Sum,
+            Aggregation::Mean => TemporalMethod::Mean,
         };
-        if !value.is_finite() {
-            return Err(format!("nonfinite ANA aggregate at {at}"));
-        }
-        let value = match variable {
-            AnaVariable::Rain => ObservationValue::RainMm(value),
-            AnaVariable::Flow => ObservationValue::FlowM3s(value),
-            AnaVariable::Level => {
-                let rounded = value.round_ties_even();
-                if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&rounded) {
-                    return Err(format!(
-                        "ANA level outside integer centimetre range at {at}"
-                    ));
-                }
-                ObservationValue::LevelCm(rounded as i32)
+        let dataset = chua::store::Dataset {
+            id: format!("ana/{}/{}", station.station.station_code, variable.code()),
+            provider: "ana".into(),
+            product: "telemetry-xml".into(),
+            station: Some(chua::store::Station::new(
+                "ana",
+                &station.station.station_code,
+            )),
+            variable: variable.code().into(),
+            units: match variable {
+                AnaVariable::Rain => "mm",
+                AnaVariable::Level => "cm",
+                AnaVariable::Flow => "m3/s",
             }
+            .into(),
+            statistic: "as_published".into(),
+            time_basis: chua::store::TimeBasis::OffsetTimestamps,
+            attributes: Default::default(),
         };
-        values.entry(variable).or_default().push((at, value));
+        let mut options = TemporalOptions::new(
+            chua::analysis::TimeInterval {
+                start: start.fixed_offset(),
+                end: end.fixed_offset(),
+            },
+            method,
+        );
+        options.target_timezone = zone.name().parse().map_err(|e| format!("{e}"))?;
+        options.truncate_points_to_minute = true;
+        options.allow_repeated_points = true;
+        let mut engine =
+            TemporalNormalizer::new(&dataset, &[], &options).map_err(|e| e.to_string())?;
+        let mut normalized = Vec::new();
+        let mut emit = |block: chua::analysis::NormalizedBlock| {
+            normalized.extend(
+                block
+                    .intervals
+                    .into_iter()
+                    .zip(block.values)
+                    .filter(|(interval, _)| present.contains(&interval.end.to_utc())),
+            );
+            Ok(())
+        };
+        let mut block = chua::store::Block {
+            times: Vec::new(),
+            axes: vec![],
+            values: Vec::new(),
+        };
+        let mut last = None;
+        for (at, value) in points {
+            if !block.times.is_empty() && (last == Some(at) || block.times.len() == 4096) {
+                engine
+                    .push(&dataset, &block, &mut emit)
+                    .map_err(|e| e.to_string())?;
+                block.times.clear();
+                block.values.clear();
+            }
+            block.times.push(at.to_rfc3339());
+            block.values.push(Some(value));
+            last = Some(at);
+        }
+        if !block.times.is_empty() {
+            engine
+                .push(&dataset, &block, &mut emit)
+                .map_err(|e| e.to_string())?;
+        }
+        engine.finish(&mut emit).map_err(|e| e.to_string())?;
+        for (interval, value) in normalized {
+            if !present.contains(&interval.end.to_utc()) {
+                continue;
+            }
+            let Some(value) = value else {
+                continue;
+            };
+            let at = super::local_hour(interval.end.to_utc(), zone)?;
+            let value = match variable {
+                AnaVariable::Rain => ObservationValue::RainMm(value),
+                AnaVariable::Flow => ObservationValue::FlowM3s(value),
+                AnaVariable::Level => {
+                    let rounded = value.round_ties_even();
+                    if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&rounded) {
+                        return Err(format!(
+                            "ANA level outside integer centimetre range at {at}"
+                        ));
+                    }
+                    ObservationValue::LevelCm(rounded as i32)
+                }
+            };
+            values.entry(variable).or_default().push((at, value));
+        }
     }
     Ok(values)
 }

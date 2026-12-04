@@ -136,6 +136,10 @@ the observation store using the configured thresholds. The final observation vie
 flagged values while retaining the raw measurement and flag reason. Ordered
 manual replacements apply to the masked values. Prepared data freezes the
 selected raw values, flags and edits together.
+Acquisition that changes a raw rainfall value clears its automatic flags in the
+new revision so review sees the revised measurement before preparation. Unchanged
+measurements retain their flags, and immutable historical revisions retain both
+the original values and their recorded flags.
 
 `prepare_observed_forcing` requires consecutive hour-aligned intervals, a regular
 working grid, ordered basin geometry, IDW settings and a QC policy. Rainfall totals

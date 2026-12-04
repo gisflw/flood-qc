@@ -154,8 +154,6 @@ CREATE TABLE forecast_asset (
     native_sha256 TEXT NOT NULL CHECK(length(native_sha256)=64),
     native_byte_length INTEGER NOT NULL CHECK(native_byte_length>0),
     source_format TEXT NOT NULL CHECK(source_format IN ('grib2','netcdf')),
-    source_sha256 TEXT NOT NULL CHECK(length(source_sha256)=64),
-    source_byte_length INTEGER NOT NULL CHECK(source_byte_length>0),
     operation_timezone TEXT NOT NULL,
     valid_from TEXT NOT NULL,
     valid_to TEXT NOT NULL,
@@ -168,6 +166,36 @@ CREATE TABLE forecast_asset (
     CHECK(crop_west<crop_east AND crop_south<crop_north)
 );
 CREATE INDEX forecast_product_cycle ON forecast_asset(provider,model,product,cycle_utc,registered_at);
+CREATE TABLE forecast_source_file (
+    asset_id TEXT NOT NULL REFERENCES forecast_asset(asset_id),
+    position INTEGER NOT NULL CHECK(position>=0),
+    provider TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    sha256 TEXT NOT NULL CHECK(length(sha256)=64),
+    byte_length INTEGER NOT NULL CHECK(byte_length>0),
+    request_start TEXT,
+    request_end TEXT,
+    lead_hours INTEGER CHECK(lead_hours>=0),
+    source_kind TEXT NOT NULL CHECK(source_kind IN ('data','metadata')),
+    request_west REAL,
+    request_south REAL,
+    request_east REAL,
+    request_north REAL,
+    PRIMARY KEY(asset_id,position),
+    CHECK((request_west IS NULL AND request_south IS NULL AND request_east IS NULL AND request_north IS NULL) OR
+          (request_west IS NOT NULL AND request_south IS NOT NULL AND request_east IS NOT NULL AND request_north IS NOT NULL AND request_west<request_east AND request_south<request_north)),
+    CHECK((request_start IS NULL AND request_end IS NULL) OR (request_start IS NOT NULL AND request_end IS NOT NULL AND request_start<=request_end))
+);
+CREATE TABLE forecast_source_interval (
+    asset_id TEXT NOT NULL,
+    source_position INTEGER NOT NULL,
+    position INTEGER NOT NULL CHECK(position>=0),
+    start_utc TEXT NOT NULL,
+    end_utc TEXT NOT NULL,
+    PRIMARY KEY(asset_id,source_position,position),
+    FOREIGN KEY(asset_id,source_position) REFERENCES forecast_source_file(asset_id,position),
+    CHECK(start_utc<=end_utc)
+);
 CREATE TABLE forecast_coordinate (
     asset_id TEXT NOT NULL REFERENCES forecast_asset(asset_id),
     axis TEXT NOT NULL CHECK(axis IN ('latitude','longitude')),

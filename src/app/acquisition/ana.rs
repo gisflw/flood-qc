@@ -7,12 +7,10 @@ use chrono::{DateTime, Days, NaiveDate, TimeZone, Timelike, Utc};
 use chrono_tz::{America::Sao_Paulo, Tz};
 
 use crate::adapters::{
-    AnaAggregation, AnaReading, AnaStation, ProviderClient, aggregate_ana, ana_csv,
-    ana_station_code, parse_ana_xml, read_ana_csv,
+    AnaAggregation, AnaReading, AnaStation, ProviderClient, aggregate_ana, ana_station_code,
+    native_ana, read_ana_csv,
 };
-use crate::store::{
-    ObservationProvenance, ObservationStore, create_workspace_dir, write_new_atomic,
-};
+use crate::store::{ObservationProvenance, ObservationStore, create_workspace_dir};
 use sha2::{Digest, Sha256};
 
 use super::{
@@ -195,11 +193,9 @@ impl Fetch<'_> {
         }
         let completed_dates = dates.clone();
         let code = &outcome.station_code;
-        let station_dir = self.directory.join(code);
-        fs::create_dir(&station_dir).map_err(|e| e.to_string())?;
-        crate::store::sync_directory(&self.directory)?;
-        let mut rows = Vec::new();
-        let mut provenance = Vec::new();
+        let mut rows = Vec::<AnaReading>::new();
+        let mut provenance = Vec::<ObservationProvenance>::new();
+        let mut _source_artifacts = Vec::new();
         for (start, end) in windows(dates, self.config.fetch_window_days) {
             self.control.check().map_err(|e| e.to_string())?;
             let update = |rows, loading| {
@@ -212,26 +208,20 @@ impl Fetch<'_> {
                 });
             };
             update(rows.len(), false);
-            let body = self
+            let cancelled = || self.control.is_cancelled();
+            let source = self
                 .client
                 .ana(
                     code,
                     start,
                     end,
                     Duration::from_secs(self.config.timeout_seconds),
+                    &self.directory,
+                    &cancelled,
                 )
                 .map_err(|e| format!("{start} to {end}: {e}"))?;
             update(rows.len(), true);
-            let path = station_dir.join(format!(
-                "{}__{}.xml",
-                start.format("%Y%m%d"),
-                end.format("%Y%m%d")
-            ));
-            write_new_atomic(&path, &body)?;
-            let expected = (format!("{:x}", Sha256::digest(&body)), body.len() as u64);
-            if crate::store::digest_file(&path)? != expected {
-                return Err("retained ANA XML checksum mismatch".into());
-            }
+            _source_artifacts.extend(source.source_artifacts);
             provenance.push(ObservationProvenance {
                 provider: "ana".into(),
                 station_id: station.station.station_id.clone(),
@@ -240,12 +230,12 @@ impl Fetch<'_> {
                 request_end: Some(end),
                 reference_time: self.reference.to_rfc3339(),
                 source_kind: "ana_xml".into(),
-                sha256: format!("{:x}", Sha256::digest(&body)),
-                byte_length: body.len() as u64,
+                sha256: source.receipt.sha256,
+                byte_length: source.receipt.byte_length,
             });
 
             rows.extend(
-                parse_ana_xml(&body, code, &station.variables)?
+                native_ana(&source.batches, code, &station.variables)?
                     .into_iter()
                     .filter(|row| (start..=end).contains(&row.time.date()))
                     .filter(|row| {
@@ -260,12 +250,8 @@ impl Fetch<'_> {
         }
         self.control.check().map_err(|e| e.to_string())?;
         rows.sort_by_key(|row| row.time);
-        let csv = ana_csv(code, &rows)?;
         outcome.normalized_rows = rows.len();
         self.control.check().map_err(|e| e.to_string())?;
-        let replay_rows = read_ana_csv(csv.as_slice())?
-            .remove(code)
-            .unwrap_or_default();
         let today = self.cutoff.with_timezone(&Sao_Paulo).date_naive();
         let full_days = completed_dates
             .iter()
@@ -279,7 +265,7 @@ impl Fetch<'_> {
             store,
             self.reference,
             station,
-            replay_rows,
+            rows,
             Some((&variables, &full_days, partial)),
             &provenance,
         )?;
