@@ -10,10 +10,14 @@ qualification belongs in references.
 
 ## Delivery status
 
-Implementation and review are in progress. No new provider, engine, restart,
-graphics or platform qualification is claimed by this specification yet.
+Both implementation branches remain under review. The clean committed engine
+has passed its direct six-hour regression; source, binary and fixture identities
+and the limits of that check belong in the
+[engine qualification record](../../references/regression/river-engine.md).
+Application-driven execution and replay, the final Chua dependency, integrated
+default and desktop validation, and release handoff remain pending.
 The existing workspace qualification remains evidence for its recorded source
-and engine, not evidence for this replacement.
+and engine, not evidence for these replacements.
 
 ## Integration boundaries
 
@@ -54,6 +58,9 @@ and engine, not evidence for this replacement.
   values and explicit site semantics against a clean build of the target.
 - Capture complete checkpoint sets. Enable restart only after application-driven
   continuous/split comparisons qualify it; otherwise reject it explicitly.
+- Reject Muskingum–Cunge execution while the canonical result requires hydraulic
+  levels: the committed engine does not compute those levels in that mode.
+  A future flow-only capability needs its own contract and qualification.
 - Review both changes and resolve shared configuration, recipe, documentation
   and test interactions before merging. Run required locked default and desktop
   checks on the integrated state, then build both release binaries, verify the
