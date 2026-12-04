@@ -210,6 +210,13 @@ pub fn normalize_forecast_document(
         .parse::<chrono_tz::Tz>()
         .map_err(|_| invalid("invalid operation_timezone".into()))?;
     let source = super::absolute(&workspace, &config.source);
+    let _job =
+        super::operation::lock_workspace_job(&workspace).map_err(|e| invalid(e.to_string()))?;
+    std::fs::create_dir_all(workspace.join("downloads")).map_err(|e| invalid(e.to_string()))?;
+    let staging = tempfile::Builder::new()
+        .prefix(".normalize-")
+        .tempdir_in(workspace.join("downloads"))
+        .map_err(|e| invalid(e.to_string()))?;
     let normalized = normalize_saved_forecast(
         &source,
         &NormalizationRequest {
@@ -220,12 +227,13 @@ pub fn normalize_forecast_document(
             operation_timezone,
             crop_bbox: config.crop_bbox,
         },
+        staging.path(),
     )
     .map_err(NormalizeForecastError::Normalization)?;
     let mut catalog = ForecastCatalog::open(&workspace, &config.catalog, &config.artifact_root)
         .map_err(NormalizeForecastError::Persistence)?;
     let asset = catalog
-        .register_native(&source, &normalized.source, &normalized.native)
+        .register_native_sources(&normalized.source, &normalized.native, false)
         .map_err(NormalizeForecastError::Persistence)?;
     Ok(NormalizeForecastReport {
         source_id: asset.source_id,

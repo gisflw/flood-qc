@@ -1,72 +1,35 @@
-use std::collections::BTreeMap;
-
-use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Timelike, Utc};
-use chrono_tz::{America::Sao_Paulo, Tz};
-use serde_json::Value;
-
+use super::chua::Readings;
 use super::local_hour;
 use crate::store::{WindSample, WindVector};
-
+#[cfg(test)]
+use chrono::NaiveDate;
+use chrono::NaiveDateTime;
+#[cfg(test)]
+use chrono_tz::America::Sao_Paulo;
+use chrono_tz::Tz;
 #[derive(Clone, Copy)]
 pub(crate) enum BndmetProduct {
     Rain,
     Speed,
     Direction,
 }
-
 impl BndmetProduct {
     pub(crate) fn code(self) -> &'static str {
+        self.native().code()
+    }
+    pub(crate) fn variable(self) -> &'static str {
+        self.native().variable()
+    }
+    fn native(self) -> chua::acquisition::providers::inmet::bndmet::BndmetProduct {
+        use chua::acquisition::providers::inmet::bndmet::BndmetProduct as Native;
         match self {
-            Self::Rain => "I175",
-            Self::Speed => "I111",
-            Self::Direction => "I113",
+            Self::Rain => Native::Rain,
+            Self::Speed => Native::Speed,
+            Self::Direction => Native::Direction,
         }
     }
 }
-
-type Readings = BTreeMap<DateTime<Utc>, Option<f64>>;
-
-fn timestamp(value: &Value) -> Result<DateTime<Utc>, String> {
-    if let Some(text) = value.as_str() {
-        let text = text.trim();
-        if let Ok(time) = DateTime::parse_from_rfc3339(text) {
-            return Ok(time.to_utc());
-        }
-        for format in [
-            "%Y-%m-%dT%H:%M:%S%.f",
-            "%Y-%m-%d %H:%M:%S%.f",
-            "%Y-%m-%dT%H:%M",
-            "%Y-%m-%d %H:%M",
-            "%d/%m/%Y %H:%M",
-        ] {
-            if let Ok(local) = NaiveDateTime::parse_from_str(text, format) {
-                return Sao_Paulo
-                    .from_local_datetime(&local)
-                    .single()
-                    .map(|at| at.to_utc())
-                    .ok_or_else(|| format!("ambiguous or nonexistent BNDMET local time {local}"));
-            }
-        }
-    }
-    value
-        .as_i64()
-        .and_then(DateTime::from_timestamp_millis)
-        .ok_or_else(|| "invalid BNDMET timestamp".into())
-}
-
-fn measurement(value: &Value, product: BndmetProduct) -> Result<Option<f64>, String> {
-    if value.is_null() || value.as_str().is_some_and(|s| matches!(s.trim(), "" | "-")) {
-        return Ok(None);
-    }
-    let number = value
-        .as_f64()
-        .or_else(|| value.as_str()?.trim().parse().ok())
-        .filter(|n| n.is_finite() && *n >= 0.0)
-        .filter(|n| !matches!(product, BndmetProduct::Direction) || *n <= 360.0)
-        .ok_or_else(|| format!("invalid BNDMET {} measurement", product.code()))?;
-    Ok(Some(number))
-}
-
+#[cfg(test)]
 pub(crate) fn parse_bndmet(
     bytes: &[u8],
     station: &str,
@@ -74,98 +37,54 @@ pub(crate) fn parse_bndmet(
     start: NaiveDate,
     end: NaiveDate,
 ) -> Result<Readings, String> {
-    let payload: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    let rows = payload
-        .as_array()
-        .or_else(|| payload.get("data")?.as_array())
-        .or_else(|| payload.pointer("/data/data")?.as_array())
-        .ok_or("unexpected BNDMET response schema")?;
-    let mut readings = Readings::new();
-    for row in rows {
-        let (at, raw) = if let Some(pair) = row.as_array() {
-            let [at, value, ..] = pair.as_slice() else {
-                return Err("short BNDMET timestamp/value pair".into());
-            };
-            (at, value)
-        } else {
-            if let Some(code) = row.get("codigo").or_else(|| row.get("station_code"))
-                && !code
-                    .as_str()
-                    .is_some_and(|s| s.trim().eq_ignore_ascii_case(station))
-            {
-                return Err("BNDMET response contains a different station".into());
-            }
-            let at = [
-                "timestamp",
-                "time",
-                "datetime",
-                "observed_at",
-                "dataHora",
-                "date",
-            ]
-            .iter()
-            .find_map(|key| row.get(key).filter(|v| !v.is_null()))
-            .ok_or("missing BNDMET timestamp")?;
-            let raw = row
-                .get("value")
-                .or_else(|| {
-                    matches!(product, BndmetProduct::Rain)
-                        .then(|| row.get("chuva").or_else(|| row.get("rain")))
-                        .flatten()
-                })
-                .ok_or("missing BNDMET measurement field")?;
-            (at, raw)
-        };
-        let at = timestamp(at)?;
-        if !(start..=end).contains(&at.with_timezone(&Sao_Paulo).date_naive()) {
-            continue;
-        }
-        let value = measurement(raw, product)?;
-        if readings.insert(at, value).is_some_and(|old| old != value) {
-            return Err(format!("conflicting BNDMET readings at {at}"));
-        }
+    let range = chua::acquisition::DateRange::new(start, end).map_err(|e| e.to_string())?;
+    let zone = Sao_Paulo
+        .name()
+        .parse::<chua::store::Timezone>()
+        .map_err(|e| e.to_string())?;
+    let batches = chua::acquisition::providers::inmet::bndmet::parse_with_timezone_default(
+        bytes,
+        station,
+        product.native(),
+        range,
+        Some(&zone),
+    )
+    .map_err(|e| e.to_string())?;
+    native_bndmet(&batches, station, product)
+}
+pub(crate) fn native_bndmet(
+    batches: &[chua::acquisition::Batch],
+    station: &str,
+    product: BndmetProduct,
+) -> Result<Readings, String> {
+    let units = match product {
+        BndmetProduct::Rain => "mm",
+        BndmetProduct::Speed => "m/s",
+        BndmetProduct::Direction => "degree",
+    };
+    let readings = super::chua::rows(
+        batches,
+        "inmet",
+        station,
+        "bndmet",
+        product.variable(),
+        units,
+    )?;
+    if readings
+        .values()
+        .flatten()
+        .any(|v| *v < 0. || matches!(product, BndmetProduct::Direction) && *v > 360.)
+    {
+        return Err("invalid BNDMET measurement range".into());
     }
     Ok(readings)
 }
-
-fn hour_end(at: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
-    let floor = at
-        .with_minute(0)
-        .unwrap()
-        .with_second(0)
-        .unwrap()
-        .with_nanosecond(0)
-        .unwrap();
-    if floor == at {
-        Ok(at)
-    } else {
-        floor
-            .checked_add_signed(TimeDelta::hours(1))
-            .ok_or_else(|| "rain hour overflow".into())
-    }
-}
-
 pub(crate) fn hourly_bndmet_rain(
     readings: Readings,
     zone: Tz,
 ) -> Result<Vec<(NaiveDateTime, Option<f64>)>, String> {
-    let mut hours = BTreeMap::<_, Option<f64>>::new();
-    for (at, value) in readings {
-        let slot = hours.entry(hour_end(at)?).or_default();
-        if let Some(value) = value {
-            let total = slot.unwrap_or_default() + value;
-            if !total.is_finite() {
-                return Err("BNDMET hourly rainfall overflow".into());
-            }
-            *slot = Some(total);
-        }
-    }
-    hours
-        .into_iter()
-        .map(|(at, value)| Ok((local_hour(at, zone)?, value)))
-        .collect()
+    super::chua::hourly(readings, zone, chua::analysis::TemporalMethod::Sum)
 }
-
 pub(crate) fn hourly_bndmet_wind(
     station: &str,
     speed: &Readings,

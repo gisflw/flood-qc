@@ -31,23 +31,30 @@ coordinates. Cropping retains cells whose footprints touch the requested bounds.
 Canonical labels use the operation timezone; source cycle remains UTC. Local
 axes crossing timezone-offset changes remain unsupported.
 
-Terrio owns GRIB decoding, including CCSDS packing. Store owns canonical
-NetCDF-4 I/O through the shared Rust HDF5 dependency. The adapter additionally
-checks raw GRIB2 grid sections because the driver otherwise pads/crops later
-fields to the first grid.
+Chua owns GRIB semantic validation and uses Terrio for decoding, including CCSDS
+packing. Chua checks raw grid sections before decoding because the driver
+otherwise pads/crops later fields to the first grid. Declared physical cell
+spacing survives one-cell crops; saved regular square grids retain their native
+resolution. Ops maps native longitudes to increasing signed canonical coordinates
+and preserves the corresponding value permutation. Store owns canonical
+NetCDF-4 I/O through the shared Rust HDF5 dependency.
 Changed grids, malformed messages and unsupported multi-field messages fail.
 
 A forecast version identifies provider, model, product, UTC cycle, physical
-grid, operation timezone and source identity. Its immutable ID includes a digest;
+grid, operation timezone and source identity. Its immutable ID is opaque;
 the catalog resolves its [descriptive filename](workspace.md#operating-layout).
 Repeated registration of the same version reuses it after verification; revised
 source data creates a new version and leaves prior versions available. Selection
 of a product and cycle uses the newest registered matching version.
 
 Canonical files are flat, with no per-file directory or metadata document.
-Acquired provider payloads are temporary. Their source identity, checksum, byte
-length and normalization settings remain in the catalog after download removal;
+Acquired provider payloads are temporary. Typed child rows retain each data or
+index source's identity, actual checksum, byte length, requested bounds, forecast
+lead and native intervals. Normalization settings remain in the catalog after download removal;
 user-supplied import files remain untouched. Reuse verifies the canonical file.
+Import hashes and decodes the same private snapshot under caller-owned scratch
+storage. Transient source guards remain alive until canonical publication or
+abort; the store records neither guards nor temporary paths.
 
 Derived scenario grids belong to disposable preparation and the active cache.
 Ordered edits are [scenario parameters](operations.md#scenarios); the sole run
